@@ -13,6 +13,7 @@ rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-# Pin gix to its minor version. Only the SHA-1 object format is supported.
+# Pin gix to its minor version.
 # Use gix sub-crates through gix's re-exports rather than depending on them directly.
-gix = { version = "0.91", default-features = false, features = ["sha1"] }
+# Both object formats are always enabled; the format is read from each repository.
+gix = { version = "0.91", default-features = false, features = ["sha1", "sha256"] }
