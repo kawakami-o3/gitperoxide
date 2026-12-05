@@ -15,5 +15,9 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Pin gix to its minor version.
 # Use gix sub-crates through gix's re-exports rather than depending on them directly.
+# The exception is a sub-crate whose needed feature gix does not enable; it is pinned to
+# the version the pinned gix resolves to.
 # Both object formats are always enabled; the format is read from each repository.
 gix = { version = "0.91", default-features = false, features = ["sha1", "sha256"] }
+# Pack generation (`data::output`) sits behind gix-pack's `generate` feature, which gix does not enable.
+gix-pack = { version = "0.78", default-features = false, features = ["generate", "sha1", "sha256"] }
