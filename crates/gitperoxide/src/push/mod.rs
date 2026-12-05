@@ -3,7 +3,8 @@
 //! Supported so far: a single update that creates a ref or fast-forwards an existing one
 //! ([`Expect::FastForward`] or [`Expect::Absent`]). Other kinds of updates (deleting refs, forced
 //! or conditional updates, several updates at once) are rejected with [`Error::Unsupported`]
-//! before anything is sent.
+//! before connecting. A new value that leads to neither a commit nor a tag pointing to one is
+//! rejected with [`Error::Unsupported`] after the handshake, before any update is sent.
 
 mod error;
 mod objects;
@@ -87,18 +88,21 @@ pub enum Status {
 
 /// The result of an [`Update`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RefOutcome {
     /// The full name of the ref on the remote.
     pub remote_ref: gix::refs::FullName,
     /// What happened to it.
     pub status: Status,
     /// Set if the status is [`Status::Ok`] or [`Status::UpToDate`] but updating the
-    /// remote-tracking ref failed ([`Error::TrackingRef`]). The remote is updated either way.
+    /// remote-tracking ref failed ([`Error::TrackingRef`]). The remote ref has the requested value
+    /// either way.
     pub tracking_ref_error: Option<Arc<Error>>,
 }
 
 /// The result of a push that reached the point of deciding what to send.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Outcome {
     /// One entry per requested update, in the order they were added.
     pub updates: Vec<RefOutcome>,
@@ -107,7 +111,8 @@ pub struct Outcome {
 /// Start configuring a push to `remote`.
 ///
 /// The push URL of `remote` is used (`remote.<name>.pushurl` if set, otherwise its URL).
-/// If `remote` has a name, remote-tracking refs are updated for refs the remote accepted.
+/// If `remote` has a name, remote-tracking refs are updated for refs the remote accepted and for
+/// refs that were already up to date.
 pub fn prepare(remote: gix::Remote<'_>) -> Prepare<'_> {
     Prepare {
         remote,

@@ -85,7 +85,7 @@ impl Fixture {
                 &self.client,
                 &[
                     "for-each-ref",
-                    "--format=%(objectname) %(refname)",
+                    "--format=%(objectname) %(refname) %(symref)",
                     "refs/remotes/",
                 ],
             ),
@@ -587,17 +587,6 @@ fn existing_tag_with_the_same_value_is_up_to_date() {
 }
 
 #[test]
-fn pre_send_rejections_send_nothing() {
-    for format in Format::ALL {
-        let [(_, state), _] = compare_ref(format, "refs/tags/t", |f| {
-            f.push_from_client_directly(&format!("{}:refs/tags/t", f.c1));
-            (f.named(), f.c2.clone())
-        });
-        assert_eq!(state.receive_pack_posts, 0, "{format:?}");
-    }
-}
-
-#[test]
 fn new_tags_are_created() {
     for format in Format::ALL {
         let cases: [(&str, MakeLocal); 4] = [
@@ -742,5 +731,84 @@ fn tracking_ref_name_conflicts_do_not_fail_the_push() {
                 "{format:?} {name}: {outcome:?}"
             );
         }
+    }
+}
+
+/// A symbolic remote-tracking ref is followed, as git does, instead of being overwritten.
+#[test]
+fn symbolic_tracking_refs_are_followed() {
+    let cases: [(&str, &str, Prepare); 3] = [
+        // A clone's `origin/HEAD` points to `origin/main`; the remote branch is named `HEAD`.
+        ("origin/HEAD", "refs/heads/HEAD", |f| {
+            git::run(
+                &f.client,
+                &["symbolic-ref", "refs/remotes/origin/HEAD", TRACKING],
+            );
+        }),
+        ("hand-made symbolic ref", "refs/heads/sym", |f| {
+            git::run(
+                &f.client,
+                &["symbolic-ref", "refs/remotes/origin/sym", TRACKING],
+            );
+        }),
+        (
+            "hand-made symbolic ref, up to date",
+            "refs/heads/sym",
+            |f| {
+                git::run(
+                    &f.client,
+                    &["symbolic-ref", "refs/remotes/origin/sym", TRACKING],
+                );
+                f.push_from_client_directly(&format!("{}:refs/heads/sym", f.c2));
+            },
+        ),
+    ];
+    for format in Format::ALL {
+        for (name, remote_ref, prepare) in cases {
+            let [(result, state), _] = compare_ref(format, remote_ref, |f| {
+                prepare(f);
+                (f.named(), f.c2.clone())
+            });
+            assert!(
+                matches!(result, PushResult::Ok | PushResult::UpToDate),
+                "{format:?} {name}: {result:?}"
+            );
+            let symbolic = remote_ref.replace("refs/heads/", "refs/remotes/origin/");
+            assert!(
+                state
+                    .client_remote_refs
+                    .lines()
+                    .any(|line| line.ends_with(&format!(" {symbolic} {TRACKING}"))),
+                "{format:?} {name}: {state:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tag_of_a_tree_onto_an_existing_branch_needs_force() {
+    for format in Format::ALL {
+        let [(result, state), _] =
+            compare_ref(format, MAIN, |f| (f.named(), tag_of_tree(&f.client)));
+        assert_eq!(
+            result,
+            PushResult::Rejected(Rejection::NeedsForce),
+            "{format:?}"
+        );
+        assert_eq!(state.receive_pack_posts, 0, "{format:?}");
+    }
+}
+
+#[test]
+fn remote_refuses_a_tag_object_onto_an_existing_branch() {
+    for format in Format::ALL {
+        let [(result, _), _] = compare_ref(format, MAIN, |f| {
+            git::run(&f.client, &["tag", "-a", "-m", "m", "v1", &f.c2]);
+            (f.named(), git::run(&f.client, &["rev-parse", "v1"]))
+        });
+        assert!(
+            matches!(result, PushResult::Rejected(Rejection::Remote(_))),
+            "{format:?}: {result:?}"
+        );
     }
 }

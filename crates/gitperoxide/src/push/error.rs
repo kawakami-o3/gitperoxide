@@ -8,7 +8,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The requested push uses something not implemented yet. Nothing was sent.
+    /// The requested push uses something not implemented yet. No update was sent.
     Unsupported(String),
     /// The name of a remote ref is not below `refs/`. Nothing was sent.
     InvalidRefName(gix::refs::FullName),

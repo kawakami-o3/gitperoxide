@@ -9,6 +9,9 @@ use super::Error;
 /// The reflog message git writes for remote-tracking refs updated by a push.
 const REFLOG_MESSAGE: &str = "update by push";
 
+/// How many symbolic refs are followed before giving up, as a guard against cycles.
+const MAX_SYMBOLIC_DEPTH: usize = 5;
+
 /// Point the remote-tracking ref of `remote_ref` at `new`.
 ///
 /// Only named remotes have remote-tracking refs; for a remote given only by URL nothing is done.
@@ -46,14 +49,26 @@ pub(crate) fn update(
         .try_into()
         .map_err(|err: gix::validate::reference::name::Error| Error::TrackingRef(err.into()))?;
     let repo = remote.repo();
-    match repo
-        .try_find_reference(name.as_ref())
-        .map_err(|err| Error::TrackingRef(err.into()))?
-    {
-        // Like git, leave a ref that already has the value alone, without a reflog entry.
-        Some(existing) if existing.target().try_id() == Some(new.as_ref()) => return Ok(()),
-        Some(_) => {}
-        None => check_name_conflicts(repo, &name)?,
+    // Like git, a symbolic remote-tracking ref is followed and the ref it points to is updated.
+    let mut target_name = name.clone();
+    let mut deref = false;
+    for _ in 0..MAX_SYMBOLIC_DEPTH {
+        let Some(existing) = repo
+            .try_find_reference(target_name.as_ref())
+            .map_err(|err| Error::TrackingRef(err.into()))?
+        else {
+            check_name_conflicts(repo, &target_name)?;
+            break;
+        };
+        match existing.target() {
+            // Like git, leave a ref that already has the value alone, without a reflog entry.
+            gix::refs::TargetRef::Object(id) if id == new.as_ref() => return Ok(()),
+            gix::refs::TargetRef::Object(_) => break,
+            gix::refs::TargetRef::Symbolic(next) => {
+                deref = true;
+                target_name = next.to_owned();
+            }
+        }
     }
     let edit = RefEdit {
         change: Change::Update {
@@ -66,7 +81,7 @@ pub(crate) fn update(
             new: gix::refs::Target::Object(new),
         },
         name,
-        deref: false,
+        deref,
     };
     // git writes the reflog entry even when no identity is configured, using a fallback one.
     let mut repo = repo.clone();
