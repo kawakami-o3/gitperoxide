@@ -8,3 +8,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
+gitperoxide = { path = "../gitperoxide" }
+tempfile = "3"
+tiny_http = "0.12"
