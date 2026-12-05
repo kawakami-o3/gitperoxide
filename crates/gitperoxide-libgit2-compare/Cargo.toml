@@ -1,0 +1,10 @@
+[package]
+name = "gitperoxide-libgit2-compare"
+description = "Records differences between gitperoxide checkout and libgit2's safe/force checkout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
