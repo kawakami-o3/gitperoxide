@@ -1,0 +1,10 @@
+[package]
+name = "gitperoxide-testsuite"
+description = "Behaviour test suite for gitperoxide, compared against the git CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
