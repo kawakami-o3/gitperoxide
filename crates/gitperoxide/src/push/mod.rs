@@ -58,6 +58,12 @@ pub enum Rejection {
     /// The remote ref points to an object that is not available locally, so whether the update is
     /// a fast-forward cannot be determined. Fetching first resolves this.
     FetchFirst,
+    /// The remote ref is a tag (below `refs/tags/`) that already exists. Tags are not moved
+    /// unless forced, even when the update is a fast-forward.
+    AlreadyExists,
+    /// The remote's value or the new value is not a commit (or a tag pointing to one), so the
+    /// update cannot be a fast-forward and needs to be forced.
+    NeedsForce,
     /// The remote refused the update, with the reason it gave.
     Remote(String),
 }
@@ -157,8 +163,8 @@ impl<'repo> Prepare<'repo> {
             configure_client,
             quiet,
         } = self;
-        let repo = remote.repo();
         let (new, remote_ref) = supported_update(&updates)?;
+        let repo = remote.repo();
 
         if repo
             .config_snapshot()
@@ -252,10 +258,20 @@ impl<'repo> Prepare<'repo> {
             ));
         }
 
+        // The checks and their order follow git's `set_ref_status_for_push()`.
+        if remote_ref.as_bstr().starts_with(b"refs/tags/") {
+            return Ok(rejected(remote_ref, Rejection::AlreadyExists));
+        }
         if !repo.has_object(old) {
             return Ok(rejected(remote_ref, Rejection::FetchFirst));
         }
-        if !is_ancestor(repo, old, new)? {
+        let (Some(old_commit), Some(new_commit)) = (
+            objects::peel_to_commit(repo, old)?,
+            objects::peel_to_commit(repo, new)?,
+        ) else {
+            return Ok(rejected(remote_ref, Rejection::NeedsForce));
+        };
+        if !is_ancestor(repo, old_commit, new_commit)? {
             return Ok(rejected(remote_ref, Rejection::NonFastForward));
         }
 
@@ -289,7 +305,11 @@ impl<'repo> Prepare<'repo> {
             .chain(advertised_alternates(&advertised))
             .filter(|id| repo.has_object(*id))
             .collect();
-        let to_send = objects::to_send(repo, new, &haves, should_interrupt)?;
+        // As in git, replacements (`refs/replace/`) apply to the fast-forward check above, but
+        // objects are selected and packed as they are stored.
+        let mut stored = repo.clone();
+        stored.objects.ignore_replacements = true;
+        let to_send = objects::to_send(&stored, new, &haves, should_interrupt)?;
 
         if should_interrupt.load(Ordering::Relaxed) {
             return Err(Error::Interrupted);

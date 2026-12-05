@@ -73,7 +73,8 @@ pub(crate) fn to_send(
     Ok(out)
 }
 
-fn peel_to_commit(
+/// The commit `id` points to, directly or through tags, or `None` if it does not point to one.
+pub(crate) fn peel_to_commit(
     repo: &gix::Repository,
     id: gix::ObjectId,
 ) -> Result<Option<gix::ObjectId>, Error> {

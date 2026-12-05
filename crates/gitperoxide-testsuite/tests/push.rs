@@ -68,6 +68,14 @@ impl Fixture {
         git::fsck(&self.srv);
         State {
             server_refs: git::refs(&self.srv),
+            client_remote_refs: git::run(
+                &self.client,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname) %(refname)",
+                    "refs/remotes/",
+                ],
+            ),
             tracking: git::rev_parse(&self.client, TRACKING),
             tracking_reflog: git::last_reflog_message(&self.client, TRACKING),
         }
@@ -85,6 +93,7 @@ impl Fixture {
 #[derive(Debug, PartialEq, Eq)]
 struct State {
     server_refs: String,
+    client_remote_refs: String,
     tracking: Option<String>,
     tracking_reflog: Option<String>,
 }
@@ -101,11 +110,20 @@ fn compare(
     format: Format,
     setup: impl Fn(&Fixture) -> (Remote, String),
 ) -> [(PushResult, State); 2] {
+    compare_ref(format, MAIN, setup)
+}
+
+/// Like [`compare`], pushing to `remote_ref`.
+fn compare_ref(
+    format: Format,
+    remote_ref: &str,
+    setup: impl Fn(&Fixture) -> (Remote, String),
+) -> [(PushResult, State); 2] {
     let drivers: [&dyn Driver; 2] = [&GitCli, &Gitperoxide];
     let results = drivers.map(|driver| {
         let fixture = Fixture::new(format);
         let (remote, local) = setup(&fixture);
-        let result = driver.push_fast_forward(&fixture.client, &remote, &local, MAIN);
+        let result = driver.push_fast_forward(&fixture.client, &remote, &local, remote_ref);
         (result, fixture.state())
     });
     assert_eq!(
@@ -207,6 +225,92 @@ fn unknown_remote_tip_is_rejected_as_fetch_first() {
         let fixture = Fixture::new(format);
         assert!(!state.server_refs.contains(&fixture.c2));
         assert_eq!(state.tracking.as_deref(), Some(fixture.c1.as_str()));
+    }
+}
+
+#[test]
+fn existing_tag_is_rejected_even_for_a_fast_forward() {
+    for format in Format::ALL {
+        let [(result, state), _] = compare_ref(format, "refs/tags/t", |f| {
+            f.push_from_client_directly(&format!("{}:refs/tags/t", f.c1));
+            (f.named(), f.c2.clone())
+        });
+        assert_eq!(
+            result,
+            PushResult::Rejected(Rejection::AlreadyExists),
+            "{format:?}"
+        );
+        let fixture = Fixture::new(format);
+        assert!(
+            state
+                .server_refs
+                .contains(&format!("{} refs/tags/t", fixture.c1))
+        );
+    }
+}
+
+#[test]
+fn only_the_first_matching_fetch_refspec_is_updated() {
+    for format in Format::ALL {
+        let [(result, state), _] = compare(format, |f| {
+            git::run(
+                &f.client,
+                &[
+                    "config",
+                    "--add",
+                    "remote.origin.fetch",
+                    "+refs/heads/main:refs/remotes/mirror/main",
+                ],
+            );
+            (f.named(), f.c2.clone())
+        });
+        assert_eq!(result, PushResult::Ok, "{format:?}");
+        assert!(!state.client_remote_refs.contains("refs/remotes/mirror/"));
+    }
+}
+
+#[test]
+fn tracking_ref_is_updated_without_a_configured_identity() {
+    for format in Format::ALL {
+        let [(result, state), _] = compare(format, |f| {
+            git::run(&f.client, &["config", "--unset", "user.name"]);
+            git::run(&f.client, &["config", "--unset", "user.email"]);
+            (f.named(), f.c2.clone())
+        });
+        assert_eq!(result, PushResult::Ok, "{format:?}");
+        assert_eq!(state.tracking_reflog.as_deref(), Some("update by push"));
+    }
+}
+
+/// Replacements apply to the fast-forward check but not to the objects sent, as in git.
+#[test]
+fn replacements_are_not_applied_to_sent_objects() {
+    for format in Format::ALL {
+        let [(result, _), _] = compare(format, |f| {
+            git::run(&f.client, &["checkout", "--quiet", "-b", "alt", &f.c1]);
+            let alt = git::commit(&f.client, "z", "z\n", "alt");
+            git::run(&f.client, &["checkout", "--quiet", "main"]);
+            git::run(&f.client, &["branch", "--quiet", "-D", "alt"]);
+            git::run(&f.client, &["replace", &f.c2, &alt]);
+            (f.named(), f.c2.clone())
+        });
+        assert_eq!(result, PushResult::Ok, "{format:?}");
+    }
+}
+
+#[test]
+fn objects_in_packs_are_sent_without_thin_deltas() {
+    for format in Format::ALL {
+        let [(result, _), _] = compare(format, |f| {
+            let lines: String = (0..2000).map(|n| format!("line {n}\n")).collect();
+            let c3 = git::commit(&f.client, "big", &lines, "c3");
+            f.push_from_client_directly(&format!("{c3}:{MAIN}"));
+            git::run(&f.client, &["fetch", "--quiet", "origin"]);
+            let c4 = git::commit(&f.client, "big", &format!("{lines}one more\n"), "c4");
+            git::run(&f.client, &["repack", "-adfq"]);
+            (f.named(), c4)
+        });
+        assert_eq!(result, PushResult::Ok, "{format:?}");
     }
 }
 

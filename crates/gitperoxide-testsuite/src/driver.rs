@@ -24,6 +24,10 @@ pub enum Rejection {
     NonFastForward,
     /// The remote's value is not known locally.
     FetchFirst,
+    /// The remote ref is an existing tag.
+    AlreadyExists,
+    /// The remote's value or the new value is not a commit.
+    NeedsForce,
     /// Refused for another reason.
     Other(String),
 }
@@ -90,6 +94,10 @@ impl Driver for GitCli {
                     Rejection::NonFastForward
                 } else if summary.contains("(fetch first)") {
                     Rejection::FetchFirst
+                } else if summary.contains("(already exists)") {
+                    Rejection::AlreadyExists
+                } else if summary.contains("(needs force)") {
+                    Rejection::NeedsForce
                 } else {
                     Rejection::Other(summary)
                 })
@@ -131,6 +139,12 @@ impl Driver for Gitperoxide {
                     }
                     push::Status::Rejected(push::Rejection::FetchFirst) => {
                         PushResult::Rejected(Rejection::FetchFirst)
+                    }
+                    push::Status::Rejected(push::Rejection::AlreadyExists) => {
+                        PushResult::Rejected(Rejection::AlreadyExists)
+                    }
+                    push::Status::Rejected(push::Rejection::NeedsForce) => {
+                        PushResult::Rejected(Rejection::NeedsForce)
                     }
                     push::Status::Rejected(other) => {
                         PushResult::Rejected(Rejection::Other(format!("{other:?}")))
