@@ -45,6 +45,16 @@ pub(crate) fn update(
         .as_bstr()
         .try_into()
         .map_err(|err: gix::validate::reference::name::Error| Error::TrackingRef(err.into()))?;
+    let repo = remote.repo();
+    match repo
+        .try_find_reference(name.as_ref())
+        .map_err(|err| Error::TrackingRef(err.into()))?
+    {
+        // Like git, leave a ref that already has the value alone, without a reflog entry.
+        Some(existing) if existing.target().try_id() == Some(new.as_ref()) => return Ok(()),
+        Some(_) => {}
+        None => check_name_conflicts(repo, &name)?,
+    }
     let edit = RefEdit {
         change: Change::Update {
             log: LogChange {
@@ -59,10 +69,59 @@ pub(crate) fn update(
         deref: false,
     };
     // git writes the reflog entry even when no identity is configured, using a fallback one.
-    let mut repo = remote.repo().clone();
+    let mut repo = repo.clone();
     repo.committer_or_set_generic_fallback()
         .map_err(|err| Error::TrackingRef(err.into()))?;
     repo.edit_reference(edit)
         .map_err(|err| Error::TrackingRef(err.into()))?;
+    Ok(())
+}
+
+/// Fail if creating `name` would conflict with an existing ref that is a directory of it or has it
+/// as a directory (`a` and `a/b`), as git refuses.
+///
+/// Both loose refs and packed refs are checked. A gix 0.91 ref transaction detects such a conflict
+/// with loose refs only, and would otherwise create `a/b` next to a packed `a`.
+fn check_name_conflicts(repo: &gix::Repository, name: &gix::refs::FullName) -> Result<(), Error> {
+    let conflict = |other: &[u8]| {
+        Error::TrackingRef(
+            format!(
+                "cannot create '{}' because '{}' exists",
+                name.as_bstr(),
+                other.as_bstr()
+            )
+            .into(),
+        )
+    };
+    let bytes = name.as_bstr().as_bytes();
+    let slashes = bytes
+        .iter()
+        .enumerate()
+        .filter(|(pos, byte)| **byte == b'/' && *pos > "refs".len())
+        .map(|(pos, _)| pos);
+    for pos in slashes {
+        let prefix = &bytes[..pos];
+        let Ok(prefix_name) = gix::refs::FullName::try_from(prefix.as_bstr()) else {
+            continue;
+        };
+        if repo
+            .try_find_reference(prefix_name.as_ref())
+            .map_err(|err| Error::TrackingRef(err.into()))?
+            .is_some()
+        {
+            return Err(conflict(prefix));
+        }
+    }
+    let below = format!("{}/", name.as_bstr());
+    let references = repo
+        .references()
+        .map_err(|err| Error::TrackingRef(err.into()))?;
+    let mut iter = references
+        .prefixed(below.as_str())
+        .map_err(|err| Error::TrackingRef(err.into()))?;
+    if let Some(existing) = iter.next() {
+        let existing = existing.map_err(|err| Error::TrackingRef(err.into()))?;
+        return Err(conflict(existing.name().as_bstr()));
+    }
     Ok(())
 }

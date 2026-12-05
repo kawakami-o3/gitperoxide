@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gitperoxide::gix;
 use gitperoxide::push;
 use gitperoxide_testsuite::driver::{
-    Driver, GitCli, Gitperoxide, PushResult, Rejection, Remote, push_with_gitperoxide,
+    Driver, Expect, GitCli, Gitperoxide, PushResult, Rejection, Remote, push_with_gitperoxide,
 };
 use gitperoxide_testsuite::git::{self, Format};
 use gitperoxide_testsuite::server::Server;
@@ -29,6 +29,15 @@ struct Fixture {
 
 impl Fixture {
     fn new(format: Format) -> Fixture {
+        Fixture::create(format, false)
+    }
+
+    /// Like [`Fixture::new`], but the server's repository is empty and nothing was fetched.
+    fn with_empty_server(format: Format) -> Fixture {
+        Fixture::create(format, true)
+    }
+
+    fn create(format: Format, empty_server: bool) -> Fixture {
         let dir = tempfile::tempdir().expect("create temporary directory");
         let client = dir.path().join("client");
         let root = dir.path().join("root");
@@ -36,14 +45,18 @@ impl Fixture {
         git::init(&client, format, false);
         git::init(&srv, format, true);
         let c1 = git::commit(&client, "a", "a\n", "c1");
-        git::run(&client, &["push", "--quiet", path(&srv), "main"]);
+        if !empty_server {
+            git::run(&client, &["push", "--quiet", path(&srv), "main"]);
+        }
 
         let server = Server::start(&root);
         git::run(
             &client,
             &["remote", "add", "origin", &server.url("srv.git")],
         );
-        git::run(&client, &["fetch", "--quiet", "origin"]);
+        if !empty_server {
+            git::run(&client, &["fetch", "--quiet", "origin"]);
+        }
         let c2 = git::commit(&client, "b", "b\n", "c2");
         Fixture {
             _dir: dir,
@@ -78,6 +91,15 @@ impl Fixture {
             ),
             tracking: git::rev_parse(&self.client, TRACKING),
             tracking_reflog: git::last_reflog_message(&self.client, TRACKING),
+            tracking_reflog_len: git::output(
+                &self.client,
+                &["reflog", "show", "--format=%gs", TRACKING],
+            )
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+            .count(),
+            receive_pack_posts: self.server.receive_pack_posts(),
         }
     }
 
@@ -96,6 +118,8 @@ struct State {
     client_remote_refs: String,
     tracking: Option<String>,
     tracking_reflog: Option<String>,
+    tracking_reflog_len: usize,
+    receive_pack_posts: usize,
 }
 
 fn path(p: &Path) -> &str {
@@ -119,11 +143,22 @@ fn compare_ref(
     remote_ref: &str,
     setup: impl Fn(&Fixture) -> (Remote, String),
 ) -> [(PushResult, State); 2] {
+    compare_with(format, Fixture::new, remote_ref, Expect::FastForward, setup)
+}
+
+/// Like [`compare`], with the fixture made by `fixture`, pushing to `remote_ref` under `expect`.
+fn compare_with(
+    format: Format,
+    fixture: fn(Format) -> Fixture,
+    remote_ref: &str,
+    expect: Expect,
+    setup: impl Fn(&Fixture) -> (Remote, String),
+) -> [(PushResult, State); 2] {
     let drivers: [&dyn Driver; 2] = [&GitCli, &Gitperoxide];
     let results = drivers.map(|driver| {
-        let fixture = Fixture::new(format);
+        let fixture = fixture(format);
         let (remote, local) = setup(&fixture);
-        let result = driver.push_fast_forward(&fixture.client, &remote, &local, remote_ref);
+        let result = driver.push(&fixture.client, &remote, &local, remote_ref, expect);
         (result, fixture.state())
     });
     assert_eq!(
@@ -340,34 +375,6 @@ fn objects_in_packs_are_sent_without_thin_deltas() {
     }
 }
 
-/// A tag object as the new value is not supported yet.
-#[test]
-fn tag_object_as_new_value_is_unsupported() {
-    for format in Format::ALL {
-        let fixture = Fixture::new(format);
-        let before = fixture.state();
-        git::run(
-            &fixture.client,
-            &["tag", "-a", "-m", "m", "v1", &fixture.c2],
-        );
-        let tag = git::run(&fixture.client, &["rev-parse", "v1"]);
-        let result = push_with_gitperoxide(
-            &fixture.client,
-            &fixture.named(),
-            vec![push::Update {
-                local: Some(gix::ObjectId::from_hex(tag.as_bytes()).expect("valid id")),
-                remote_ref: MAIN.try_into().expect("valid ref name"),
-                expect: push::Expect::FastForward,
-            }],
-        );
-        assert!(
-            matches!(result, Err(push::Error::Unsupported(_))),
-            "{format:?}: {result:?}"
-        );
-        assert_eq!(fixture.state(), before, "{format:?}");
-    }
-}
-
 /// Updates gitperoxide does not support yet fail before anything is sent.
 #[test]
 fn unsupported_updates_are_errors() {
@@ -380,14 +387,11 @@ fn unsupported_updates_are_errors() {
             remote_ref: remote_ref.try_into().expect("valid ref name"),
             expect,
         };
-        let c1 = Some(fixture.c1.as_str());
         let c2 = Some(fixture.c2.as_str());
+        let tree = git::run(&fixture.client, &["rev-parse", "HEAD^{tree}"]);
+        let tree_tag = tag_of_tree(&fixture.client);
         let cases: Vec<(&str, Vec<push::Update>)> = vec![
             ("no update", vec![]),
-            (
-                "new ref",
-                vec![update(c2, "refs/heads/new", push::Expect::FastForward)],
-            ),
             (
                 "delete",
                 vec![update(None, MAIN, push::Expect::FastForward)],
@@ -397,17 +401,28 @@ fn unsupported_updates_are_errors() {
                 "exactly",
                 vec![update(c2, MAIN, push::Expect::Exactly(id(&fixture.c1)))],
             ),
-            ("absent", vec![update(c2, MAIN, push::Expect::Absent)]),
+            (
+                "tree as new value",
+                vec![update(
+                    Some(&tree),
+                    "refs/heads/new",
+                    push::Expect::FastForward,
+                )],
+            ),
+            (
+                "tag of a tree as new value",
+                vec![update(
+                    Some(&tree_tag),
+                    "refs/tags/tt",
+                    push::Expect::FastForward,
+                )],
+            ),
             (
                 "several",
                 vec![
                     update(c2, MAIN, push::Expect::FastForward),
                     update(c2, "refs/heads/other", push::Expect::FastForward),
                 ],
-            ),
-            (
-                "unchanged",
-                vec![update(c1, MAIN, push::Expect::FastForward)],
             ),
         ];
         for (name, updates) in cases {
@@ -417,6 +432,315 @@ fn unsupported_updates_are_errors() {
                 "{format:?} {name}: {result:?}"
             );
             assert_eq!(fixture.state(), before, "{format:?} {name}");
+        }
+    }
+}
+
+/// Create an annotated tag object pointing to the tree of `HEAD`, without a ref, and return its id.
+fn tag_of_tree(repo: &Path) -> String {
+    let tree = git::run(repo, &["rev-parse", "HEAD^{tree}"]);
+    let content = format!(
+        "object {tree}\ntype tree\ntag tt\ntagger {} <{}> 1700000000 +0000\n\nm\n",
+        git::NAME,
+        git::EMAIL
+    );
+    let file = repo.join("tag-content");
+    std::fs::write(&file, content).expect("write tag content");
+    git::run(repo, &["hash-object", "-t", "tag", "-w", path(&file)])
+}
+
+/// Changes a fixture before the push.
+type Prepare = fn(&Fixture);
+/// Prepares a fixture and returns the object to push.
+type MakeLocal = fn(&Fixture) -> String;
+
+/// Run a comparison for `remote_ref` and `expect` with the default fixture.
+fn compare_expect(
+    format: Format,
+    remote_ref: &str,
+    expect: Expect,
+    setup: impl Fn(&Fixture) -> (Remote, String),
+) -> [(PushResult, State); 2] {
+    compare_with(format, Fixture::new, remote_ref, expect, setup)
+}
+
+#[test]
+fn new_branch_is_created() {
+    for format in Format::ALL {
+        for expect in [Expect::FastForward, Expect::Absent] {
+            let [(result, state), _] = compare_expect(format, "refs/heads/new", expect, |f| {
+                (f.named(), f.c2.clone())
+            });
+            assert_eq!(result, PushResult::Ok, "{format:?} {expect:?}");
+            assert!(
+                state
+                    .client_remote_refs
+                    .lines()
+                    .any(|line| line.ends_with(" refs/remotes/origin/new")),
+                "{format:?} {expect:?}: {state:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn new_ref_in_other_namespace_is_created() {
+    for format in Format::ALL {
+        let [(result, state), _] =
+            compare_ref(format, "refs/custom/x", |f| (f.url(), f.c2.clone()));
+        assert_eq!(result, PushResult::Ok, "{format:?}");
+        assert!(state.server_refs.contains(" refs/custom/x"), "{format:?}");
+    }
+}
+
+#[test]
+fn first_push_to_an_empty_repository() {
+    for format in Format::ALL {
+        for expect in [Expect::FastForward, Expect::Absent] {
+            let [(result, state), _] =
+                compare_with(format, Fixture::with_empty_server, MAIN, expect, |f| {
+                    (f.named(), f.c2.clone())
+                });
+            assert_eq!(result, PushResult::Ok, "{format:?} {expect:?}");
+            assert_eq!(state.receive_pack_posts, 1, "{format:?} {expect:?}");
+            assert_eq!(state.tracking_reflog.as_deref(), Some("update by push"));
+        }
+    }
+}
+
+#[test]
+fn up_to_date_sends_nothing_and_aligns_the_tracking_ref() {
+    for format in Format::ALL {
+        let cases: [(&str, Prepare); 3] = [
+            ("tracking ref missing", |f| {
+                f.push_from_client_directly(&format!("{}:{MAIN}", f.c2));
+                git::run(&f.client, &["update-ref", "-d", TRACKING]);
+            }),
+            ("tracking ref stale", |f| {
+                f.push_from_client_directly(&format!("{}:{MAIN}", f.c2));
+            }),
+            ("tracking ref equal", |f| {
+                f.push_from_client_directly(&format!("{}:{MAIN}", f.c2));
+                git::run(&f.client, &["fetch", "--quiet", "origin"]);
+            }),
+        ];
+        for (name, prepare) in cases {
+            for expect in [Expect::FastForward, Expect::Absent] {
+                let [(result, state), _] = compare_expect(format, MAIN, expect, |f| {
+                    prepare(f);
+                    (f.named(), f.c2.clone())
+                });
+                assert_eq!(result, PushResult::UpToDate, "{format:?} {name} {expect:?}");
+                assert_eq!(state.receive_pack_posts, 0, "{format:?} {name} {expect:?}");
+                assert_eq!(
+                    state.tracking.as_deref(),
+                    Some(Fixture::new(format).c2.as_str())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn absent_is_rejected_as_stale_when_the_remote_has_another_value() {
+    for format in Format::ALL {
+        // An existing branch, an existing tag, and a remote value not known locally: in git's
+        // order, the lease is checked before the tag and fetch-first rules.
+        let cases: [(&str, &str, Prepare); 3] = [
+            ("existing branch", MAIN, |_| {}),
+            ("existing tag", "refs/tags/t", |f| {
+                f.push_from_client_directly(&format!("{}:refs/tags/t", f.c1));
+            }),
+            ("unknown remote value", MAIN, |f| {
+                let parent = f.client.parent().expect("has parent");
+                let other = parent.join("other");
+                git::run(parent, &["clone", "--quiet", path(&f.srv), path(&other)]);
+                git::commit(&other, "d", "d\n", "elsewhere");
+                git::run(&other, &["push", "--quiet", "origin", "main"]);
+            }),
+        ];
+        for (name, remote_ref, prepare) in cases {
+            let [(result, state), _] = compare_expect(format, remote_ref, Expect::Absent, |f| {
+                prepare(f);
+                (f.named(), f.c2.clone())
+            });
+            assert_eq!(
+                result,
+                PushResult::Rejected(Rejection::Stale),
+                "{format:?} {name}"
+            );
+            assert_eq!(state.receive_pack_posts, 0, "{format:?} {name}");
+        }
+    }
+}
+
+#[test]
+fn existing_tag_with_the_same_value_is_up_to_date() {
+    for format in Format::ALL {
+        let [(result, state), _] = compare_ref(format, "refs/tags/t", |f| {
+            f.push_from_client_directly(&format!("{}:refs/tags/t", f.c1));
+            (f.named(), f.c1.clone())
+        });
+        assert_eq!(result, PushResult::UpToDate, "{format:?}");
+        assert_eq!(state.receive_pack_posts, 0, "{format:?}");
+    }
+}
+
+#[test]
+fn pre_send_rejections_send_nothing() {
+    for format in Format::ALL {
+        let [(_, state), _] = compare_ref(format, "refs/tags/t", |f| {
+            f.push_from_client_directly(&format!("{}:refs/tags/t", f.c1));
+            (f.named(), f.c2.clone())
+        });
+        assert_eq!(state.receive_pack_posts, 0, "{format:?}");
+    }
+}
+
+#[test]
+fn new_tags_are_created() {
+    for format in Format::ALL {
+        let cases: [(&str, MakeLocal); 4] = [
+            ("lightweight tag", |f| f.c2.clone()),
+            ("annotated tag of a commit the remote lacks", |f| {
+                git::run(&f.client, &["tag", "-a", "-m", "m", "v1", &f.c2]);
+                git::run(&f.client, &["rev-parse", "v1"])
+            }),
+            ("annotated tag of a commit the remote has", |f| {
+                git::run(&f.client, &["tag", "-a", "-m", "m", "v1", &f.c1]);
+                git::run(&f.client, &["rev-parse", "v1"])
+            }),
+            ("tag of a tag", |f| {
+                git::run(&f.client, &["tag", "-a", "-m", "inner", "inner", &f.c2]);
+                git::run(&f.client, &["tag", "-a", "-m", "outer", "v1", "inner"]);
+                git::run(&f.client, &["rev-parse", "v1"])
+            }),
+        ];
+        for (name, make) in cases {
+            let [(result, state), _] = compare_ref(format, "refs/tags/v1", |f| {
+                let local = make(f);
+                (f.named(), local)
+            });
+            assert_eq!(result, PushResult::Ok, "{format:?} {name}");
+            assert!(
+                state.server_refs.contains(" refs/tags/v1"),
+                "{format:?} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn remote_refuses_an_annotated_tag_as_a_branch() {
+    for format in Format::ALL {
+        let [(result, state), _] = compare_ref(format, "refs/heads/new", |f| {
+            git::run(&f.client, &["tag", "-a", "-m", "m", "v1", &f.c2]);
+            (f.named(), git::run(&f.client, &["rev-parse", "v1"]))
+        });
+        assert!(
+            matches!(result, PushResult::Rejected(Rejection::Remote(_))),
+            "{format:?}: {result:?}"
+        );
+        assert!(!state.server_refs.contains("refs/heads/new"), "{format:?}");
+    }
+}
+
+#[test]
+fn ref_names_outside_refs_are_errors() {
+    for format in Format::ALL {
+        let fixture = Fixture::new(format);
+        let before = fixture.state();
+        let result = push_with_gitperoxide(
+            &fixture.client,
+            &fixture.named(),
+            vec![push::Update {
+                local: Some(gix::ObjectId::from_hex(fixture.c2.as_bytes()).expect("valid id")),
+                remote_ref: "HEAD".try_into().expect("valid ref name"),
+                expect: push::Expect::FastForward,
+            }],
+        );
+        assert!(
+            matches!(result, Err(push::Error::InvalidRefName(_))),
+            "{format:?}: {result:?}"
+        );
+        assert_eq!(fixture.state(), before, "{format:?}");
+    }
+}
+
+/// Create `name` at `c1` as a packed ref without a reflog, as `git clone` leaves remote-tracking
+/// refs.
+fn create_packed_without_reflog(f: &Fixture, name: &str) {
+    git::run(
+        &f.client,
+        &[
+            "-c",
+            "core.logAllRefUpdates=false",
+            "update-ref",
+            name,
+            &f.c1,
+        ],
+    );
+    git::run(&f.client, &["pack-refs", "--all"]);
+    assert!(
+        git::last_reflog_message(&f.client, name).is_none(),
+        "{name} has no reflog"
+    );
+}
+
+/// When the remote accepted an update but the remote-tracking ref cannot be created because of a
+/// name conflict, the push succeeds, the failure is reported, and no conflicting refs appear.
+#[test]
+fn tracking_ref_name_conflicts_do_not_fail_the_push() {
+    let cases: [(&str, &str, Prepare); 4] = [
+        ("loose ref is a directory of it", "refs/heads/a/b", |f| {
+            git::run(&f.client, &["update-ref", "refs/remotes/origin/a", &f.c1]);
+        }),
+        ("packed ref is a directory of it", "refs/heads/a/b", |f| {
+            create_packed_without_reflog(f, "refs/remotes/origin/a");
+        }),
+        ("packed ref is below it", "refs/heads/x", |f| {
+            create_packed_without_reflog(f, "refs/remotes/origin/x/y");
+        }),
+        ("up to date with a packed conflict", "refs/heads/a/b", |f| {
+            f.push_from_client_directly(&format!("{}:refs/heads/a/b", f.c2));
+            create_packed_without_reflog(f, "refs/remotes/origin/a");
+        }),
+    ];
+    for format in Format::ALL {
+        for (name, remote_ref, prepare) in cases {
+            let [(result, state), _] = compare_ref(format, remote_ref, |f| {
+                prepare(f);
+                (f.named(), f.c2.clone())
+            });
+            assert!(
+                matches!(result, PushResult::Ok | PushResult::UpToDate),
+                "{format:?} {name}: {result:?}"
+            );
+            let tracking = remote_ref.replace("refs/heads/", "refs/remotes/origin/");
+            assert!(
+                !state
+                    .client_remote_refs
+                    .lines()
+                    .any(|line| line.ends_with(&format!(" {tracking}"))),
+                "{format:?} {name}: {state:?}"
+            );
+
+            let fixture = Fixture::new(format);
+            prepare(&fixture);
+            let outcome = push_with_gitperoxide(
+                &fixture.client,
+                &fixture.named(),
+                vec![push::Update {
+                    local: Some(gix::ObjectId::from_hex(fixture.c2.as_bytes()).expect("valid id")),
+                    remote_ref: remote_ref.try_into().expect("valid ref name"),
+                    expect: push::Expect::FastForward,
+                }],
+            )
+            .expect("the push succeeds");
+            assert!(
+                outcome.updates[0].tracking_ref_error.is_some(),
+                "{format:?} {name}: {outcome:?}"
+            );
         }
     }
 }
