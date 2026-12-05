@@ -298,19 +298,73 @@ fn replacements_are_not_applied_to_sent_objects() {
     }
 }
 
+/// Objects stored as deltas are sent, including a delta whose base the remote does not get.
 #[test]
 fn objects_in_packs_are_sent_without_thin_deltas() {
+    // Each version appends lines, so the newest blob is the largest and git uses it as the base.
+    fn big(version: usize) -> String {
+        (0..2000 + version * 10)
+            .map(|n| format!("line {n} with enough constant text to make deltas worthwhile\n"))
+            .collect()
+    }
     for format in Format::ALL {
         let [(result, _), _] = compare(format, |f| {
-            let lines: String = (0..2000).map(|n| format!("line {n}\n")).collect();
-            let c3 = git::commit(&f.client, "big", &lines, "c3");
-            f.push_from_client_directly(&format!("{c3}:{MAIN}"));
-            git::run(&f.client, &["fetch", "--quiet", "origin"]);
-            let c4 = git::commit(&f.client, "big", &format!("{lines}one more\n"), "c4");
-            git::run(&f.client, &["repack", "-adfq"]);
-            (f.named(), c4)
+            let c = &f.client;
+            git::commit(c, "big", &big(1), "v1");
+            let v2 = git::commit(c, "big", &big(2), "v2");
+            let v3 = git::commit(c, "big", &big(3), "v3");
+            git::run(c, &["branch", "later", &v3]);
+            git::run(c, &["reset", "--quiet", "--hard", &v2]);
+            git::run(c, &["repack", "-adfq"]);
+            // The pushed blob of v2 must be a delta against the blob of v3, which is not pushed.
+            let v2_blob = git::run(c, &["rev-parse", &format!("{v2}:big")]);
+            let v3_blob = git::run(c, &["rev-parse", &format!("{v3}:big")]);
+            let pack_dir = c.join(".git/objects/pack");
+            let index = std::fs::read_dir(&pack_dir)
+                .expect("pack directory exists")
+                .map(|entry| entry.expect("readable directory entry").path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "idx"))
+                .expect("repack wrote a pack");
+            let layout = git::run(c, &["verify-pack", "-v", path(&index)]);
+            let v2_line = layout
+                .lines()
+                .find(|line| line.starts_with(&v2_blob))
+                .expect("blob of v2 is packed");
+            assert!(
+                v2_line.ends_with(&v3_blob),
+                "blob of v2 is not a delta against v3: {v2_line}"
+            );
+            (f.named(), v2)
         });
         assert_eq!(result, PushResult::Ok, "{format:?}");
+    }
+}
+
+/// A tag object as the new value is not supported yet.
+#[test]
+fn tag_object_as_new_value_is_unsupported() {
+    for format in Format::ALL {
+        let fixture = Fixture::new(format);
+        let before = fixture.state();
+        git::run(
+            &fixture.client,
+            &["tag", "-a", "-m", "m", "v1", &fixture.c2],
+        );
+        let tag = git::run(&fixture.client, &["rev-parse", "v1"]);
+        let result = push_with_gitperoxide(
+            &fixture.client,
+            &fixture.named(),
+            vec![push::Update {
+                local: Some(gix::ObjectId::from_hex(tag.as_bytes()).expect("valid id")),
+                remote_ref: MAIN.try_into().expect("valid ref name"),
+                expect: push::Expect::FastForward,
+            }],
+        );
+        assert!(
+            matches!(result, Err(push::Error::Unsupported(_))),
+            "{format:?}: {result:?}"
+        );
+        assert_eq!(fixture.state(), before, "{format:?}");
     }
 }
 

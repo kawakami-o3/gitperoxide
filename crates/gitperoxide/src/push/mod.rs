@@ -305,6 +305,12 @@ impl<'repo> Prepare<'repo> {
             .chain(advertised_alternates(&advertised))
             .filter(|id| repo.has_object(*id))
             .collect();
+        if new_commit != new {
+            return Err(Error::Unsupported(
+                "pushing an object other than a commit".into(),
+            ));
+        }
+
         // As in git, replacements (`refs/replace/`) apply to the fast-forward check above, but
         // objects are selected and packed as they are stored.
         let mut stored = repo.clone();

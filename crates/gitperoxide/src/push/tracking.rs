@@ -31,7 +31,13 @@ pub(crate) fn update(
         object: None,
     };
     let outcome = group.match_lhs(std::iter::once(item));
-    let Some(local) = outcome.mappings.into_iter().find_map(|mapping| mapping.rhs) else {
+    // Mappings of refspecs naming an object id come first; they do not name the ref.
+    let Some(local) = outcome
+        .mappings
+        .into_iter()
+        .filter(|mapping| mapping.item_index.is_some())
+        .find_map(|mapping| mapping.rhs)
+    else {
         return Ok(());
     };
     let name: gix::refs::FullName = local
