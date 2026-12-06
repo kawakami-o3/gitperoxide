@@ -1,10 +1,10 @@
 //! A receive-pack client over HTTP(S) (protocol v0/v1).
 //!
-//! Supported so far: a single update that creates a ref or fast-forwards an existing one
-//! ([`Expect::FastForward`] or [`Expect::Absent`]). Other kinds of updates (deleting refs, forced
-//! or conditional updates, several updates at once) are rejected with [`Error::Unsupported`]
-//! before connecting. A new value that leads to neither a commit nor a tag pointing to one is
-//! rejected with [`Error::Unsupported`] after the handshake, before any update is sent.
+//! Supported so far: a single update that creates or updates a ref, under any [`Expect`]. Other
+//! kinds of updates (deleting refs, several updates at once) are rejected with
+//! [`Error::Unsupported`] before connecting. A new value that leads to neither a commit nor a tag
+//! pointing to one is rejected with [`Error::Unsupported`] after the handshake, before any update
+//! is sent.
 
 mod error;
 mod objects;
@@ -33,9 +33,13 @@ pub enum Expect {
     /// Create the ref if the remote does not have it; otherwise only send the update if it is a
     /// fast-forward from the remote's current value.
     FastForward,
-    /// Send the update whatever the remote's current value is.
+    /// Send the update whatever the remote's current value is, even if the update is not a
+    /// fast-forward, the ref is an existing tag, or the remote's value is not available locally.
     Force,
-    /// Only send the update if the remote ref currently points to this object.
+    /// Only send the update if the remote ref currently points to this object, and then send it as
+    /// [`Expect::Force`] would. The object does not need to be available locally.
+    ///
+    /// With the null id, this is the same as [`Expect::Absent`].
     Exactly(gix::ObjectId),
     /// Only send the update if the remote does not have the ref. If the remote already has the
     /// new value, nothing is sent and the result is [`Status::UpToDate`].
@@ -181,6 +185,17 @@ impl<'repo> Prepare<'repo> {
         } = self;
         let (new, remote_ref, expect) = supported_update(&updates)?;
         let repo = remote.repo();
+        let expect = match expect {
+            Expect::Exactly(expected) if expected.kind() != repo.object_hash() => {
+                return Err(Error::InvalidUpdate(format!(
+                    "the expected value {expected} is not a {} object id",
+                    repo.object_hash()
+                )));
+            }
+            // Like git's `--force-with-lease=<ref>:<null id>`.
+            Expect::Exactly(expected) if expected.is_null() => Expect::Absent,
+            expect => expect,
+        };
 
         if repo
             .config_snapshot()
@@ -270,10 +285,17 @@ impl<'repo> Prepare<'repo> {
                 update_tracking(&remote, remote_ref, new),
             ));
         }
-        if expect == Expect::Absent && old.is_some() {
+        let stale = match &expect {
+            Expect::Absent => old.is_some(),
+            Expect::Exactly(expected) => old != Some(*expected),
+            Expect::FastForward | Expect::Force => false,
+        };
+        if stale {
             return Ok(rejected(remote_ref, Rejection::Stale));
         }
-        if let Some(old) = old {
+        // A forced update, or one whose expected value matched, skips the remaining checks.
+        let forced = matches!(expect, Expect::Force | Expect::Exactly(_));
+        if let Some(old) = old.filter(|_| !forced) {
             if remote_ref.as_bstr().starts_with(b"refs/tags/") {
                 return Ok(rejected(remote_ref, Rejection::AlreadyExists));
             }
@@ -412,15 +434,7 @@ fn supported_update(
     let new = update
         .local
         .ok_or_else(|| Error::Unsupported("deleting a remote ref".into()))?;
-    match update.expect {
-        Expect::FastForward | Expect::Absent => {
-            Ok((new, &update.remote_ref, update.expect.clone()))
-        }
-        Expect::Force => Err(Error::Unsupported("forced updates (Expect::Force)".into())),
-        Expect::Exactly(_) => Err(Error::Unsupported(
-            "conditional updates (Expect::Exactly)".into(),
-        )),
-    }
+    Ok((new, &update.remote_ref, update.expect.clone()))
 }
 
 fn outcome(
