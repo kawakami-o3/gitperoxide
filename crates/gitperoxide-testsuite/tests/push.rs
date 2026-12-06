@@ -464,7 +464,7 @@ fn objects_in_packs_are_sent_without_thin_deltas() {
     }
 }
 
-/// Updates gitperoxide does not support yet fail before anything is sent.
+/// Updates gitperoxide does not support fail before any update is sent.
 #[test]
 fn unsupported_updates_are_errors() {
     for format in Format::ALL {
