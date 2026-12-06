@@ -390,6 +390,7 @@ name = "gitperoxide-testsuite"
 version = "0.1.0"
 dependencies = [
  "gitperoxide",
+ "gix",
  "tempfile",
  "tiny_http",
 ]
@@ -448,6 +449,7 @@ dependencies = [
  "gix-worktree-stream",
  "gix-zlib",
  "nonempty",
+ "prodash",
  "smallvec",
 ]
 

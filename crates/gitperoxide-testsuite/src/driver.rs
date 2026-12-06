@@ -43,6 +43,10 @@ pub enum Rejection {
     AlreadyExists,
     /// The remote's value or the new value is not a commit.
     NeedsForce,
+    /// The remote does not accept deleting refs.
+    DeletesNotSupported,
+    /// The push is atomic and another update was rejected before sending.
+    AtomicPushFailed,
     /// The remote refused it, with this reason.
     Remote(String),
     /// Refused for another reason.
@@ -52,20 +56,91 @@ pub enum Rejection {
 /// The result of pushing one update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushResult {
-    /// The remote ref now has the pushed value.
+    /// The remote ref now has the pushed value, or was deleted.
     Ok,
     /// The remote ref already had the value; nothing was sent for it.
     UpToDate,
     /// The update was refused.
     Rejected(Rejection),
-    /// The push failed as a whole.
+    /// The push failed as a whole, with this message. Messages are not compared between
+    /// implementations.
     Error(String),
+}
+
+/// One update of a push.
+#[derive(Debug, Clone)]
+pub struct UpdateSpec {
+    /// The object id to push, or `None` to delete the remote ref.
+    pub local: Option<String>,
+    /// The full name of the remote ref.
+    pub remote_ref: String,
+    /// The condition under which it is sent.
+    pub expect: Expect,
+}
+
+impl UpdateSpec {
+    /// Push `local` to `remote_ref` under `expect`.
+    pub fn new(local: &str, remote_ref: &str, expect: Expect) -> UpdateSpec {
+        UpdateSpec {
+            local: Some(local.to_owned()),
+            remote_ref: remote_ref.to_owned(),
+            expect,
+        }
+    }
+
+    /// Delete `remote_ref` under `expect`.
+    pub fn delete(remote_ref: &str, expect: Expect) -> UpdateSpec {
+        UpdateSpec {
+            local: None,
+            remote_ref: remote_ref.to_owned(),
+            expect,
+        }
+    }
+}
+
+/// A push of any number of updates.
+#[derive(Debug, Clone)]
+pub struct PushRequest {
+    /// Where to push to.
+    pub remote: Remote,
+    /// The updates, in order.
+    pub updates: Vec<UpdateSpec>,
+    /// Apply all updates or none.
+    pub atomic: bool,
+    /// Push options to send.
+    pub push_options: Vec<String>,
+}
+
+impl PushRequest {
+    /// A non-atomic push of `updates` to `remote` without push options.
+    pub fn new(remote: Remote, updates: Vec<UpdateSpec>) -> PushRequest {
+        PushRequest {
+            remote,
+            updates,
+            atomic: false,
+            push_options: Vec::new(),
+        }
+    }
+}
+
+/// What a push reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushReport {
+    /// One result per update, in the order of the request. If the push failed as a whole, each
+    /// update has [`PushResult::Error`].
+    pub results: Vec<PushResult>,
+    /// The lines of the remote's messages (side-band 2), without the `remote: ` prefix and
+    /// trailing whitespace.
+    pub remote_messages: Vec<String>,
 }
 
 /// Operations a scenario performs, independent of the implementation.
 pub trait Driver {
     /// A name for messages.
     fn name(&self) -> &'static str;
+
+    /// Run `request` in `repo`.
+    fn push_all(&self, repo: &Path, request: &PushRequest) -> PushReport;
 
     /// Push `local` (an object id) to `remote_ref` of `remote` under the condition `expect`.
     fn push(
@@ -75,7 +150,16 @@ pub trait Driver {
         local: &str,
         remote_ref: &str,
         expect: Expect,
-    ) -> PushResult;
+    ) -> PushResult {
+        let request = PushRequest::new(
+            remote.clone(),
+            vec![UpdateSpec::new(local, remote_ref, expect)],
+        );
+        self.push_all(repo, &request)
+            .results
+            .pop()
+            .expect("one result per update")
+    }
 }
 
 /// The reference implementation.
@@ -86,67 +170,103 @@ impl Driver for GitCli {
         "git"
     }
 
-    fn push(
-        &self,
-        repo: &Path,
-        remote: &Remote,
-        local: &str,
-        remote_ref: &str,
-        expect: Expect,
-    ) -> PushResult {
-        let target = match remote {
+    fn push_all(&self, repo: &Path, request: &PushRequest) -> PushReport {
+        let target = match &request.remote {
             Remote::Named(name) => name,
             Remote::Url(url) => url,
         };
-        let refspec = match expect {
-            Expect::Force => format!("+{local}:{remote_ref}"),
-            _ => format!("{local}:{remote_ref}"),
-        };
-        let lease = match &expect {
-            Expect::Absent => Some(format!("--force-with-lease={remote_ref}:")),
-            Expect::Exactly(old) => Some(format!("--force-with-lease={remote_ref}:{old}")),
-            Expect::FastForward | Expect::Force => None,
-        };
-        let mut args = vec!["push", "--porcelain"];
-        if let Some(lease) = &lease {
-            args.push(lease);
+        let mut args: Vec<String> = vec!["push".into(), "--porcelain".into()];
+        if request.atomic {
+            args.push("--atomic".into());
         }
-        args.extend([target.as_str(), refspec.as_str()]);
+        for option in &request.push_options {
+            args.push(format!("--push-option={option}"));
+        }
+        for update in &request.updates {
+            let remote_ref = &update.remote_ref;
+            match &update.expect {
+                Expect::Absent => args.push(format!("--force-with-lease={remote_ref}:")),
+                Expect::Exactly(old) => args.push(format!("--force-with-lease={remote_ref}:{old}")),
+                Expect::FastForward | Expect::Force => {}
+            }
+        }
+        args.push(target.clone());
+        for update in &request.updates {
+            let force = if update.expect == Expect::Force {
+                "+"
+            } else {
+                ""
+            };
+            let local = update.local.as_deref().unwrap_or_default();
+            args.push(format!("{force}{local}:{}", update.remote_ref));
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = git::output(repo, &args);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let line = stdout.lines().find_map(|line| {
-            let mut fields = line.split('\t');
-            let flag = fields.next()?;
-            let (_, to) = fields.next()?.split_once(':')?;
-            let summary = fields.next().unwrap_or_default();
-            (to == remote_ref).then(|| (flag.to_owned(), summary.to_owned()))
-        });
-        match line {
-            Some((flag, _)) if flag == " " || flag == "*" || flag == "+" => PushResult::Ok,
-            Some((flag, _)) if flag == "=" => PushResult::UpToDate,
-            Some((flag, summary)) if flag == "!" => PushResult::Rejected(
-                if let Some(reason) = summary
-                    .strip_prefix("[remote rejected] (")
-                    .and_then(|rest| rest.strip_suffix(')'))
-                {
-                    Rejection::Remote(reason.to_owned())
-                } else if summary.contains("(stale info)") {
-                    Rejection::Stale
-                } else if summary.contains("(non-fast-forward)") {
-                    Rejection::NonFastForward
-                } else if summary.contains("(fetch first)") {
-                    Rejection::FetchFirst
-                } else if summary.contains("(already exists)") {
-                    Rejection::AlreadyExists
-                } else if summary.contains("(needs force)") {
-                    Rejection::NeedsForce
-                } else {
-                    Rejection::Other(summary)
-                },
-            ),
-            _ => PushResult::Error(format!("{stdout}{}", String::from_utf8_lossy(&out.stderr))),
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let remote_messages = stderr
+            .split(['\n', '\r'])
+            .filter_map(|line| line.strip_prefix("remote: "))
+            .map(|line| line.trim_end().to_owned())
+            .collect();
+        let results = request
+            .updates
+            .iter()
+            .map(|update| {
+                let line = stdout.lines().find_map(|line| {
+                    let mut fields = line.split('\t');
+                    let flag = fields.next()?;
+                    let (_, to) = fields.next()?.split_once(':')?;
+                    let summary = fields.next().unwrap_or_default();
+                    (to == update.remote_ref).then(|| (flag.to_owned(), summary.to_owned()))
+                });
+                match line {
+                    Some((flag, _)) if [" ", "*", "+", "-"].contains(&flag.as_str()) => {
+                        PushResult::Ok
+                    }
+                    Some((flag, _)) if flag == "=" => PushResult::UpToDate,
+                    Some((flag, summary)) if flag == "!" => {
+                        PushResult::Rejected(parse_rejection(summary))
+                    }
+                    _ => PushResult::Error(format!("{stdout}{stderr}")),
+                }
+            })
+            .collect();
+        PushReport {
+            results,
+            remote_messages,
         }
     }
+}
+
+fn parse_rejection(summary: String) -> Rejection {
+    if let Some(reason) = summary
+        .strip_prefix("[remote rejected] (")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return Rejection::Remote(reason.to_owned());
+    }
+    // Over HTTP, git reports a deletion the remote does not accept (no `delete-refs`) as a remote
+    // rejection without a reason; it is the only rejection git reports that way.
+    if summary == "[remote rejected]" {
+        return Rejection::DeletesNotSupported;
+    }
+    let known = [
+        ("(stale info)", Rejection::Stale),
+        ("(non-fast-forward)", Rejection::NonFastForward),
+        ("(fetch first)", Rejection::FetchFirst),
+        ("(already exists)", Rejection::AlreadyExists),
+        ("(needs force)", Rejection::NeedsForce),
+        (
+            "(remote does not support deleting refs)",
+            Rejection::DeletesNotSupported,
+        ),
+        ("(atomic push failed)", Rejection::AtomicPushFailed),
+    ];
+    known
+        .into_iter()
+        .find(|(text, _)| summary.contains(text))
+        .map_or(Rejection::Other(summary), |(_, rejection)| rejection)
 }
 
 /// The implementation under test.
@@ -157,60 +277,84 @@ impl Driver for Gitperoxide {
         "gitperoxide"
     }
 
-    fn push(
-        &self,
-        repo: &Path,
-        remote: &Remote,
-        local: &str,
-        remote_ref: &str,
-        expect: Expect,
-    ) -> PushResult {
-        let update = push::Update {
-            local: Some(gix::ObjectId::from_hex(local.as_bytes()).expect("valid object id")),
-            remote_ref: remote_ref.try_into().expect("valid ref name"),
-            expect: match expect {
-                Expect::FastForward => push::Expect::FastForward,
-                Expect::Absent => push::Expect::Absent,
-                Expect::Force => push::Expect::Force,
-                Expect::Exactly(old) => push::Expect::Exactly(
-                    gix::ObjectId::from_hex(old.as_bytes()).expect("valid object id"),
-                ),
-            },
-        };
-        match push_with_gitperoxide(repo, remote, vec![update]) {
-            Ok(outcome) => {
-                let [update] = outcome.updates.as_slice() else {
-                    return PushResult::Error(format!("expected one result: {outcome:?}"));
-                };
-                match &update.status {
-                    push::Status::Ok => PushResult::Ok,
-                    push::Status::UpToDate => PushResult::UpToDate,
-                    push::Status::Rejected(push::Rejection::Stale) => {
-                        PushResult::Rejected(Rejection::Stale)
-                    }
-                    push::Status::Rejected(push::Rejection::Remote(reason)) => {
-                        PushResult::Rejected(Rejection::Remote(reason.clone()))
-                    }
-                    push::Status::Rejected(push::Rejection::NonFastForward) => {
-                        PushResult::Rejected(Rejection::NonFastForward)
-                    }
-                    push::Status::Rejected(push::Rejection::FetchFirst) => {
-                        PushResult::Rejected(Rejection::FetchFirst)
-                    }
-                    push::Status::Rejected(push::Rejection::AlreadyExists) => {
-                        PushResult::Rejected(Rejection::AlreadyExists)
-                    }
-                    push::Status::Rejected(push::Rejection::NeedsForce) => {
-                        PushResult::Rejected(Rejection::NeedsForce)
-                    }
-                    push::Status::Rejected(other) => {
-                        PushResult::Rejected(Rejection::Other(format!("{other:?}")))
-                    }
-                    other => PushResult::Error(format!("unknown status {other:?}")),
-                }
-            }
-            Err(err) => PushResult::Error(err.to_string()),
+    fn push_all(&self, repo: &Path, request: &PushRequest) -> PushReport {
+        let id = |hex: &str| gix::ObjectId::from_hex(hex.as_bytes()).expect("valid object id");
+        let updates = request
+            .updates
+            .iter()
+            .map(|update| push::Update {
+                local: update.local.as_deref().map(id),
+                remote_ref: update
+                    .remote_ref
+                    .as_str()
+                    .try_into()
+                    .expect("valid ref name"),
+                expect: match &update.expect {
+                    Expect::FastForward => push::Expect::FastForward,
+                    Expect::Absent => push::Expect::Absent,
+                    Expect::Force => push::Expect::Force,
+                    Expect::Exactly(old) => push::Expect::Exactly(id(old)),
+                },
+            })
+            .collect();
+        let root: std::sync::Arc<gix::progress::tree::Root> = gix::progress::tree::root::Options {
+            message_buffer_capacity: 10_000,
+            ..Default::default()
         }
+        .into();
+        let mut progress = root.add_child("push");
+        // Like the git CLI when its output is not a terminal, ask the remote for no progress.
+        let result = run_gitperoxide(
+            repo,
+            &request.remote,
+            updates,
+            |prepare| {
+                prepare
+                    .atomic(request.atomic)
+                    .push_options(request.push_options.iter().map(String::as_str))
+                    .quiet(true)
+            },
+            &mut progress,
+        );
+        let mut messages = Vec::new();
+        root.copy_messages(&mut messages);
+        let remote_messages = messages
+            .iter()
+            .filter_map(|message| message.message.strip_prefix("remote: "))
+            .map(str::to_owned)
+            .collect();
+        let results = match result {
+            Ok(outcome) => outcome
+                .updates
+                .iter()
+                .map(|update| map_status(&update.status))
+                .collect(),
+            Err(err) => vec![PushResult::Error(err.to_string()); request.updates.len()],
+        };
+        PushReport {
+            results,
+            remote_messages,
+        }
+    }
+}
+
+fn map_status(status: &push::Status) -> PushResult {
+    use push::Rejection as R;
+    match status {
+        push::Status::Ok => PushResult::Ok,
+        push::Status::UpToDate => PushResult::UpToDate,
+        push::Status::Rejected(rejection) => PushResult::Rejected(match rejection {
+            R::Stale => Rejection::Stale,
+            R::Remote(reason) => Rejection::Remote(reason.clone()),
+            R::NonFastForward => Rejection::NonFastForward,
+            R::FetchFirst => Rejection::FetchFirst,
+            R::AlreadyExists => Rejection::AlreadyExists,
+            R::NeedsForce => Rejection::NeedsForce,
+            R::DeletesNotSupported => Rejection::DeletesNotSupported,
+            R::AtomicPushFailed => Rejection::AtomicPushFailed,
+            other => Rejection::Other(format!("{other:?}")),
+        }),
+        other => PushResult::Error(format!("unknown status {other:?}")),
     }
 }
 
@@ -220,12 +364,29 @@ pub fn open(repo: &Path) -> gix::Repository {
 }
 
 /// Push `updates` with gitperoxide, for scenarios that check gitperoxide's own errors.
-///
-/// Proxies are disabled, since the test server runs on the loopback interface.
 pub fn push_with_gitperoxide(
     repo: &Path,
     remote: &Remote,
     updates: Vec<push::Update>,
+) -> Result<push::Outcome, push::Error> {
+    run_gitperoxide(
+        repo,
+        remote,
+        updates,
+        |prepare| prepare,
+        &mut gix::progress::Discard,
+    )
+}
+
+/// Push `updates` with gitperoxide, after `configure` adjusted the push.
+///
+/// Proxies are disabled, since the test server runs on the loopback interface.
+pub fn run_gitperoxide(
+    repo: &Path,
+    remote: &Remote,
+    updates: Vec<push::Update>,
+    configure: impl FnOnce(push::Prepare<'_>) -> push::Prepare<'_>,
+    progress: &mut dyn gix::DynNestedProgress,
 ) -> Result<push::Outcome, push::Error> {
     let repo = open(repo);
     let remote = match remote {
@@ -237,6 +398,7 @@ pub fn push_with_gitperoxide(
     for update in updates {
         prepare = prepare.update(update);
     }
+    let prepare = configure(prepare);
     let interrupt = AtomicBool::new(false);
-    prepare.execute(&mut gix::progress::Discard, &interrupt)
+    prepare.execute(progress, &interrupt)
 }

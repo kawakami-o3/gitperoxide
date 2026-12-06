@@ -14,7 +14,7 @@ use super::Error;
 /// remote has only through other history may be sent again, which is harmless.
 pub(crate) fn to_send(
     repo: &gix::Repository,
-    new: gix::ObjectId,
+    tips: &[gix::ObjectId],
     haves: &[gix::ObjectId],
     should_interrupt: &AtomicBool,
 ) -> Result<Vec<gix::ObjectId>, Error> {
@@ -24,7 +24,7 @@ pub(crate) fn to_send(
         .collect::<Result<_, _>>()?;
 
     let walk = repo
-        .rev_walk([new])
+        .rev_walk(tips.iter().copied())
         .with_hidden(hidden.iter().copied())
         .all()
         .map_err(|err| Error::Objects(err.into()))?;

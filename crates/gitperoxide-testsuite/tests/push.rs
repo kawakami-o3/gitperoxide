@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use gitperoxide::gix;
 use gitperoxide::push;
 use gitperoxide_testsuite::driver::{
-    Driver, Expect, GitCli, Gitperoxide, PushResult, Rejection, Remote, push_with_gitperoxide,
+    Driver, Expect, GitCli, Gitperoxide, PushRequest, PushResult, Rejection, Remote, UpdateSpec,
+    push_with_gitperoxide, run_gitperoxide,
 };
 use gitperoxide_testsuite::git::{self, Format};
 use gitperoxide_testsuite::server::Server;
@@ -101,6 +102,18 @@ impl Fixture {
             .count(),
             receive_pack_posts: self.server.receive_pack_posts(),
             remote_reflogs: remote_reflogs(&self.client),
+            remote_messages: Vec::new(),
+            posts: self
+                .server
+                .requested_capabilities()
+                .into_iter()
+                .zip(self.server.receive_pack_bodies())
+                .map(|(capabilities, body)| Post {
+                    push_options: capabilities.iter().any(|c| c == "push-options"),
+                    atomic: capabilities.iter().any(|c| c == "atomic"),
+                    pack: body.windows(4).any(|w| w == b"PACK"),
+                })
+                .collect(),
         }
     }
 
@@ -113,7 +126,7 @@ impl Fixture {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct State {
     server_refs: String,
     client_remote_refs: String,
@@ -125,6 +138,21 @@ struct State {
     /// and the message. Identity and time are left out, since gix reads neither from the
     /// environment the git CLI is given.
     remote_reflogs: Vec<ReflogLine>,
+    /// The lines of the remote's messages, as the driver reported them.
+    remote_messages: Vec<String>,
+    /// What each receive-pack POST request carried.
+    posts: Vec<Post>,
+}
+
+/// What a receive-pack POST request carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Post {
+    /// The client requested the `push-options` capability.
+    push_options: bool,
+    /// The client requested the `atomic` capability.
+    atomic: bool,
+    /// The body contains a pack.
+    pack: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,25 +265,56 @@ fn compare_full(
     masked: &[&str],
     setup: impl Fn(&Fixture) -> (Remote, String, Expect),
 ) -> [(PushResult, State); 2] {
+    compare_push(format, fixture, masked, |f| {
+        let (remote, local, expect) = setup(f);
+        PushRequest::new(remote, vec![UpdateSpec::new(&local, remote_ref, expect)])
+    })
+    .map(|(mut results, state)| (results.pop().expect("one result"), state))
+}
+
+/// Run the push `setup` returns with both drivers from fresh fixtures made by `fixture`, and
+/// return the results per update and the resulting states, after checking that they agree.
+///
+/// The previous values of the reflog lines of `masked` refs are not compared, for cases where
+/// gitperoxide is known to record a zero previous value. Messages of failed pushes are not
+/// compared either.
+fn compare_push(
+    format: Format,
+    fixture: fn(Format) -> Fixture,
+    masked: &[&str],
+    setup: impl Fn(&Fixture) -> PushRequest,
+) -> [(Vec<PushResult>, State); 2] {
     let drivers: [&dyn Driver; 2] = [&GitCli, &Gitperoxide];
     let results = drivers.map(|driver| {
         let fixture = fixture(format);
-        let (remote, local, expect) = setup(&fixture);
-        let result = driver.push(&fixture.client, &remote, &local, remote_ref, expect);
+        let request = setup(&fixture);
+        let report = driver.push_all(&fixture.client, &request);
         let mut state = fixture.state();
+        state.remote_messages = report.remote_messages;
         for line in &mut state.remote_reflogs {
             if masked.contains(&line.name.as_str()) {
                 line.previous.clear();
             }
         }
-        (result, state)
+        (report.results, state)
     });
+    let comparable = |(results, state): &(Vec<PushResult>, State)| {
+        let results: Vec<PushResult> = results
+            .iter()
+            .map(|result| match result {
+                PushResult::Error(_) => PushResult::Error(String::new()),
+                other => other.clone(),
+            })
+            .collect();
+        (results, state.clone())
+    };
     assert_eq!(
-        results[0],
-        results[1],
-        "{format:?}: {} and {} disagree",
+        comparable(&results[0]),
+        comparable(&results[1]),
+        "{format:?}: {} and {} disagree:\n{:#?}",
         drivers[0].name(),
-        drivers[1].name()
+        drivers[1].name(),
+        results
     );
     results
 }
@@ -480,11 +539,6 @@ fn unsupported_updates_are_errors() {
         let tree = git::run(&fixture.client, &["rev-parse", "HEAD^{tree}"]);
         let tree_tag = tag_of_tree(&fixture.client);
         let cases: Vec<(&str, Vec<push::Update>)> = vec![
-            ("no update", vec![]),
-            (
-                "delete",
-                vec![update(None, MAIN, push::Expect::FastForward)],
-            ),
             (
                 "tree as new value under force",
                 vec![update(Some(&tree), MAIN, push::Expect::Force)],
@@ -506,10 +560,10 @@ fn unsupported_updates_are_errors() {
                 )],
             ),
             (
-                "several",
+                "several, one with a tree as new value",
                 vec![
                     update(c2, MAIN, push::Expect::FastForward),
-                    update(c2, "refs/heads/other", push::Expect::FastForward),
+                    update(Some(&tree), "refs/heads/new", push::Expect::FastForward),
                 ],
             ),
         ];
@@ -518,6 +572,68 @@ fn unsupported_updates_are_errors() {
             assert!(
                 matches!(result, Err(push::Error::Unsupported(_))),
                 "{format:?} {name}: {result:?}"
+            );
+            assert_eq!(fixture.state(), before, "{format:?} {name}");
+        }
+    }
+}
+
+/// Malformed pushes fail before connecting.
+#[test]
+fn invalid_pushes_are_errors() {
+    for format in Format::ALL {
+        let fixture = Fixture::new(format);
+        let before = fixture.state();
+        let c2 = gix::ObjectId::from_hex(fixture.c2.as_bytes()).expect("valid id");
+        let update = |local: Option<gix::ObjectId>, remote_ref: &str| push::Update {
+            local,
+            remote_ref: remote_ref.try_into().expect("valid ref name"),
+            expect: push::Expect::FastForward,
+        };
+        type Configure = fn(push::Prepare<'_>) -> push::Prepare<'_>;
+        let cases: Vec<(&str, Vec<push::Update>, Configure)> = vec![
+            ("no update", vec![], |p| p),
+            (
+                "the same ref twice",
+                vec![update(Some(c2), MAIN), update(Some(c2), MAIN)],
+                |p| p,
+            ),
+            (
+                "an update and a deletion of the same ref",
+                vec![
+                    update(Some(c2), "refs/heads/x"),
+                    update(None, "refs/heads/x"),
+                ],
+                |p| p,
+            ),
+            (
+                "a push option with a newline",
+                vec![update(Some(c2), MAIN)],
+                |p| p.push_options(["a\nb"]),
+            ),
+            (
+                "a push option longer than a packet line",
+                vec![update(Some(c2), MAIN)],
+                |p| p.push_options(["x".repeat(65517)]),
+            ),
+        ];
+        for (name, updates, configure) in cases {
+            let requests = fixture.server.requests().len();
+            let result = run_gitperoxide(
+                &fixture.client,
+                &fixture.named(),
+                updates,
+                configure,
+                &mut gix::progress::Discard,
+            );
+            assert!(
+                matches!(result, Err(push::Error::InvalidUpdate(_))),
+                "{format:?} {name}: {result:?}"
+            );
+            assert_eq!(
+                fixture.server.requests().len(),
+                requests,
+                "{format:?} {name}: the remote was contacted"
             );
             assert_eq!(fixture.state(), before, "{format:?} {name}");
         }
@@ -1305,5 +1421,724 @@ fn forced_tag_updates_pass_a_remote_denying_non_fast_forwards() {
             (f.named(), f.c2.clone(), Expect::Force)
         });
         assert_eq!(result, PushResult::Ok, "{format:?}");
+    }
+}
+
+/// A commit on top of `c1` that the server does not have, without moving `main`.
+fn sibling(f: &Fixture) -> String {
+    git::run(&f.client, &["checkout", "--quiet", "-b", "sibling", &f.c1]);
+    let sibling = git::commit(&f.client, "s", "s\n", "sibling");
+    git::run(&f.client, &["checkout", "--quiet", "main"]);
+    sibling
+}
+
+/// Create `names` on the server at `c1` and fetch them, so the client tracks them.
+fn remote_branches(f: &Fixture, names: &[&str]) {
+    for name in names {
+        f.push_from_client_directly(&format!("{}:{name}", f.c1));
+    }
+    git::run(&f.client, &["fetch", "--quiet", "origin"]);
+}
+
+/// Run git in `dir`, ignoring its output.
+fn run_ok(dir: &Path, args: &[&str]) {
+    git::run(dir, args);
+}
+
+/// Whether one of `lines`, each `<object id> <ref name> ...`, names `name`.
+fn names_ref(lines: &str, name: &str) -> bool {
+    lines
+        .lines()
+        .any(|line| line.split(' ').nth(1) == Some(name))
+}
+
+#[test]
+fn remote_messages_reach_progress() {
+    for format in Format::ALL {
+        let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+            set_server_hook(
+                f,
+                "pre-receive",
+                "echo out; echo err >&2; echo; printf 'x%.0s' $(seq 300); echo; printf z",
+            );
+            PushRequest::new(
+                f.named(),
+                vec![UpdateSpec::new(&f.c2, MAIN, Expect::FastForward)],
+            )
+        });
+        assert_eq!(results, [PushResult::Ok], "{format:?}");
+        let long = "x".repeat(300);
+        assert_eq!(
+            state.remote_messages,
+            ["out", "err", "", long.as_str(), "z"],
+            "{format:?}"
+        );
+    }
+}
+
+#[test]
+fn existing_refs_are_deleted() {
+    for format in Format::ALL {
+        let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+            remote_branches(f, &["refs/heads/other", "refs/tags/t"]);
+            PushRequest::new(
+                f.named(),
+                vec![
+                    UpdateSpec::delete("refs/heads/other", Expect::FastForward),
+                    UpdateSpec::delete("refs/tags/t", Expect::FastForward),
+                ],
+            )
+        });
+        assert_eq!(results, [PushResult::Ok, PushResult::Ok], "{format:?}");
+        assert!(
+            !state.server_refs.contains("refs/heads/other"),
+            "{format:?}"
+        );
+        assert!(!state.server_refs.contains("refs/tags/t"), "{format:?}");
+        assert!(
+            !state
+                .client_remote_refs
+                .contains("refs/remotes/origin/other"),
+            "{format:?}"
+        );
+        // A push of deletions only carries no pack.
+        assert_eq!(
+            state.posts,
+            [Post {
+                push_options: false,
+                atomic: false,
+                pack: false
+            }],
+            "{format:?}"
+        );
+    }
+}
+
+/// The remote warns about deleting a ref it does not have and accepts it; the remote-tracking ref
+/// is deleted.
+#[test]
+fn missing_refs_are_deleted() {
+    for format in Format::ALL {
+        let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+            git::run(
+                &f.client,
+                &["update-ref", "refs/remotes/origin/nope", &f.c1],
+            );
+            PushRequest::new(
+                f.named(),
+                vec![UpdateSpec::delete("refs/heads/nope", Expect::FastForward)],
+            )
+        });
+        assert_eq!(results, [PushResult::Ok], "{format:?}");
+        assert!(
+            !state
+                .client_remote_refs
+                .contains("refs/remotes/origin/nope"),
+            "{format:?}"
+        );
+        assert!(!state.remote_messages.is_empty(), "{format:?}");
+    }
+}
+
+#[test]
+fn deletions_are_only_subject_to_the_lease() {
+    for format in Format::ALL {
+        let fixture = Fixture::new(format);
+        let (c1, c2) = (fixture.c1.clone(), fixture.c2.clone());
+        drop(fixture);
+        let cases = [
+            ("force", "refs/heads/other", Expect::Force, PushResult::Ok),
+            (
+                "matching lease",
+                "refs/heads/other",
+                Expect::Exactly(c1.clone()),
+                PushResult::Ok,
+            ),
+            (
+                "lease on another value",
+                "refs/heads/other",
+                Expect::Exactly(c2),
+                PushResult::Rejected(Rejection::Stale),
+            ),
+            (
+                "absent, but the ref exists",
+                "refs/heads/other",
+                Expect::Absent,
+                PushResult::Rejected(Rejection::Stale),
+            ),
+            (
+                "absent, and the ref is missing",
+                "refs/heads/nope",
+                Expect::Absent,
+                PushResult::Ok,
+            ),
+            (
+                "lease on a missing ref",
+                "refs/heads/nope",
+                Expect::Exactly(c1),
+                PushResult::Rejected(Rejection::Stale),
+            ),
+        ];
+        for (name, remote_ref, expect, expected) in cases {
+            let [(results, _), _] = compare_push(format, Fixture::new, &[], |f| {
+                remote_branches(f, &["refs/heads/other"]);
+                PushRequest::new(
+                    f.named(),
+                    vec![UpdateSpec::delete(remote_ref, expect.clone())],
+                )
+            });
+            assert_eq!(
+                results,
+                std::slice::from_ref(&expected),
+                "{format:?} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn packed_tracking_refs_are_deleted() {
+    for format in Format::ALL {
+        let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+            remote_branches(f, &["refs/heads/other"]);
+            git::run(&f.client, &["pack-refs", "--all"]);
+            PushRequest::new(
+                f.named(),
+                vec![UpdateSpec::delete("refs/heads/other", Expect::FastForward)],
+            )
+        });
+        assert_eq!(results, [PushResult::Ok], "{format:?}");
+        assert!(
+            !state
+                .client_remote_refs
+                .contains("refs/remotes/origin/other"),
+            "{format:?}"
+        );
+    }
+}
+
+/// Deleting through a symbolic remote-tracking ref deletes the ref at the end of the chain. The
+/// reflog lines of the symbolic refs are compared without their previous value, which gitperoxide
+/// records as zero (KNOWN_ISSUES.md).
+#[test]
+fn deletions_through_symbolic_tracking_refs() {
+    for format in Format::ALL {
+        let cases: [(&str, Prepare); 4] = [
+            ("one level", |f| {
+                git::run(
+                    &f.client,
+                    &["symbolic-ref", "refs/remotes/origin/other", TRACKING],
+                );
+            }),
+            ("two levels", |f| {
+                git::run(
+                    &f.client,
+                    &["symbolic-ref", "refs/remotes/origin/s1", TRACKING],
+                );
+                git::run(
+                    &f.client,
+                    &[
+                        "symbolic-ref",
+                        "refs/remotes/origin/other",
+                        "refs/remotes/origin/s1",
+                    ],
+                );
+            }),
+            ("dangling", |f| {
+                git::run(
+                    &f.client,
+                    &[
+                        "symbolic-ref",
+                        "refs/remotes/origin/other",
+                        "refs/remotes/origin/gone",
+                    ],
+                );
+            }),
+            ("cycle", |f| {
+                git::run(
+                    &f.client,
+                    &[
+                        "symbolic-ref",
+                        "refs/remotes/origin/s1",
+                        "refs/remotes/origin/other",
+                    ],
+                );
+                git::run(
+                    &f.client,
+                    &[
+                        "symbolic-ref",
+                        "refs/remotes/origin/other",
+                        "refs/remotes/origin/s1",
+                    ],
+                );
+            }),
+        ];
+        let masked = ["refs/remotes/origin/other", "refs/remotes/origin/s1"];
+        for (name, prepare) in cases {
+            let [(results, state), _] = compare_push(format, Fixture::new, &masked, |f| {
+                f.push_from_client_directly(&format!("{}:refs/heads/other", f.c1));
+                git::run(&f.client, &["fetch", "--quiet", "origin"]);
+                git::run(
+                    &f.client,
+                    &["update-ref", "-d", "refs/remotes/origin/other"],
+                );
+                prepare(f);
+                PushRequest::new(
+                    f.named(),
+                    vec![UpdateSpec::delete("refs/heads/other", Expect::FastForward)],
+                )
+            });
+            assert_eq!(results, [PushResult::Ok], "{format:?} {name}");
+            assert!(
+                !state.server_refs.contains("refs/heads/other"),
+                "{format:?} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn remote_refusals_of_deletions() {
+    for format in Format::ALL {
+        let cases: [(&str, &str, Prepare, &str); 2] = [
+            (
+                "deletions denied",
+                "refs/heads/other",
+                |f| run_ok(&f.srv, &["config", "receive.denyDeletes", "true"]),
+                "deletion prohibited",
+            ),
+            (
+                "current branch",
+                MAIN,
+                |_| {},
+                "deletion of the current branch prohibited",
+            ),
+        ];
+        for (name, remote_ref, prepare, reason) in cases {
+            let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+                remote_branches(f, &["refs/heads/other"]);
+                prepare(f);
+                PushRequest::new(
+                    f.named(),
+                    vec![UpdateSpec::delete(remote_ref, Expect::FastForward)],
+                )
+            });
+            assert_eq!(
+                results,
+                [PushResult::Rejected(Rejection::Remote(reason.to_owned()))],
+                "{format:?} {name}"
+            );
+            assert!(
+                names_ref(&state.server_refs, remote_ref),
+                "{format:?} {name}"
+            );
+        }
+    }
+}
+
+/// Without `delete-refs`, deletions that pass the lease are rejected, and other updates are still
+/// sent.
+#[test]
+fn remotes_without_deletions_reject_them() {
+    for format in Format::ALL {
+        let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+            remote_branches(f, &["refs/heads/other", "refs/heads/other2"]);
+            f.server.hide_capabilities(&["delete-refs"]);
+            PushRequest::new(
+                f.named(),
+                vec![
+                    UpdateSpec::delete("refs/heads/other", Expect::FastForward),
+                    UpdateSpec::delete("refs/heads/other2", Expect::Exactly(f.c2.clone())),
+                    UpdateSpec::new(&f.c2, MAIN, Expect::FastForward),
+                ],
+            )
+        });
+        assert_eq!(
+            results,
+            [
+                PushResult::Rejected(Rejection::DeletesNotSupported),
+                PushResult::Rejected(Rejection::Stale),
+                PushResult::Ok,
+            ],
+            "{format:?}"
+        );
+        assert!(state.server_refs.contains("refs/heads/other"), "{format:?}");
+    }
+}
+
+/// Updates of every kind in one push: only those passing the checks are sent, and only the
+/// accepted and up-to-date ones move remote-tracking refs.
+#[test]
+fn several_updates_of_every_kind() {
+    for format in Format::ALL {
+        let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+            f.push_from_client_directly(&format!("{}:refs/heads/same", f.c2));
+            f.push_from_client_directly(&format!("{}:refs/heads/other", f.c2));
+            remote_branches(f, &["refs/heads/gone"]);
+            let sibling = sibling(f);
+            PushRequest::new(
+                f.named(),
+                vec![
+                    UpdateSpec::new(&f.c2, MAIN, Expect::FastForward),
+                    UpdateSpec::new(&sibling, "refs/heads/other", Expect::FastForward),
+                    UpdateSpec::new(&f.c2, "refs/heads/same", Expect::FastForward),
+                    UpdateSpec::delete("refs/heads/gone", Expect::FastForward),
+                    UpdateSpec::new(&sibling, "refs/heads/new", Expect::FastForward),
+                ],
+            )
+        });
+        assert_eq!(
+            results,
+            [
+                PushResult::Ok,
+                PushResult::Rejected(Rejection::NonFastForward),
+                PushResult::UpToDate,
+                PushResult::Ok,
+                PushResult::Ok,
+            ],
+            "{format:?}"
+        );
+        assert_eq!(state.receive_pack_posts, 1, "{format:?}");
+    }
+}
+
+#[test]
+fn remote_refusals_among_several_updates() {
+    for format in Format::ALL {
+        let cases: [(&str, Prepare, [PushResult; 2]); 2] = [
+            (
+                "update hook refusing one ref",
+                |f| {
+                    set_server_hook(
+                        f,
+                        "update",
+                        r#"test "$1" = refs/heads/other && exit 1; exit 0"#,
+                    )
+                },
+                [
+                    PushResult::Ok,
+                    PushResult::Rejected(Rejection::Remote("hook declined".into())),
+                ],
+            ),
+            (
+                "pre-receive hook",
+                |f| set_server_hook(f, "pre-receive", "exit 1"),
+                [
+                    PushResult::Rejected(Rejection::Remote("pre-receive hook declined".into())),
+                    PushResult::Rejected(Rejection::Remote("pre-receive hook declined".into())),
+                ],
+            ),
+        ];
+        for (name, prepare, expected) in cases {
+            let [(results, _), _] = compare_push(format, Fixture::new, &[], |f| {
+                remote_branches(f, &["refs/heads/other"]);
+                prepare(f);
+                PushRequest::new(
+                    f.named(),
+                    vec![
+                        UpdateSpec::new(&f.c2, MAIN, Expect::FastForward),
+                        UpdateSpec::new(&f.c2, "refs/heads/other", Expect::FastForward),
+                    ],
+                )
+            });
+            assert_eq!(results, expected, "{format:?} {name}");
+        }
+    }
+}
+
+/// Commands are sent in git's order: advertised refs as advertised, then new refs as given. The
+/// update hook runs per command, so its messages show the order.
+#[test]
+fn commands_are_sent_in_the_order_git_uses() {
+    for format in Format::ALL {
+        let [(_, state), _] = compare_push(format, Fixture::new, &[], |f| {
+            remote_branches(f, &["refs/heads/other"]);
+            set_server_hook(f, "update", r#"echo "update $1""#);
+            PushRequest::new(
+                f.named(),
+                vec![
+                    UpdateSpec::new(&f.c2, "refs/heads/zz", Expect::FastForward),
+                    UpdateSpec::new(&f.c2, "refs/heads/aa", Expect::FastForward),
+                    UpdateSpec::delete("refs/heads/other", Expect::FastForward),
+                    UpdateSpec::new(&f.c2, MAIN, Expect::FastForward),
+                ],
+            )
+        });
+        assert_eq!(state.remote_messages.len(), 4, "{format:?}");
+    }
+}
+
+/// Remote-tracking refs are written in the order of the commands, which decides the result.
+#[test]
+fn tracking_refs_are_written_in_command_order() {
+    for format in Format::ALL {
+        // The remote's `a/b` is deleted and `a` created: `origin/a/b` goes before `origin/a` is
+        // written, so both succeed.
+        let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+            remote_branches(f, &["refs/heads/a/b"]);
+            PushRequest::new(
+                f.named(),
+                vec![
+                    UpdateSpec::new(&f.c2, "refs/heads/a", Expect::FastForward),
+                    UpdateSpec::delete("refs/heads/a/b", Expect::FastForward),
+                ],
+            )
+        });
+        assert_eq!(results, [PushResult::Ok, PushResult::Ok], "{format:?}");
+        assert!(
+            names_ref(&state.client_remote_refs, "refs/remotes/origin/a"),
+            "{format:?}: {state:?}"
+        );
+
+        // `origin/other` points to `origin/main`: `main` is updated, then deleting `other` deletes
+        // `origin/main`.
+        let masked = ["refs/remotes/origin/other"];
+        let [(results, _), _] = compare_push(format, Fixture::new, &masked, |f| {
+            remote_branches(f, &["refs/heads/other"]);
+            git::run(
+                &f.client,
+                &["update-ref", "-d", "refs/remotes/origin/other"],
+            );
+            git::run(
+                &f.client,
+                &["symbolic-ref", "refs/remotes/origin/other", TRACKING],
+            );
+            PushRequest::new(
+                f.named(),
+                vec![
+                    UpdateSpec::new(&f.c2, MAIN, Expect::FastForward),
+                    UpdateSpec::delete("refs/heads/other", Expect::FastForward),
+                ],
+            )
+        });
+        assert_eq!(results, [PushResult::Ok, PushResult::Ok], "{format:?}");
+    }
+}
+
+/// An atomic push sends nothing once an update is rejected before sending.
+#[test]
+fn atomic_pushes_send_nothing_after_a_rejection() {
+    for format in Format::ALL {
+        let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+            f.push_from_client_directly(&format!("{}:refs/heads/same", f.c2));
+            f.push_from_client_directly(&format!("{}:refs/heads/other", f.c2));
+            let sibling = sibling(f);
+            let mut request = PushRequest::new(
+                f.named(),
+                vec![
+                    UpdateSpec::new(&f.c2, MAIN, Expect::FastForward),
+                    UpdateSpec::new(&sibling, "refs/heads/other", Expect::FastForward),
+                    UpdateSpec::new(&f.c2, "refs/heads/same", Expect::FastForward),
+                ],
+            );
+            request.atomic = true;
+            request
+        });
+        assert_eq!(
+            results,
+            [
+                PushResult::Rejected(Rejection::AtomicPushFailed),
+                PushResult::Rejected(Rejection::NonFastForward),
+                PushResult::UpToDate,
+            ],
+            "{format:?}"
+        );
+        assert_eq!(state.receive_pack_posts, 0, "{format:?}");
+        // The up-to-date ref's remote-tracking ref is still created.
+        assert!(
+            names_ref(&state.client_remote_refs, "refs/remotes/origin/same"),
+            "{format:?}: {state:?}"
+        );
+    }
+}
+
+#[test]
+fn atomic_pushes_refused_by_the_remote() {
+    for format in Format::ALL {
+        let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+            remote_branches(f, &["refs/heads/other"]);
+            set_server_hook(
+                f,
+                "update",
+                r#"test "$1" = refs/heads/other && exit 1; exit 0"#,
+            );
+            let mut request = PushRequest::new(
+                f.named(),
+                vec![
+                    UpdateSpec::new(&f.c2, MAIN, Expect::FastForward),
+                    UpdateSpec::new(&f.c2, "refs/heads/other", Expect::FastForward),
+                ],
+            );
+            request.atomic = true;
+            request
+        });
+        assert!(
+            results
+                .iter()
+                .all(|result| matches!(result, PushResult::Rejected(Rejection::Remote(_)))),
+            "{format:?}: {results:?}"
+        );
+        assert!(state.posts.iter().all(|post| post.atomic), "{format:?}");
+        assert_eq!(
+            state.tracking.as_deref(),
+            Some(Fixture::new(format).c1.as_str())
+        );
+    }
+}
+
+/// Over HTTP, git reports no status for the other updates of an atomic push whose deletion the
+/// remote does not accept, so only the resulting state is compared with git.
+#[test]
+fn atomic_pushes_with_deletions_the_remote_does_not_accept() {
+    for format in Format::ALL {
+        let drivers: [&dyn Driver; 2] = [&GitCli, &Gitperoxide];
+        let [(_, git_state), (results, state)] = drivers.map(|driver| {
+            let f = Fixture::new(format);
+            remote_branches(&f, &["refs/heads/other"]);
+            f.server.hide_capabilities(&["delete-refs"]);
+            let mut request = PushRequest::new(
+                f.named(),
+                vec![
+                    UpdateSpec::delete("refs/heads/other", Expect::FastForward),
+                    UpdateSpec::new(&f.c2, MAIN, Expect::FastForward),
+                ],
+            );
+            request.atomic = true;
+            let report = driver.push_all(&f.client, &request);
+            let mut state = f.state();
+            state.remote_messages = report.remote_messages;
+            (report.results, state)
+        });
+        assert_eq!(git_state, state, "{format:?}");
+        assert_eq!(
+            results,
+            [
+                PushResult::Rejected(Rejection::DeletesNotSupported),
+                PushResult::Rejected(Rejection::AtomicPushFailed),
+            ],
+            "{format:?}"
+        );
+        assert_eq!(state.receive_pack_posts, 0, "{format:?}");
+    }
+}
+
+/// Atomic pushes and push options fail as a whole on a remote that does not accept them when there
+/// is something to send. Like git over HTTP, a push with nothing to send succeeds.
+#[test]
+fn unsupported_atomic_pushes_and_push_options_are_errors() {
+    for format in Format::ALL {
+        let cases: [(&str, bool, &[&str], bool); 4] = [
+            ("atomic", true, &[], false),
+            ("atomic, up to date", true, &[], true),
+            ("push options", false, &["a"], false),
+            ("push options, up to date", false, &["a"], true),
+        ];
+        for (name, atomic, options, up_to_date) in cases {
+            let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+                run_ok(&f.srv, &["config", "receive.advertiseAtomic", "false"]);
+                let local = if up_to_date { &f.c1 } else { &f.c2 };
+                let mut request = PushRequest::new(
+                    f.named(),
+                    vec![UpdateSpec::new(local, MAIN, Expect::FastForward)],
+                );
+                request.atomic = atomic;
+                request.push_options = options.iter().map(|o| (*o).to_owned()).collect();
+                request
+            });
+            if up_to_date {
+                assert_eq!(results, [PushResult::UpToDate], "{format:?} {name}");
+            } else {
+                assert!(
+                    matches!(results.as_slice(), [PushResult::Error(_)]),
+                    "{format:?} {name}: {results:?}"
+                );
+            }
+            assert_eq!(state.receive_pack_posts, 0, "{format:?} {name}");
+        }
+
+        // With neither accepted, atomic is reported.
+        let fixture = Fixture::new(format);
+        run_ok(
+            &fixture.srv,
+            &["config", "receive.advertiseAtomic", "false"],
+        );
+        let c2 = gix::ObjectId::from_hex(fixture.c2.as_bytes()).expect("valid id");
+        let result = run_gitperoxide(
+            &fixture.client,
+            &fixture.named(),
+            vec![push::Update {
+                local: Some(c2),
+                remote_ref: MAIN.try_into().expect("valid ref name"),
+                expect: push::Expect::FastForward,
+            }],
+            |p| p.atomic(true).push_options(["a"]),
+            &mut gix::progress::Discard,
+        );
+        assert!(
+            matches!(result, Err(push::Error::MissingCapability("atomic"))),
+            "{format:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn push_options_reach_the_remote() {
+    for format in Format::ALL {
+        let long = "y".repeat(65516);
+        let cases: [(&str, Vec<String>); 3] = [
+            ("none", vec![]),
+            ("several", vec!["a".into(), "b c".into(), String::new()]),
+            ("longest", vec![long.clone()]),
+        ];
+        for (name, options) in cases {
+            let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
+                run_ok(&f.srv, &["config", "receive.advertisePushOptions", "true"]);
+                set_server_hook(
+                    f,
+                    "pre-receive",
+                    r#"echo "count=${GIT_PUSH_OPTION_COUNT-unset}"
+i=0
+while [ "$i" -lt "${GIT_PUSH_OPTION_COUNT:-0}" ]; do
+  eval "v=\$GIT_PUSH_OPTION_$i"
+  if [ ${#v} -gt 100 ]; then echo "$i: ${#v} bytes"; else echo "$i: [$v]"; fi
+  i=$((i + 1))
+done"#,
+                );
+                let mut request = PushRequest::new(
+                    f.named(),
+                    vec![UpdateSpec::new(&f.c2, MAIN, Expect::FastForward)],
+                );
+                request.push_options = options.clone();
+                request
+            });
+            assert_eq!(results, [PushResult::Ok], "{format:?} {name}");
+            assert_eq!(
+                state
+                    .posts
+                    .iter()
+                    .map(|p| p.push_options)
+                    .collect::<Vec<_>>(),
+                [!options.is_empty()],
+                "{format:?} {name}"
+            );
+            assert_eq!(
+                state.remote_messages.first().map(String::as_str),
+                Some(format!("count={}", options.len()).as_str()),
+                "{format:?} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn push_options_are_not_needed_by_remotes_without_them() {
+    for format in Format::ALL {
+        let [(results, _), _] = compare_push(format, Fixture::new, &[], |f| {
+            PushRequest::new(
+                f.named(),
+                vec![UpdateSpec::new(&f.c2, MAIN, Expect::FastForward)],
+            )
+        });
+        assert_eq!(results, [PushResult::Ok], "{format:?}");
     }
 }

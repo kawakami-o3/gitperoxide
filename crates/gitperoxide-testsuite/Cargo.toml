@@ -11,3 +11,5 @@ publish = false
 gitperoxide = { path = "../gitperoxide" }
 tempfile = "3"
 tiny_http = "0.12"
+# The progress tree collects the remote's messages for comparison.
+gix = { workspace = true, features = ["progress-tree"] }

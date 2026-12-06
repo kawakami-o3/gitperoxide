@@ -1,10 +1,9 @@
 //! A receive-pack client over HTTP(S) (protocol v0/v1).
 //!
-//! A push consists of a single update that creates or updates a ref, under any [`Expect`]. Other
-//! kinds of updates (deleting refs, several updates at once) are rejected with
-//! [`Error::Unsupported`] before connecting. A new value that leads to neither a commit nor a tag
-//! pointing to one is rejected with [`Error::Unsupported`] after the handshake, before any update
-//! is sent.
+//! A push sends any number of updates that create, update or delete refs, each under an
+//! [`Expect`], optionally atomically and with push options. A new value that leads to neither a
+//! commit nor a tag pointing to one is rejected with [`Error::Unsupported`] after the handshake,
+//! before any update is sent.
 
 mod error;
 mod objects;
@@ -74,6 +73,10 @@ pub enum Rejection {
     NeedsForce,
     /// The remote's value differs from what [`Expect`] required.
     Stale,
+    /// The remote does not accept deleting refs: it does not advertise `delete-refs`.
+    DeletesNotSupported,
+    /// The push is atomic and another update was rejected before sending, so nothing was sent.
+    AtomicPushFailed,
     /// The remote refused the update, with the reason it gave.
     Remote(String),
 }
@@ -124,6 +127,8 @@ pub fn prepare(remote: gix::Remote<'_>) -> Prepare<'_> {
         authenticate: None,
         configure_client: None,
         quiet: false,
+        atomic: false,
+        push_options: Vec::new(),
     }
 }
 
@@ -134,6 +139,8 @@ pub struct Prepare<'repo> {
     authenticate: Option<gix::remote::AuthenticateFn<'static>>,
     configure_client: Option<Box<ConfigureClientFn>>,
     quiet: bool,
+    atomic: bool,
+    push_options: Vec<BString>,
 }
 
 impl<'repo> Prepare<'repo> {
@@ -166,6 +173,26 @@ impl<'repo> Prepare<'repo> {
         self
     }
 
+    /// Apply all updates or none.
+    ///
+    /// If the remote does not support atomic pushes and there is something to send,
+    /// [`Prepare::execute()`] fails before sending. If an update is rejected before sending, nothing is sent and the other updates
+    /// that would have been sent are rejected with [`Rejection::AtomicPushFailed`].
+    pub fn atomic(mut self, atomic: bool) -> Self {
+        self.atomic = atomic;
+        self
+    }
+
+    /// Send `options` to the remote, where hooks can read them.
+    ///
+    /// Options must not contain newlines nor be longer than 65516 bytes. If options are given, the
+    /// remote does not accept them and there is something to send, [`Prepare::execute()`] fails
+    /// before sending.
+    pub fn push_options(mut self, options: impl IntoIterator<Item = impl Into<BString>>) -> Self {
+        self.push_options = options.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Connect to the remote and send the updates.
     ///
     /// Refs the remote refuses are reported in [`Outcome`]; only failures that prevent knowing
@@ -182,20 +209,11 @@ impl<'repo> Prepare<'repo> {
             authenticate,
             configure_client,
             quiet,
+            atomic,
+            push_options,
         } = self;
-        let (new, remote_ref, expect) = supported_update(&updates)?;
         let repo = remote.repo();
-        let expect = match expect {
-            Expect::Exactly(expected) if expected.kind() != repo.object_hash() => {
-                return Err(Error::InvalidUpdate(format!(
-                    "the expected value {expected} is not a {} object id",
-                    repo.object_hash()
-                )));
-            }
-            // Like git's `--force-with-lease=<ref>:<null id>`.
-            Expect::Exactly(expected) if expected.is_null() => Expect::Absent,
-            expect => expect,
-        };
+        let updates = validate(repo, updates, &push_options)?;
 
         if repo
             .config_snapshot()
@@ -206,8 +224,10 @@ impl<'repo> Prepare<'repo> {
                 "repositories with extensions.compatObjectFormat".into(),
             ));
         }
-        if !repo.has_object(new) {
-            return Err(Error::LocalObjectMissing(new));
+        for new in updates.iter().filter_map(|update| update.local) {
+            if !repo.has_object(new) {
+                return Err(Error::LocalObjectMissing(new));
+            }
         }
 
         let url = remote
@@ -270,117 +290,364 @@ impl<'repo> Prepare<'repo> {
                 remote: remote_hash,
             });
         }
-
         let refs = advertised_refs(&advertised);
-        let old = refs
+        let delete_refs = capabilities.contains("delete-refs");
+        let olds: Vec<Option<gix::ObjectId>> = updates
             .iter()
-            .find(|r| r.name.as_bstr() == remote_ref.as_bstr())
-            .map(|r| r.target);
+            .map(|update| {
+                refs.iter()
+                    .find(|r| r.name.as_bstr() == update.remote_ref.as_bstr())
+                    .map(|r| r.target)
+            })
+            .collect();
+        let mut decided = Vec::with_capacity(updates.len());
+        for (update, old) in updates.iter().zip(&olds) {
+            decided.push(decide(repo, update, *old, delete_refs)?);
+        }
+        if atomic
+            && decided
+                .iter()
+                .any(|status| matches!(status, Some(Status::Rejected(_))))
+        {
+            for status in decided.iter_mut().filter(|status| status.is_none()) {
+                *status = Some(Status::Rejected(Rejection::AtomicPushFailed));
+            }
+        }
 
-        // The checks and their order follow git's `set_ref_status_for_push()`.
-        if old == Some(new) {
-            return Ok(outcome(
-                remote_ref,
-                Status::UpToDate,
-                update_tracking(&remote, remote_ref, new),
-            ));
-        }
-        let stale = match &expect {
-            Expect::Absent => old.is_some(),
-            Expect::Exactly(expected) => old != Some(*expected),
-            Expect::FastForward | Expect::Force => false,
-        };
-        if stale {
-            return Ok(rejected(remote_ref, Rejection::Stale));
-        }
-        // A forced update, or one whose expected value matched, skips the remaining checks.
-        let forced = matches!(expect, Expect::Force | Expect::Exactly(_));
-        if let Some(old) = old.filter(|_| !forced) {
-            if remote_ref.as_bstr().starts_with(b"refs/tags/") {
-                return Ok(rejected(remote_ref, Rejection::AlreadyExists));
+        // Like git, commands are sent, and remote-tracking refs written, for the refs the remote
+        // advertised in the order it advertised them, then for new refs in the order given.
+        let mut order: Vec<usize> = (0..updates.len()).collect();
+        order.sort_by_key(|&index| {
+            refs.iter()
+                .position(|r| r.name.as_bstr() == updates[index].remote_ref.as_bstr())
+                .map_or((1, index), |position| (0, position))
+        });
+        let to_send: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&index| decided[index].is_none())
+            .collect();
+
+        if !to_send.is_empty() {
+            // Like git over HTTP, these are only checked when there is something to send, and
+            // atomic is checked first.
+            if atomic && !capabilities.contains("atomic") {
+                return Err(Error::MissingCapability("atomic"));
             }
-            if !repo.has_object(old) {
-                return Ok(rejected(remote_ref, Rejection::FetchFirst));
+            if !push_options.is_empty() && !capabilities.contains("push-options") {
+                return Err(Error::MissingCapability("push-options"));
             }
-            let (Some(old_commit), Some(new_commit)) = (
-                objects::peel_to_commit(repo, old)?,
-                objects::peel_to_commit(repo, new)?,
-            ) else {
-                return Ok(rejected(remote_ref, Rejection::NeedsForce));
+            let commands: Vec<Command<'_>> = to_send
+                .iter()
+                .map(|&index| Command {
+                    old: olds[index],
+                    new: updates[index].local,
+                    remote_ref: &updates[index].remote_ref,
+                })
+                .collect();
+            let report = send(
+                repo,
+                transport,
+                &capabilities,
+                &refs,
+                &advertised,
+                &commands,
+                Options {
+                    quiet,
+                    atomic,
+                    push_options: &push_options,
+                },
+                progress,
+                should_interrupt,
+            )?;
+            for &index in &to_send {
+                let remote_ref = &updates[index].remote_ref;
+                let status = match report
+                    .refs
+                    .iter()
+                    .find(|(name, _)| name.as_bstr() == remote_ref.as_bstr())
+                {
+                    Some((_, Ok(()))) => Status::Ok,
+                    Some((_, Err(reason))) => Status::Rejected(Rejection::Remote(reason.clone())),
+                    None => {
+                        return Err(Error::Protocol(format!(
+                            "the remote reported no status for {}",
+                            remote_ref.as_bstr()
+                        )));
+                    }
+                };
+                decided[index] = Some(status);
+            }
+        }
+
+        let mut outcomes: Vec<Option<RefOutcome>> = vec![None; updates.len()];
+        for &index in &order {
+            let update = &updates[index];
+            let status = decided[index].take().expect("every update has a status");
+            let tracking_ref_error = match status {
+                Status::Ok | Status::UpToDate => match update.local {
+                    Some(new) => tracking::update(&remote, update.remote_ref.as_ref(), new),
+                    None => tracking::delete(&remote, update.remote_ref.as_ref()),
+                }
+                .err()
+                .map(Arc::new),
+                Status::Rejected(_) => None,
             };
-            if !is_ancestor(repo, old_commit, new_commit)? {
-                return Ok(rejected(remote_ref, Rejection::NonFastForward));
+            outcomes[index] = Some(RefOutcome {
+                remote_ref: update.remote_ref.clone(),
+                status,
+                tracking_ref_error,
+            });
+        }
+        Ok(Outcome {
+            updates: outcomes
+                .into_iter()
+                .map(|outcome| outcome.expect("every update has an outcome"))
+                .collect(),
+        })
+    }
+}
+
+/// The largest payload of a packet line, which bounds the length of a push option.
+const MAX_PACKET_DATA: usize = 65516;
+
+/// Check the updates and push options before connecting, and normalize the expectations.
+fn validate(
+    repo: &gix::Repository,
+    updates: Vec<Update>,
+    push_options: &[BString],
+) -> Result<Vec<Update>, Error> {
+    if updates.is_empty() {
+        return Err(Error::InvalidUpdate(
+            "a push needs at least one update".into(),
+        ));
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(updates.len());
+    for mut update in updates {
+        if !update.remote_ref.as_bstr().starts_with(b"refs/") {
+            return Err(Error::InvalidRefName(update.remote_ref));
+        }
+        if !names.insert(update.remote_ref.clone()) {
+            return Err(Error::InvalidUpdate(format!(
+                "more than one update for {}",
+                update.remote_ref.as_bstr()
+            )));
+        }
+        update.expect = match update.expect {
+            Expect::Exactly(expected) if expected.kind() != repo.object_hash() => {
+                return Err(Error::InvalidUpdate(format!(
+                    "the expected value {expected} is not a {} object id",
+                    repo.object_hash()
+                )));
             }
-        }
-
-        let report_status = if capabilities.contains("report-status-v2") {
-            "report-status-v2"
-        } else if capabilities.contains("report-status") {
-            "report-status"
-        } else {
-            return Err(Error::MissingCapability("report-status"));
+            // Like git's `--force-with-lease=<ref>:<null id>`.
+            Expect::Exactly(expected) if expected.is_null() => Expect::Absent,
+            expect => expect,
         };
-        let side_band = capabilities.contains("side-band-64k");
-        let ofs_delta = capabilities.contains("ofs-delta");
-        let mut requested = vec![report_status.to_owned()];
-        if side_band {
-            requested.push("side-band-64k".into());
+        out.push(update);
+    }
+    for option in push_options {
+        if option.contains(&b'\n') {
+            return Err(Error::InvalidUpdate(format!(
+                "the push option {option:?} contains a newline"
+            )));
         }
-        if ofs_delta {
-            requested.push("ofs-delta".into());
+        if option.len() > MAX_PACKET_DATA {
+            return Err(Error::InvalidUpdate(format!(
+                "a push option is longer than {MAX_PACKET_DATA} bytes"
+            )));
         }
-        if quiet && capabilities.contains("quiet") {
-            requested.push("quiet".into());
-        }
-        if capabilities.contains("object-format") {
-            requested.push(format!("object-format={}", repo.object_hash()));
-        }
-        requested.push(format!("agent=gitperoxide/{}", env!("CARGO_PKG_VERSION")));
+    }
+    Ok(out)
+}
 
+/// Decide what to do with `update` given the remote's value `old`: `None` to send it, or the
+/// status it gets without sending.
+///
+/// The checks and their order follow git's `set_ref_status_for_push()` and `send_pack()`.
+fn decide(
+    repo: &gix::Repository,
+    update: &Update,
+    old: Option<gix::ObjectId>,
+    delete_refs: bool,
+) -> Result<Option<Status>, Error> {
+    let rejected = |reason| Ok(Some(Status::Rejected(reason)));
+    let stale = match &update.expect {
+        Expect::Absent => old.is_some(),
+        Expect::Exactly(expected) => old != Some(*expected),
+        Expect::FastForward | Expect::Force => false,
+    };
+    let Some(new) = update.local else {
+        // Deletions are only subject to the lease, then to whether the remote accepts them, as
+        // in git over HTTP.
+        if stale {
+            return rejected(Rejection::Stale);
+        }
+        if !delete_refs {
+            return rejected(Rejection::DeletesNotSupported);
+        }
+        return Ok(None);
+    };
+    if old == Some(new) {
+        return Ok(Some(Status::UpToDate));
+    }
+    if stale {
+        return rejected(Rejection::Stale);
+    }
+    // A forced update, or one whose expected value matched, skips the remaining checks.
+    if matches!(update.expect, Expect::Force | Expect::Exactly(_)) {
+        return Ok(None);
+    }
+    let Some(old) = old else {
+        return Ok(None);
+    };
+    if update.remote_ref.as_bstr().starts_with(b"refs/tags/") {
+        return rejected(Rejection::AlreadyExists);
+    }
+    if !repo.has_object(old) {
+        return rejected(Rejection::FetchFirst);
+    }
+    let (Some(old_commit), Some(new_commit)) = (
+        objects::peel_to_commit(repo, old)?,
+        objects::peel_to_commit(repo, new)?,
+    ) else {
+        return rejected(Rejection::NeedsForce);
+    };
+    if !is_ancestor(repo, old_commit, new_commit)? {
+        return rejected(Rejection::NonFastForward);
+    }
+    Ok(None)
+}
+
+/// An update command to send.
+struct Command<'a> {
+    old: Option<gix::ObjectId>,
+    new: Option<gix::ObjectId>,
+    remote_ref: &'a gix::refs::FullName,
+}
+
+/// What the user configured for the request.
+struct Options<'a> {
+    quiet: bool,
+    atomic: bool,
+    push_options: &'a [BString],
+}
+
+/// Send `commands`, with the pack and push options they need, and read the remote's report.
+#[allow(clippy::too_many_arguments)]
+fn send(
+    repo: &gix::Repository,
+    mut transport: Box<dyn Transport + Send>,
+    capabilities: &gix::protocol::transport::client::Capabilities,
+    refs: &[AdvertisedRef],
+    advertised: &[gix::protocol::handshake::Ref],
+    commands: &[Command<'_>],
+    options: Options<'_>,
+    progress: &mut dyn gix::DynNestedProgress,
+    should_interrupt: &AtomicBool,
+) -> Result<report::Report, Error> {
+    let report_status = if capabilities.contains("report-status-v2") {
+        "report-status-v2"
+    } else if capabilities.contains("report-status") {
+        "report-status"
+    } else {
+        return Err(Error::MissingCapability("report-status"));
+    };
+    let side_band = capabilities.contains("side-band-64k");
+    let ofs_delta = capabilities.contains("ofs-delta");
+    let mut requested = vec![report_status.to_owned()];
+    if side_band {
+        requested.push("side-band-64k".into());
+    }
+    if ofs_delta {
+        requested.push("ofs-delta".into());
+    }
+    if options.quiet && capabilities.contains("quiet") {
+        requested.push("quiet".into());
+    }
+    if options.atomic {
+        requested.push("atomic".into());
+    }
+    if !options.push_options.is_empty() {
+        requested.push("push-options".into());
+    }
+    if capabilities.contains("object-format") {
+        requested.push(format!("object-format={}", repo.object_hash()));
+    }
+    requested.push(format!("agent=gitperoxide/{}", env!("CARGO_PKG_VERSION")));
+
+    // The remote reads a pack unless every command is a deletion.
+    let needs_pack = commands.iter().any(|command| command.new.is_some());
+    let to_send = if needs_pack {
         let haves: Vec<gix::ObjectId> = refs
             .iter()
             .flat_map(|r| std::iter::once(r.target).chain(r.peeled))
-            .chain(advertised_alternates(&advertised))
+            .chain(advertised_alternates(advertised))
             .filter(|id| repo.has_object(*id))
             .collect();
-        // As in git, replacements (`refs/replace/`) apply to the fast-forward check above, but
-        // objects are selected and packed as they are stored.
+        // As in git, replacements (`refs/replace/`) apply to the fast-forward check, but objects
+        // are selected and packed as they are stored.
         let mut stored = repo.clone();
         stored.objects.ignore_replacements = true;
-        let (tags, new_commit) = objects::tag_chain(&stored, new)?;
-        let Some(new_commit) = new_commit else {
-            return Err(Error::Unsupported(
-                "pushing an object that is neither a commit nor a tag pointing to one".into(),
-            ));
-        };
-        let mut to_send = tags;
-        to_send.extend(objects::to_send(
-            &stored,
-            new_commit,
-            &haves,
-            should_interrupt,
-        )?);
-
-        if should_interrupt.load(Ordering::Relaxed) {
-            return Err(Error::Interrupted);
+        let mut to_send = Vec::new();
+        let mut tips = Vec::new();
+        for new in commands.iter().filter_map(|command| command.new) {
+            let (tags, commit) = objects::tag_chain(&stored, new)?;
+            let Some(commit) = commit else {
+                return Err(Error::Unsupported(
+                    "pushing an object that is neither a commit nor a tag pointing to one".into(),
+                ));
+            };
+            for tag in tags {
+                if !to_send.contains(&tag) {
+                    to_send.push(tag);
+                }
+            }
+            tips.push(commit);
         }
+        to_send.extend(objects::to_send(&stored, &tips, &haves, should_interrupt)?);
+        to_send
+    } else {
+        Vec::new()
+    };
 
-        let old = old.unwrap_or_else(|| gix::ObjectId::null(repo.object_hash()));
-        let mut command = BString::from(format!("{old} {new} {}", remote_ref.as_bstr()));
-        command.push(0);
-        command.extend_from_slice(requested.join(" ").as_bytes());
+    if should_interrupt.load(Ordering::Relaxed) {
+        return Err(Error::Interrupted);
+    }
 
-        let mut writer = transport
-            .request(WriteMode::Binary, MessageKind::Flush, false)
-            .map_err(Error::boxed(Error::Transport))?;
-        {
-            use std::io::Write;
-            writer.write_all(&command).map_err(Error::Io)?;
+    let null = gix::ObjectId::null(repo.object_hash());
+    let mut writer = transport
+        .request(WriteMode::Binary, MessageKind::Flush, false)
+        .map_err(Error::boxed(Error::Transport))?;
+    for (index, command) in commands.iter().enumerate() {
+        use std::io::Write;
+        let mut line = BString::from(format!(
+            "{} {} {}",
+            command.old.unwrap_or(null),
+            command.new.unwrap_or(null),
+            command.remote_ref.as_bstr()
+        ));
+        if index == 0 {
+            line.push(0);
+            line.extend_from_slice(requested.join(" ").as_bytes());
         }
-        writer
-            .write_message(MessageKind::Flush)
-            .map_err(Error::Io)?;
-        let (mut body, mut response) = writer.into_parts();
+        writer.write_all(&line).map_err(Error::Io)?;
+    }
+    writer
+        .write_message(MessageKind::Flush)
+        .map_err(Error::Io)?;
+    let (mut body, mut response) = writer.into_parts();
+    if !options.push_options.is_empty() {
+        // Written as packet lines directly: gix's packet line writer cannot write an empty line.
+        for option in options.push_options {
+            body.write_all(format!("{:04x}", option.len() + 4).as_bytes())
+                .map_err(Error::Io)?;
+            body.write_all(option).map_err(Error::Io)?;
+        }
+        body.write_all(b"0000").map_err(Error::Io)?;
+    }
+    if needs_pack {
         pack::write(
             repo,
             to_send,
@@ -389,82 +656,15 @@ impl<'repo> Prepare<'repo> {
             progress,
             should_interrupt,
         )?;
-        drop(body);
-
-        let report = report::read(&mut response, side_band, progress)?;
-        drop(response);
-
-        if let Err(message) = report.unpack {
-            return Err(Error::RemoteUnpack(message));
-        }
-        let status = match report
-            .refs
-            .into_iter()
-            .find(|(name, _)| name.as_bstr() == remote_ref.as_bstr())
-        {
-            Some((_, Ok(()))) => Status::Ok,
-            Some((_, Err(reason))) => Status::Rejected(Rejection::Remote(reason)),
-            None => {
-                return Err(Error::Protocol(format!(
-                    "the remote reported no status for {}",
-                    remote_ref.as_bstr()
-                )));
-            }
-        };
-        let tracking_ref_error = if status == Status::Ok {
-            update_tracking(&remote, remote_ref, new)
-        } else {
-            None
-        };
-        Ok(outcome(remote_ref, status, tracking_ref_error))
     }
-}
+    drop(body);
 
-fn supported_update(
-    updates: &[Update],
-) -> Result<(gix::ObjectId, &gix::refs::FullName, Expect), Error> {
-    let update = match updates {
-        [update] => update,
-        [] => return Err(Error::Unsupported("a push without updates".into())),
-        _ => return Err(Error::Unsupported("more than one update in a push".into())),
-    };
-    if !update.remote_ref.as_bstr().starts_with(b"refs/") {
-        return Err(Error::InvalidRefName(update.remote_ref.clone()));
+    let report = report::read(&mut response, side_band, progress)?;
+    drop(response);
+    if let Err(message) = report.unpack {
+        return Err(Error::RemoteUnpack(message));
     }
-    let new = update
-        .local
-        .ok_or_else(|| Error::Unsupported("deleting a remote ref".into()))?;
-    Ok((new, &update.remote_ref, update.expect.clone()))
-}
-
-fn outcome(
-    remote_ref: &gix::refs::FullName,
-    status: Status,
-    tracking_ref_error: Option<Arc<Error>>,
-) -> Outcome {
-    Outcome {
-        updates: vec![RefOutcome {
-            remote_ref: remote_ref.clone(),
-            status,
-            tracking_ref_error,
-        }],
-    }
-}
-
-fn rejected(remote_ref: &gix::refs::FullName, reason: Rejection) -> Outcome {
-    outcome(remote_ref, Status::Rejected(reason), None)
-}
-
-/// Update the remote-tracking ref of `remote_ref`, returning the failure instead of failing the
-/// push, which already succeeded.
-fn update_tracking(
-    remote: &gix::Remote<'_>,
-    remote_ref: &gix::refs::FullName,
-    new: gix::ObjectId,
-) -> Option<Arc<Error>> {
-    tracking::update(remote, remote_ref.as_ref(), new)
-        .err()
-        .map(Arc::new)
+    Ok(report)
 }
 
 struct AdvertisedRef {
