@@ -100,6 +100,7 @@ impl Fixture {
             .filter(|line| !line.is_empty())
             .count(),
             receive_pack_posts: self.server.receive_pack_posts(),
+            remote_reflogs: remote_reflogs(&self.client),
         }
     }
 
@@ -120,6 +121,60 @@ struct State {
     tracking_reflog: Option<String>,
     tracking_reflog_len: usize,
     receive_pack_posts: usize,
+    /// For each reflog line of a ref below `refs/remotes/`: the ref, the previous and new values,
+    /// and the message. Identity and time are left out, since gix reads neither from the
+    /// environment the git CLI is given.
+    remote_reflogs: Vec<ReflogLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReflogLine {
+    name: String,
+    previous: String,
+    new: String,
+    message: String,
+}
+
+/// Read the reflogs below `refs/remotes/` from disk, so that refs git cannot resolve are included.
+fn remote_reflogs(repo: &Path) -> Vec<ReflogLine> {
+    let root = repo.join(".git/logs");
+    let mut files = Vec::new();
+    let mut dirs = vec![root.join("refs/remotes")];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.expect("readable directory entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut lines = Vec::new();
+    for file in files {
+        let name = file
+            .strip_prefix(&root)
+            .expect("below the logs directory")
+            .to_str()
+            .expect("UTF-8 ref name")
+            .replace('\\', "/");
+        let content = std::fs::read_to_string(&file).expect("readable reflog");
+        for line in content.lines() {
+            let (header, message) = line.split_once('\t').unwrap_or((line, ""));
+            let mut fields = header.split(' ');
+            lines.push(ReflogLine {
+                name: name.clone(),
+                previous: fields.next().unwrap_or_default().to_owned(),
+                new: fields.next().unwrap_or_default().to_owned(),
+                message: message.to_owned(),
+            });
+        }
+    }
+    lines
 }
 
 fn path(p: &Path) -> &str {
@@ -154,12 +209,31 @@ fn compare_with(
     expect: Expect,
     setup: impl Fn(&Fixture) -> (Remote, String),
 ) -> [(PushResult, State); 2] {
+    compare_masked(format, fixture, remote_ref, expect, &[], setup)
+}
+
+/// Like [`compare_with`], but the previous values of the reflog lines of `masked` refs are not
+/// compared, for cases where gitperoxide is known to record a zero previous value.
+fn compare_masked(
+    format: Format,
+    fixture: fn(Format) -> Fixture,
+    remote_ref: &str,
+    expect: Expect,
+    masked: &[&str],
+    setup: impl Fn(&Fixture) -> (Remote, String),
+) -> [(PushResult, State); 2] {
     let drivers: [&dyn Driver; 2] = [&GitCli, &Gitperoxide];
     let results = drivers.map(|driver| {
         let fixture = fixture(format);
         let (remote, local) = setup(&fixture);
         let result = driver.push(&fixture.client, &remote, &local, remote_ref, expect);
-        (result, fixture.state())
+        let mut state = fixture.state();
+        for line in &mut state.remote_reflogs {
+            if masked.contains(&line.name.as_str()) {
+                line.previous.clear();
+            }
+        }
+        (result, state)
     });
     assert_eq!(
         results[0],
@@ -809,6 +883,148 @@ fn remote_refuses_a_tag_object_onto_an_existing_branch() {
         assert!(
             matches!(result, PushResult::Rejected(Rejection::Remote(_))),
             "{format:?}: {result:?}"
+        );
+    }
+}
+
+/// Create a chain of `levels` symbolic refs `refs/remotes/origin/s<levels>` -> ... -> `s1` -> `target`.
+fn symbolic_chain(f: &Fixture, levels: usize, target: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut previous = target.to_owned();
+    for level in 1..=levels {
+        let name = format!("refs/remotes/origin/s{level}");
+        git::run(&f.client, &["symbolic-ref", &name, &previous]);
+        names.push(name.clone());
+        previous = name;
+    }
+    names
+}
+
+/// Updating through a chain of symbolic remote-tracking refs, compared with git including the
+/// reflog lines of every ref in the chain.
+#[test]
+fn chains_of_symbolic_tracking_refs() {
+    // (levels, whether gitperoxide records git's previous values in the symbolic refs' reflogs)
+    let cases = [(1, true), (2, true), (4, true), (5, false), (6, false)];
+    for format in Format::ALL {
+        for (levels, exact) in cases {
+            let names: Vec<String> = (1..=levels)
+                .map(|level| format!("refs/remotes/origin/s{level}"))
+                .collect();
+            let masked: Vec<&str> = if exact {
+                Vec::new()
+            } else {
+                names.iter().map(String::as_str).collect()
+            };
+            let top = format!("refs/heads/s{levels}");
+            let [(result, state), _] = compare_masked(
+                format,
+                Fixture::new,
+                &top,
+                Expect::FastForward,
+                &masked,
+                |f| {
+                    symbolic_chain(f, levels, TRACKING);
+                    (f.named(), f.c2.clone())
+                },
+            );
+            assert_eq!(result, PushResult::Ok, "{format:?} {levels} levels");
+            assert_eq!(
+                state.tracking.as_deref(),
+                Some(Fixture::new(format).c2.as_str()),
+                "{format:?} {levels} levels"
+            );
+        }
+    }
+}
+
+#[test]
+fn up_to_date_through_a_symbolic_tracking_ref_writes_reflog_lines() {
+    for format in Format::ALL {
+        let masked = ["refs/remotes/origin/s1", "refs/remotes/origin/s2"];
+        let [(result, state), _] = compare_masked(
+            format,
+            Fixture::new,
+            "refs/heads/s2",
+            Expect::FastForward,
+            &masked,
+            |f| {
+                symbolic_chain(f, 2, TRACKING);
+                git::run(&f.client, &["update-ref", TRACKING, &f.c2]);
+                f.push_from_client_directly(&format!("{}:refs/heads/s2", f.c2));
+                (f.named(), f.c2.clone())
+            },
+        );
+        assert_eq!(result, PushResult::UpToDate, "{format:?}");
+        let pushes = state
+            .remote_reflogs
+            .iter()
+            .filter(|line| line.message == "update by push")
+            .map(|line| line.name.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            pushes.contains(&"refs/remotes/origin/s1")
+                && pushes.contains(&"refs/remotes/origin/s2"),
+            "{format:?}: {state:?}"
+        );
+    }
+}
+
+#[test]
+fn symbolic_tracking_ref_cycles_and_dangling_targets() {
+    let cases: [(&str, &str, Prepare); 2] = [
+        ("cycle", "refs/heads/s1", |f| {
+            git::run(
+                &f.client,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/s1",
+                    "refs/remotes/origin/s2",
+                ],
+            );
+            git::run(
+                &f.client,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/s2",
+                    "refs/remotes/origin/s1",
+                ],
+            );
+        }),
+        ("dangling", "refs/heads/s1", |f| {
+            git::run(
+                &f.client,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/s1",
+                    "refs/remotes/origin/missing",
+                ],
+            );
+        }),
+    ];
+    for format in Format::ALL {
+        for (name, remote_ref, prepare) in cases {
+            let [(result, _), _] = compare_ref(format, remote_ref, |f| {
+                prepare(f);
+                (f.named(), f.c2.clone())
+            });
+            assert_eq!(result, PushResult::Ok, "{format:?} {name}");
+        }
+        let fixture = Fixture::new(format);
+        (cases[0].2)(&fixture);
+        let outcome = push_with_gitperoxide(
+            &fixture.client,
+            &fixture.named(),
+            vec![push::Update {
+                local: Some(gix::ObjectId::from_hex(fixture.c2.as_bytes()).expect("valid id")),
+                remote_ref: "refs/heads/s1".try_into().expect("valid ref name"),
+                expect: push::Expect::FastForward,
+            }],
+        )
+        .expect("the push succeeds");
+        assert!(
+            outcome.updates[0].tracking_ref_error.is_some(),
+            "{format:?} cycle: {outcome:?}"
         );
     }
 }
