@@ -21,7 +21,12 @@ pub enum Error {
     Connect(BoxError),
     /// Applying the transport configuration failed.
     Configure(BoxError),
-    /// The initial exchange with the remote failed, including authentication failures.
+    /// The remote requires credentials and none were accepted: none were configured or returned,
+    /// the remote refused them, they would have been sent over plain http, or the remote asked
+    /// for them only after the initial exchange.
+    Authentication(BoxError),
+    /// The initial exchange with the remote failed for another reason than authentication, for
+    /// example because the server certificate is not trusted or the remote answered 403.
     Handshake(BoxError),
     /// Sending the request failed at the transport level.
     Transport(BoxError),
@@ -78,6 +83,7 @@ impl fmt::Display for Error {
             Error::NoPushUrl => f.write_str("the remote has no URL to push to"),
             Error::Connect(_) => f.write_str("could not connect to the remote"),
             Error::Configure(_) => f.write_str("could not configure the transport"),
+            Error::Authentication(_) => f.write_str("authentication with the remote failed"),
             Error::Handshake(_) => f.write_str("the initial exchange with the remote failed"),
             Error::Transport(_) => f.write_str("could not send the request"),
             Error::ObjectFormatMismatch { local, remote } => write!(
@@ -107,6 +113,7 @@ impl std::error::Error for Error {
         match self {
             Error::Connect(err)
             | Error::Configure(err)
+            | Error::Authentication(err)
             | Error::Handshake(err)
             | Error::Transport(err)
             | Error::Objects(err)

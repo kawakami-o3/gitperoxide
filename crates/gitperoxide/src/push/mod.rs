@@ -131,7 +131,7 @@ pub fn prepare(remote: gix::Remote<'_>) -> Prepare<'_> {
     Prepare {
         remote,
         updates: Vec::new(),
-        authenticate: None,
+        credentials: Credentials::None,
         configure_client: None,
         quiet: false,
         atomic: false,
@@ -143,7 +143,7 @@ pub fn prepare(remote: gix::Remote<'_>) -> Prepare<'_> {
 pub struct Prepare<'repo> {
     remote: gix::Remote<'repo>,
     updates: Vec<Update>,
-    authenticate: Option<gix::remote::AuthenticateFn<'static>>,
+    credentials: Credentials,
     configure_client: Option<Box<ConfigureClientFn>>,
     quiet: bool,
     atomic: bool,
@@ -159,9 +159,30 @@ impl<'repo> Prepare<'repo> {
 
     /// Use `authenticate` to obtain credentials when the remote asks for them.
     ///
-    /// Without it, no credentials are sent and no credential helper is run.
+    /// When the remote answers the initial request with 401, `authenticate` is called with
+    /// [`Action::Get`](gix::credentials::helper::Action::Get), then with the outcome's `store()`
+    /// action if the remote accepts the credentials, or its `erase()` action if it refuses them.
+    /// Errors returned for `store()` and `erase()` are ignored, as git ignores failing credential
+    /// helpers there.
+    ///
+    /// Credentials are never sent to an `http://` URL: `authenticate` is not called and the push
+    /// fails with [`Error::Authentication`].
+    ///
+    /// Without this or [`Prepare::with_credential_helpers()`], no credentials are sent and no
+    /// credential helper is run. The last of the two calls applies.
     pub fn with_credentials(mut self, authenticate: gix::remote::AuthenticateFn<'static>) -> Self {
-        self.authenticate = Some(authenticate);
+        self.credentials = Credentials::Callback(authenticate);
+        self
+    }
+
+    /// Obtain credentials from the credential helpers configured for the push URL
+    /// (`credential.helper` and `credential.<url>.*`), as git does.
+    ///
+    /// Unlike git, the user is never prompted, neither on the terminal nor through an askpass
+    /// program: if the helpers do not provide complete credentials, the push fails with
+    /// [`Error::Authentication`]. See [`Prepare::with_credentials()`] for when helpers are run.
+    pub fn with_credential_helpers(mut self) -> Self {
+        self.credentials = Credentials::Helpers;
         self
     }
 
@@ -169,6 +190,11 @@ impl<'repo> Prepare<'repo> {
     ///
     /// The client starts without a timeout for the whole request, since sending a pack may take
     /// arbitrarily long. `configure` runs after that default is applied, so it can set one.
+    /// Without a timeout, a push to a server that stops responding does not return: set one
+    /// (`builder.timeout(..)`) if that matters more than pushes that legitimately take long.
+    ///
+    /// This is also where to add root certificates or a client certificate: git's `http.ssl*`
+    /// settings are not read. Use the `reqwest` re-exported as [`crate::reqwest`].
     pub fn with_http_client(mut self, configure: Box<ConfigureClientFn>) -> Self {
         self.configure_client = Some(configure);
         self
@@ -214,7 +240,7 @@ impl<'repo> Prepare<'repo> {
         let Prepare {
             remote,
             updates,
-            authenticate,
+            credentials,
             configure_client,
             quiet,
             atomic,
@@ -249,6 +275,12 @@ impl<'repo> Prepare<'repo> {
             )));
         }
 
+        // reqwest would send a user name or password from the URL as Basic credentials by itself,
+        // on some requests only and also over plain http.
+        if url.user().is_some() || url.password().is_some() {
+            return Err(Error::Unsupported("credentials in the URL".into()));
+        }
+
         let mut transport = gix::protocol::transport::client::blocking_io::connect::connect(
             url.clone(),
             gix::protocol::transport::client::blocking_io::connect::Options {
@@ -259,18 +291,38 @@ impl<'repo> Prepare<'repo> {
         .map_err(Error::boxed(Error::Connect))?;
         configure_transport(repo, &remote, &url, &mut *transport, configure_client)?;
 
-        let mut authenticate = authenticate.unwrap_or_else(|| {
-            Box::new(|_action| Ok(None)) as gix::remote::AuthenticateFn<'static>
-        });
+        let mut authenticate = credentials.into_fn(repo);
+        let mut auth_failed = false;
+        let plain_http = url.scheme == gix::url::Scheme::Http;
         let mut handshake_progress = progress.add_child("handshake".into());
         let handshake = gix::protocol::handshake(
             &mut transport,
             Service::ReceivePack,
-            &mut authenticate,
+            |action: gix::credentials::helper::Action| -> gix::Result<_> {
+                use gix::credentials::helper::Action;
+                match action {
+                    Action::Get(_) if plain_http => {
+                        auth_failed = true;
+                        Err(
+                            gix::error::unauthenticated("credentials are not sent over plain http")
+                                .unauthenticated_error(),
+                        )
+                    }
+                    Action::Get(_) => authenticate(action).inspect_err(|_| auth_failed = true),
+                    // Like git, do not fail the push because storing or erasing credentials failed.
+                    Action::Store(_) | Action::Erase(_) => Ok(authenticate(action).ok().flatten()),
+                }
+            },
             Vec::new(),
             &mut handshake_progress,
         )
-        .map_err(Error::boxed(Error::Handshake))?;
+        .map_err(|err| {
+            if auth_failed || err.is_unauthenticated() {
+                Error::Authentication(err.into())
+            } else {
+                Error::Handshake(err.into())
+            }
+        })?;
         if handshake.server_protocol_version == Protocol::V2 {
             return Err(Error::Protocol(
                 "the remote answered receive-pack with protocol v2, which defines no push".into(),
@@ -671,12 +723,88 @@ fn send(
     }
     drop(body);
 
-    let report = report::read(&mut response, side_band, progress)?;
+    let report = report::read(&mut response, side_band, progress).map_err(|err| match err {
+        // The remote asked for credentials only now; the handshake is the only place where gix
+        // obtains them.
+        Error::Io(err) if requires_authentication(&err) => Error::Authentication(err.into()),
+        err => err,
+    })?;
     drop(response);
     if let Err(message) = report.unpack {
         return Err(Error::RemoteUnpack(message));
     }
     Ok(report)
+}
+
+/// Whether `err` comes from a 401 answer, which gix-transport reports as `PermissionDenied`,
+/// possibly wrapped in other I/O errors.
+fn requires_authentication(err: &std::io::Error) -> bool {
+    use gix::protocol::transport::client::AuthenticationRequired;
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(err) = next {
+        if err.is::<AuthenticationRequired>() {
+            return true;
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::PermissionDenied {
+                return true;
+            }
+            if let Some(inner) = io.get_ref() {
+                next = Some(inner);
+                continue;
+            }
+        }
+        next = err.source();
+    }
+    false
+}
+
+/// Where credentials come from.
+enum Credentials {
+    None,
+    Callback(gix::remote::AuthenticateFn<'static>),
+    Helpers,
+}
+
+impl Credentials {
+    fn into_fn(self, repo: &gix::Repository) -> gix::remote::AuthenticateFn<'static> {
+        match self {
+            Credentials::None => Box::new(|_action| Ok(None)),
+            Credentials::Callback(authenticate) => authenticate,
+            Credentials::Helpers => configured_helpers(repo.clone()),
+        }
+    }
+}
+
+/// Run the credential helpers configured for the URL of each `Get` action, never prompting.
+///
+/// This follows gix's default for fetches, which selects the helpers by the URL the request
+/// went to, but disables the terminal and askpass prompts.
+fn configured_helpers(repo: gix::Repository) -> gix::remote::AuthenticateFn<'static> {
+    use gix::credentials::helper::{Action, Cascade};
+    let mut cascade: Option<Cascade> = None;
+    let no_prompt = gix::prompt::Options {
+        askpass: None,
+        mode: gix::prompt::Mode::Disable,
+    };
+    Box::new(move |action| {
+        if let Action::Get(context) = &action {
+            let url = context
+                .url
+                .clone()
+                .or_else(|| context.to_url())
+                .ok_or_else(|| {
+                    gix::error::message("the credential request has no URL").validation_error()
+                })?;
+            let url = gix::url::parse(url.as_bstr())?;
+            let (helpers, _, _) = repo.config_snapshot().credential_helpers(url)?;
+            cascade = Some(helpers);
+        }
+        match cascade.as_mut() {
+            Some(cascade) => cascade.invoke(action, no_prompt.clone()),
+            None => Ok(None),
+        }
+    })
 }
 
 struct AdvertisedRef {

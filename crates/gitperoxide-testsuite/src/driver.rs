@@ -1,12 +1,13 @@
 //! Implementation-independent operations, run with the git CLI or with gitperoxide.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use gitperoxide::gix;
 use gitperoxide::push;
 
 use crate::git;
+use crate::tls;
 
 /// Where to push to.
 #[derive(Debug, Clone)]
@@ -67,6 +68,9 @@ pub enum PushResult {
     /// The push failed as a whole, with this message. Messages are not compared between
     /// implementations.
     Error(String),
+    /// The push failed as a whole because the remote required credentials and none were
+    /// accepted, with this message. Messages are not compared between implementations.
+    AuthenticationError(String),
 }
 
 /// One update of a push.
@@ -111,6 +115,8 @@ pub struct PushRequest {
     pub atomic: bool,
     /// Push options to send.
     pub push_options: Vec<String>,
+    /// The CA certificate to trust for https, if any. Without it, no certificate is trusted.
+    pub ca_file: Option<PathBuf>,
 }
 
 impl PushRequest {
@@ -121,6 +127,7 @@ impl PushRequest {
             updates,
             atomic: false,
             push_options: Vec::new(),
+            ca_file: None,
         }
     }
 }
@@ -165,6 +172,9 @@ pub trait Driver {
 }
 
 /// The reference implementation.
+///
+/// Credentials come from the credential helpers configured in the repository; the terminal is
+/// never asked (`GIT_TERMINAL_PROMPT=0`).
 pub struct GitCli;
 
 impl Driver for GitCli {
@@ -177,7 +187,15 @@ impl Driver for GitCli {
             Remote::Named(name) => name,
             Remote::Url(url) => url,
         };
-        let mut args: Vec<String> = vec!["push".into(), "--porcelain".into()];
+        let mut args: Vec<String> = Vec::new();
+        if let Some(ca_file) = &request.ca_file {
+            args.push("-c".into());
+            args.push(format!(
+                "http.sslCAInfo={}",
+                ca_file.to_str().expect("temporary paths are UTF-8")
+            ));
+        }
+        args.extend(["push".into(), "--porcelain".into()]);
         if request.atomic {
             args.push("--atomic".into());
         }
@@ -230,6 +248,9 @@ impl Driver for GitCli {
                     Some((flag, summary)) if flag == "!" => {
                         PushResult::Rejected(parse_rejection(summary))
                     }
+                    _ if is_authentication_failure(&stderr) => {
+                        PushResult::AuthenticationError(format!("{stdout}{stderr}"))
+                    }
                     _ => PushResult::Error(format!("{stdout}{stderr}")),
                 }
             })
@@ -239,6 +260,16 @@ impl Driver for GitCli {
             remote_messages,
         }
     }
+}
+
+fn is_authentication_failure(stderr: &str) -> bool {
+    [
+        "Authentication failed for",
+        "could not read Username",
+        "could not read Password",
+    ]
+    .iter()
+    .any(|text| stderr.contains(text))
 }
 
 fn parse_rejection(summary: String) -> Rejection {
@@ -273,6 +304,9 @@ fn parse_rejection(summary: String) -> Rejection {
 }
 
 /// The implementation under test.
+///
+/// Credentials come from the credential helpers configured in the repository
+/// ([`push::Prepare::with_credential_helpers()`]), which never prompt.
 pub struct Gitperoxide;
 
 impl Driver for Gitperoxide {
@@ -312,7 +346,12 @@ impl Driver for Gitperoxide {
             &request.remote,
             updates,
             |prepare| {
+                let prepare = match &request.ca_file {
+                    Some(ca_file) => prepare.with_http_client(tls::client_trusting(ca_file)),
+                    None => prepare,
+                };
                 prepare
+                    .with_credential_helpers()
                     .atomic(request.atomic)
                     .push_options(request.push_options.iter().map(String::as_str))
                     .quiet(true)
@@ -332,6 +371,9 @@ impl Driver for Gitperoxide {
                 .iter()
                 .map(|update| map_status(&update.status))
                 .collect(),
+            Err(err @ push::Error::Authentication(_)) => {
+                vec![PushResult::AuthenticationError(err.to_string()); request.updates.len()]
+            }
             Err(err) => vec![PushResult::Error(err.to_string()); request.updates.len()],
         };
         PushReport {
@@ -384,7 +426,9 @@ pub fn push_with_gitperoxide(
 
 /// Push `updates` with gitperoxide, after `configure` adjusted the push.
 ///
-/// Proxies are disabled, since the test server runs on the loopback interface.
+/// Proxies are disabled, since the test server runs on the loopback interface; `configure` may
+/// replace the HTTP client configuration, and should disable them too. The suite's crypto
+/// provider is installed first.
 pub fn run_gitperoxide(
     repo: &Path,
     remote: &Remote,
@@ -392,6 +436,7 @@ pub fn run_gitperoxide(
     configure: impl FnOnce(push::Prepare<'_>) -> push::Prepare<'_>,
     progress: &mut dyn gix::DynNestedProgress,
 ) -> Result<push::Outcome, push::Error> {
+    tls::install_crypto_provider();
     let repo = open(repo);
     let remote = match remote {
         Remote::Named(name) => repo.find_remote(name.as_str()).expect("remote exists"),

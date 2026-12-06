@@ -20,4 +20,7 @@ license = "MIT OR Apache-2.0"
 # Both object formats are always enabled; the format is read from each repository.
 gix = { version = "0.91", default-features = false, features = ["sha1", "sha256"] }
 # Pack generation (`data::output`) sits behind gix-pack's `generate` feature, which gix does not enable.
+# Re-exported by gitperoxide for `configure_client`; TLS is chosen through gitperoxide's features
+# (or by the user's own reqwest features), so no defaults.
+reqwest = { version = "0.13", default-features = false }
 gix-pack = { version = "0.78", default-features = false, features = ["generate", "sha1", "sha256"] }
