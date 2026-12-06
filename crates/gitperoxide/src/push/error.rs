@@ -8,8 +8,10 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The requested push uses something not implemented yet. Nothing was sent.
+    /// The requested push uses something not implemented yet. No update was sent.
     Unsupported(String),
+    /// The name of a remote ref is not below `refs/`. Nothing was sent.
+    InvalidRefName(gix::refs::FullName),
     /// The remote has no URL to push to.
     NoPushUrl,
     /// Connecting to the remote failed.
@@ -45,7 +47,11 @@ pub enum Error {
     Remote(String),
     /// The push was interrupted before the request was sent.
     Interrupted,
-    /// The remote accepted the update, but updating the local remote-tracking ref failed.
+    /// Updating the local remote-tracking ref failed.
+    ///
+    /// The push itself succeeded, so this is not returned by
+    /// [`execute()`](super::Prepare::execute()); it is attached to the ref's
+    /// [`RefOutcome`](super::RefOutcome).
     TrackingRef(BoxError),
 }
 
@@ -62,6 +68,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Unsupported(what) => write!(f, "not supported yet: {what}"),
+            Error::InvalidRefName(name) => {
+                write!(f, "remote ref name '{}' is not below refs/", name.as_bstr())
+            }
             Error::NoPushUrl => f.write_str("the remote has no URL to push to"),
             Error::Connect(_) => f.write_str("could not connect to the remote"),
             Error::Configure(_) => f.write_str("could not configure the transport"),

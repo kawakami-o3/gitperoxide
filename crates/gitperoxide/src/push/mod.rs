@@ -1,8 +1,10 @@
 //! A receive-pack client over HTTP(S) (protocol v0/v1).
 //!
-//! Supported so far: a single fast-forward update of a ref that already exists on the remote.
-//! Other kinds of updates (creating or deleting refs, forced updates, several updates at once)
-//! are rejected with [`Error::Unsupported`] before anything is sent.
+//! Supported so far: a single update that creates a ref or fast-forwards an existing one
+//! ([`Expect::FastForward`] or [`Expect::Absent`]). Other kinds of updates (deleting refs, forced
+//! or conditional updates, several updates at once) are rejected with [`Error::Unsupported`]
+//! before connecting. A new value that leads to neither a commit nor a tag pointing to one is
+//! rejected with [`Error::Unsupported`] after the handshake, before any update is sent.
 
 mod error;
 mod objects;
@@ -35,7 +37,8 @@ pub enum Expect {
     Force,
     /// Only send the update if the remote ref currently points to this object.
     Exactly(gix::ObjectId),
-    /// Only send the update if the remote does not have the ref.
+    /// Only send the update if the remote does not have the ref. If the remote already has the
+    /// new value, nothing is sent and the result is [`Status::UpToDate`].
     Absent,
 }
 
@@ -52,6 +55,7 @@ pub struct Update {
 
 /// Why an update was not applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Rejection {
     /// The update is not a fast-forward from the remote's current value.
     NonFastForward,
@@ -64,30 +68,41 @@ pub enum Rejection {
     /// The remote's value or the new value is not a commit (or a tag pointing to one), so the
     /// update cannot be a fast-forward and needs to be forced.
     NeedsForce,
+    /// The remote's value differs from what [`Expect`] required.
+    Stale,
     /// The remote refused the update, with the reason it gave.
     Remote(String),
 }
 
 /// The result for one ref.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Status {
     /// The remote ref now has the requested value.
     Ok,
+    /// The remote ref already had the requested value, so the update was not sent.
+    UpToDate,
     /// The remote ref was not changed.
     Rejected(Rejection),
 }
 
 /// The result of an [`Update`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RefOutcome {
     /// The full name of the ref on the remote.
     pub remote_ref: gix::refs::FullName,
     /// What happened to it.
     pub status: Status,
+    /// Set if the status is [`Status::Ok`] or [`Status::UpToDate`] but updating the
+    /// remote-tracking ref failed ([`Error::TrackingRef`]). The remote ref has the requested value
+    /// either way.
+    pub tracking_ref_error: Option<Arc<Error>>,
 }
 
 /// The result of a push that reached the point of deciding what to send.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Outcome {
     /// One entry per requested update, in the order they were added.
     pub updates: Vec<RefOutcome>,
@@ -96,7 +111,8 @@ pub struct Outcome {
 /// Start configuring a push to `remote`.
 ///
 /// The push URL of `remote` is used (`remote.<name>.pushurl` if set, otherwise its URL).
-/// If `remote` has a name, remote-tracking refs are updated for refs the remote accepted.
+/// If `remote` has a name, remote-tracking refs are updated for refs the remote accepted and for
+/// refs that were already up to date.
 pub fn prepare(remote: gix::Remote<'_>) -> Prepare<'_> {
     Prepare {
         remote,
@@ -163,7 +179,7 @@ impl<'repo> Prepare<'repo> {
             configure_client,
             quiet,
         } = self;
-        let (new, remote_ref) = supported_update(&updates)?;
+        let (new, remote_ref, expect) = supported_update(&updates)?;
         let repo = remote.repo();
 
         if repo
@@ -241,38 +257,38 @@ impl<'repo> Prepare<'repo> {
         }
 
         let refs = advertised_refs(&advertised);
-        let old = match refs
+        let old = refs
             .iter()
             .find(|r| r.name.as_bstr() == remote_ref.as_bstr())
-        {
-            Some(r) => r.target,
-            None => {
-                return Err(Error::Unsupported(
-                    "creating a ref that does not exist on the remote".into(),
-                ));
-            }
-        };
-        if old == new {
-            return Err(Error::Unsupported(
-                "updating a remote ref to the value it already has".into(),
-            ));
-        }
+            .map(|r| r.target);
 
         // The checks and their order follow git's `set_ref_status_for_push()`.
-        if remote_ref.as_bstr().starts_with(b"refs/tags/") {
-            return Ok(rejected(remote_ref, Rejection::AlreadyExists));
+        if old == Some(new) {
+            return Ok(outcome(
+                remote_ref,
+                Status::UpToDate,
+                update_tracking(&remote, remote_ref, new),
+            ));
         }
-        if !repo.has_object(old) {
-            return Ok(rejected(remote_ref, Rejection::FetchFirst));
+        if expect == Expect::Absent && old.is_some() {
+            return Ok(rejected(remote_ref, Rejection::Stale));
         }
-        let (Some(old_commit), Some(new_commit)) = (
-            objects::peel_to_commit(repo, old)?,
-            objects::peel_to_commit(repo, new)?,
-        ) else {
-            return Ok(rejected(remote_ref, Rejection::NeedsForce));
-        };
-        if !is_ancestor(repo, old_commit, new_commit)? {
-            return Ok(rejected(remote_ref, Rejection::NonFastForward));
+        if let Some(old) = old {
+            if remote_ref.as_bstr().starts_with(b"refs/tags/") {
+                return Ok(rejected(remote_ref, Rejection::AlreadyExists));
+            }
+            if !repo.has_object(old) {
+                return Ok(rejected(remote_ref, Rejection::FetchFirst));
+            }
+            let (Some(old_commit), Some(new_commit)) = (
+                objects::peel_to_commit(repo, old)?,
+                objects::peel_to_commit(repo, new)?,
+            ) else {
+                return Ok(rejected(remote_ref, Rejection::NeedsForce));
+            };
+            if !is_ancestor(repo, old_commit, new_commit)? {
+                return Ok(rejected(remote_ref, Rejection::NonFastForward));
+            }
         }
 
         let report_status = if capabilities.contains("report-status-v2") {
@@ -305,22 +321,29 @@ impl<'repo> Prepare<'repo> {
             .chain(advertised_alternates(&advertised))
             .filter(|id| repo.has_object(*id))
             .collect();
-        if new_commit != new {
-            return Err(Error::Unsupported(
-                "pushing an object other than a commit".into(),
-            ));
-        }
-
         // As in git, replacements (`refs/replace/`) apply to the fast-forward check above, but
         // objects are selected and packed as they are stored.
         let mut stored = repo.clone();
         stored.objects.ignore_replacements = true;
-        let to_send = objects::to_send(&stored, new, &haves, should_interrupt)?;
+        let (tags, new_commit) = objects::tag_chain(&stored, new)?;
+        let Some(new_commit) = new_commit else {
+            return Err(Error::Unsupported(
+                "pushing an object that is neither a commit nor a tag pointing to one".into(),
+            ));
+        };
+        let mut to_send = tags;
+        to_send.extend(objects::to_send(
+            &stored,
+            new_commit,
+            &haves,
+            should_interrupt,
+        )?);
 
         if should_interrupt.load(Ordering::Relaxed) {
             return Err(Error::Interrupted);
         }
 
+        let old = old.unwrap_or_else(|| gix::ObjectId::null(repo.object_hash()));
         let mut command = BString::from(format!("{old} {new} {}", remote_ref.as_bstr()));
         command.push(0);
         command.extend_from_slice(requested.join(" ").as_bytes());
@@ -366,46 +389,68 @@ impl<'repo> Prepare<'repo> {
                 )));
             }
         };
-        if status == Status::Ok {
-            tracking::update(&remote, remote_ref.as_ref(), new)?;
-        }
-        Ok(Outcome {
-            updates: vec![RefOutcome {
-                remote_ref: remote_ref.clone(),
-                status,
-            }],
-        })
+        let tracking_ref_error = if status == Status::Ok {
+            update_tracking(&remote, remote_ref, new)
+        } else {
+            None
+        };
+        Ok(outcome(remote_ref, status, tracking_ref_error))
     }
 }
 
-fn supported_update(updates: &[Update]) -> Result<(gix::ObjectId, &gix::refs::FullName), Error> {
+fn supported_update(
+    updates: &[Update],
+) -> Result<(gix::ObjectId, &gix::refs::FullName, Expect), Error> {
     let update = match updates {
         [update] => update,
         [] => return Err(Error::Unsupported("a push without updates".into())),
         _ => return Err(Error::Unsupported("more than one update in a push".into())),
     };
+    if !update.remote_ref.as_bstr().starts_with(b"refs/") {
+        return Err(Error::InvalidRefName(update.remote_ref.clone()));
+    }
     let new = update
         .local
         .ok_or_else(|| Error::Unsupported("deleting a remote ref".into()))?;
     match update.expect {
-        Expect::FastForward => Ok((new, &update.remote_ref)),
+        Expect::FastForward | Expect::Absent => {
+            Ok((new, &update.remote_ref, update.expect.clone()))
+        }
         Expect::Force => Err(Error::Unsupported("forced updates (Expect::Force)".into())),
         Expect::Exactly(_) => Err(Error::Unsupported(
             "conditional updates (Expect::Exactly)".into(),
         )),
-        Expect::Absent => Err(Error::Unsupported(
-            "creating a ref only if absent (Expect::Absent)".into(),
-        )),
+    }
+}
+
+fn outcome(
+    remote_ref: &gix::refs::FullName,
+    status: Status,
+    tracking_ref_error: Option<Arc<Error>>,
+) -> Outcome {
+    Outcome {
+        updates: vec![RefOutcome {
+            remote_ref: remote_ref.clone(),
+            status,
+            tracking_ref_error,
+        }],
     }
 }
 
 fn rejected(remote_ref: &gix::refs::FullName, reason: Rejection) -> Outcome {
-    Outcome {
-        updates: vec![RefOutcome {
-            remote_ref: remote_ref.clone(),
-            status: Status::Rejected(reason),
-        }],
-    }
+    outcome(remote_ref, Status::Rejected(reason), None)
+}
+
+/// Update the remote-tracking ref of `remote_ref`, returning the failure instead of failing the
+/// push, which already succeeded.
+fn update_tracking(
+    remote: &gix::Remote<'_>,
+    remote_ref: &gix::refs::FullName,
+    new: gix::ObjectId,
+) -> Option<Arc<Error>> {
+    tracking::update(remote, remote_ref.as_ref(), new)
+        .err()
+        .map(Arc::new)
 }
 
 struct AdvertisedRef {

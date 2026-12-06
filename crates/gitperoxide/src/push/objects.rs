@@ -88,6 +88,36 @@ pub(crate) fn peel_to_commit(
     }
 }
 
+/// The tag objects from `id` down to the first object that is not a tag, and that object if it is
+/// a commit. For a commit `id`, the list is empty and the commit is `id` itself.
+pub(crate) fn tag_chain(
+    repo: &gix::Repository,
+    mut id: gix::ObjectId,
+) -> Result<(Vec<gix::ObjectId>, Option<gix::ObjectId>), Error> {
+    let mut tags = Vec::new();
+    loop {
+        let object = repo
+            .find_object(id)
+            .map_err(|err| Error::Objects(err.into()))?;
+        match object.kind {
+            gix::object::Kind::Tag => {
+                let target = object
+                    .into_tag()
+                    .target_id()
+                    .map_err(|err| Error::Objects(err.into()))?
+                    .detach();
+                if tags.contains(&id) {
+                    return Err(Error::Objects(format!("tag {id} refers to itself").into()));
+                }
+                tags.push(id);
+                id = target;
+            }
+            gix::object::Kind::Commit => return Ok((tags, Some(id))),
+            _ => return Ok((tags, None)),
+        }
+    }
+}
+
 fn commit_tree(repo: &gix::Repository, id: gix::ObjectId) -> Result<gix::ObjectId, Error> {
     repo.find_commit(id)
         .and_then(|commit| commit.tree_id().map(|id| id.detach()))

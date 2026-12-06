@@ -17,6 +17,15 @@ pub enum Remote {
     Url(String),
 }
 
+/// The condition under which an update is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// Create the ref, or fast-forward it.
+    FastForward,
+    /// Only create the ref.
+    Absent,
+}
+
 /// Why an update was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejection {
@@ -24,10 +33,14 @@ pub enum Rejection {
     NonFastForward,
     /// The remote's value is not known locally.
     FetchFirst,
+    /// The remote's value differs from what was expected.
+    Stale,
     /// The remote ref is an existing tag.
     AlreadyExists,
     /// The remote's value or the new value is not a commit.
     NeedsForce,
+    /// The remote refused it, with this reason.
+    Remote(String),
     /// Refused for another reason.
     Other(String),
 }
@@ -37,6 +50,8 @@ pub enum Rejection {
 pub enum PushResult {
     /// The remote ref now has the pushed value.
     Ok,
+    /// The remote ref already had the value; nothing was sent for it.
+    UpToDate,
     /// The update was refused.
     Rejected(Rejection),
     /// The push failed as a whole.
@@ -48,13 +63,14 @@ pub trait Driver {
     /// A name for messages.
     fn name(&self) -> &'static str;
 
-    /// Push `local` (an object id) to `remote_ref` of `remote`, allowing only a fast-forward.
-    fn push_fast_forward(
+    /// Push `local` (an object id) to `remote_ref` of `remote` under the condition `expect`.
+    fn push(
         &self,
         repo: &Path,
         remote: &Remote,
         local: &str,
         remote_ref: &str,
+        expect: Expect,
     ) -> PushResult;
 }
 
@@ -66,19 +82,26 @@ impl Driver for GitCli {
         "git"
     }
 
-    fn push_fast_forward(
+    fn push(
         &self,
         repo: &Path,
         remote: &Remote,
         local: &str,
         remote_ref: &str,
+        expect: Expect,
     ) -> PushResult {
         let target = match remote {
             Remote::Named(name) => name,
             Remote::Url(url) => url,
         };
         let refspec = format!("{local}:{remote_ref}");
-        let out = git::output(repo, &["push", "--porcelain", target, &refspec]);
+        let lease = format!("--force-with-lease={remote_ref}:");
+        let mut args = vec!["push", "--porcelain"];
+        if expect == Expect::Absent {
+            args.push(&lease);
+        }
+        args.extend([target.as_str(), refspec.as_str()]);
+        let out = git::output(repo, &args);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let line = stdout.lines().find_map(|line| {
             let mut fields = line.split('\t');
@@ -88,9 +111,17 @@ impl Driver for GitCli {
             (to == remote_ref).then(|| (flag.to_owned(), summary.to_owned()))
         });
         match line {
-            Some((flag, _)) if flag == " " || flag == "=" || flag == "*" => PushResult::Ok,
-            Some((flag, summary)) if flag == "!" => {
-                PushResult::Rejected(if summary.contains("(non-fast-forward)") {
+            Some((flag, _)) if flag == " " || flag == "*" => PushResult::Ok,
+            Some((flag, _)) if flag == "=" => PushResult::UpToDate,
+            Some((flag, summary)) if flag == "!" => PushResult::Rejected(
+                if let Some(reason) = summary
+                    .strip_prefix("[remote rejected] (")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                {
+                    Rejection::Remote(reason.to_owned())
+                } else if summary.contains("(stale info)") {
+                    Rejection::Stale
+                } else if summary.contains("(non-fast-forward)") {
                     Rejection::NonFastForward
                 } else if summary.contains("(fetch first)") {
                     Rejection::FetchFirst
@@ -100,8 +131,8 @@ impl Driver for GitCli {
                     Rejection::NeedsForce
                 } else {
                     Rejection::Other(summary)
-                })
-            }
+                },
+            ),
             _ => PushResult::Error(format!("{stdout}{}", String::from_utf8_lossy(&out.stderr))),
         }
     }
@@ -115,17 +146,21 @@ impl Driver for Gitperoxide {
         "gitperoxide"
     }
 
-    fn push_fast_forward(
+    fn push(
         &self,
         repo: &Path,
         remote: &Remote,
         local: &str,
         remote_ref: &str,
+        expect: Expect,
     ) -> PushResult {
         let update = push::Update {
             local: Some(gix::ObjectId::from_hex(local.as_bytes()).expect("valid object id")),
             remote_ref: remote_ref.try_into().expect("valid ref name"),
-            expect: push::Expect::FastForward,
+            expect: match expect {
+                Expect::FastForward => push::Expect::FastForward,
+                Expect::Absent => push::Expect::Absent,
+            },
         };
         match push_with_gitperoxide(repo, remote, vec![update]) {
             Ok(outcome) => {
@@ -134,6 +169,13 @@ impl Driver for Gitperoxide {
                 };
                 match &update.status {
                     push::Status::Ok => PushResult::Ok,
+                    push::Status::UpToDate => PushResult::UpToDate,
+                    push::Status::Rejected(push::Rejection::Stale) => {
+                        PushResult::Rejected(Rejection::Stale)
+                    }
+                    push::Status::Rejected(push::Rejection::Remote(reason)) => {
+                        PushResult::Rejected(Rejection::Remote(reason.clone()))
+                    }
                     push::Status::Rejected(push::Rejection::NonFastForward) => {
                         PushResult::Rejected(Rejection::NonFastForward)
                     }
@@ -149,6 +191,7 @@ impl Driver for Gitperoxide {
                     push::Status::Rejected(other) => {
                         PushResult::Rejected(Rejection::Other(format!("{other:?}")))
                     }
+                    other => PushResult::Error(format!("unknown status {other:?}")),
                 }
             }
             Err(err) => PushResult::Error(err.to_string()),

@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use crate::git;
@@ -13,9 +13,19 @@ use crate::git;
 /// `git http-backend` refuses receive-pack for requests without a `REMOTE_USER`.
 pub const REMOTE_USER: &str = "tester";
 
+/// A request the server received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The HTTP method, like `GET` or `POST`.
+    pub method: String,
+    /// The path, without the query.
+    pub path: String,
+}
+
 /// A running server. It stops when dropped.
 pub struct Server {
     http: Arc<tiny_http::Server>,
+    requests: Arc<Mutex<Vec<Request>>>,
     port: u16,
     thread: Option<JoinHandle<()>>,
 }
@@ -30,10 +40,17 @@ impl Server {
             .expect("test server listens on an IP address")
             .port();
         let root = root.to_owned();
+        let requests: Arc<Mutex<Vec<Request>>> = Arc::default();
         let thread = std::thread::spawn({
             let http = Arc::clone(&http);
+            let requests = Arc::clone(&requests);
             move || {
                 for request in http.incoming_requests() {
+                    let url = request.url();
+                    requests.lock().expect("request log").push(Request {
+                        method: request.method().as_str().to_owned(),
+                        path: url.split_once('?').map_or(url, |(path, _)| path).to_owned(),
+                    });
                     let root = root.clone();
                     std::thread::spawn(move || handle(&root, request));
                 }
@@ -41,9 +58,23 @@ impl Server {
         });
         Server {
             http,
+            requests,
             port,
             thread: Some(thread),
         }
+    }
+
+    /// The requests received so far, in order.
+    pub fn requests(&self) -> Vec<Request> {
+        self.requests.lock().expect("request log").clone()
+    }
+
+    /// The number of receive-pack POST requests received so far, which carry pushed updates.
+    pub fn receive_pack_posts(&self) -> usize {
+        self.requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.ends_with("/git-receive-pack"))
+            .count()
     }
 
     /// The URL of the repository at `path` below the root.
