@@ -47,6 +47,8 @@ pub enum Rejection {
     DeletesNotSupported,
     /// The push is atomic and another update was rejected before sending.
     AtomicPushFailed,
+    /// The remote reported no status for it.
+    NotReported,
     /// The remote refused it, with this reason.
     Remote(String),
     /// Refused for another reason.
@@ -262,6 +264,7 @@ fn parse_rejection(summary: String) -> Rejection {
             Rejection::DeletesNotSupported,
         ),
         ("(atomic push failed)", Rejection::AtomicPushFailed),
+        ("(remote failed to report status)", Rejection::NotReported),
     ];
     known
         .into_iter()
@@ -352,6 +355,7 @@ fn map_status(status: &push::Status) -> PushResult {
             R::NeedsForce => Rejection::NeedsForce,
             R::DeletesNotSupported => Rejection::DeletesNotSupported,
             R::AtomicPushFailed => Rejection::AtomicPushFailed,
+            R::NotReported => Rejection::NotReported,
             other => Rejection::Other(format!("{other:?}")),
         }),
         other => PushResult::Error(format!("unknown status {other:?}")),

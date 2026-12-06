@@ -158,7 +158,7 @@ fn parse(lines: Vec<BString>) -> Result<Report, Error> {
             };
             refs.push((BString::from(name), Err(reason)));
         } else if line.starts_with(b"option ") {
-            // report-status-v2 details of the preceding ref; not used yet.
+            // report-status-v2 details of the preceding ref, which gitperoxide does not use.
         } else {
             return Err(Error::Protocol(format!("unexpected report line {line:?}")));
         }

@@ -27,6 +27,10 @@ pub use error::Error;
 pub type ConfigureClientFn = http::reqwest::ConfigureClientFn;
 
 /// What the value of the remote ref must be for an [`Update`] to be sent.
+///
+/// A deletion is only subject to the expected value of [`Expect::Exactly`] and
+/// [`Expect::Absent`]; under [`Expect::FastForward`] and [`Expect::Force`] it is sent whatever the
+/// remote's value is, even if the remote does not have the ref.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expect {
     /// Create the ref if the remote does not have it; otherwise only send the update if it is a
@@ -77,6 +81,9 @@ pub enum Rejection {
     DeletesNotSupported,
     /// The push is atomic and another update was rejected before sending, so nothing was sent.
     AtomicPushFailed,
+    /// The update was sent, but the remote reported no status for it, so whether it was applied
+    /// is unknown.
+    NotReported,
     /// The remote refused the update, with the reason it gave.
     Remote(String),
 }
@@ -89,7 +96,7 @@ pub enum Status {
     Ok,
     /// The remote ref already had the requested value, so the update was not sent.
     UpToDate,
-    /// The remote ref was not changed.
+    /// The remote ref was not changed, or for [`Rejection::NotReported`], may not have been.
     Rejected(Rejection),
 }
 
@@ -176,8 +183,9 @@ impl<'repo> Prepare<'repo> {
     /// Apply all updates or none.
     ///
     /// If the remote does not support atomic pushes and there is something to send,
-    /// [`Prepare::execute()`] fails before sending. If an update is rejected before sending, nothing is sent and the other updates
-    /// that would have been sent are rejected with [`Rejection::AtomicPushFailed`].
+    /// [`Prepare::execute()`] fails before sending. If an update is rejected before sending,
+    /// nothing is sent and the other updates that would have been sent are rejected with
+    /// [`Rejection::AtomicPushFailed`].
     pub fn atomic(mut self, atomic: bool) -> Self {
         self.atomic = atomic;
         self
@@ -361,22 +369,7 @@ impl<'repo> Prepare<'repo> {
                 should_interrupt,
             )?;
             for &index in &to_send {
-                let remote_ref = &updates[index].remote_ref;
-                let status = match report
-                    .refs
-                    .iter()
-                    .find(|(name, _)| name.as_bstr() == remote_ref.as_bstr())
-                {
-                    Some((_, Ok(()))) => Status::Ok,
-                    Some((_, Err(reason))) => Status::Rejected(Rejection::Remote(reason.clone())),
-                    None => {
-                        return Err(Error::Protocol(format!(
-                            "the remote reported no status for {}",
-                            remote_ref.as_bstr()
-                        )));
-                    }
-                };
-                decided[index] = Some(status);
+                decided[index] = Some(reported_status(&report.refs, &updates[index].remote_ref));
             }
         }
 
@@ -518,6 +511,25 @@ fn decide(
         return rejected(Rejection::NonFastForward);
     }
     Ok(None)
+}
+
+/// The status the remote reported for `remote_ref`.
+///
+/// As in git, the last status for a ref counts, and a ref without a status is
+/// [`Rejection::NotReported`] while the other refs keep theirs.
+fn reported_status(
+    reported: &[(BString, Result<(), String>)],
+    remote_ref: &gix::refs::FullName,
+) -> Status {
+    match reported
+        .iter()
+        .rev()
+        .find(|(name, _)| name.as_bstr() == remote_ref.as_bstr())
+    {
+        Some((_, Ok(()))) => Status::Ok,
+        Some((_, Err(reason))) => Status::Rejected(Rejection::Remote(reason.clone())),
+        None => Status::Rejected(Rejection::NotReported),
+    }
 }
 
 /// An update command to send.
@@ -769,4 +781,31 @@ fn configure_transport(
     transport
         .configure(&options)
         .map_err(Error::boxed(Error::Configure))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reported_status_uses_the_last_status_and_flags_missing_ones() {
+        let name = |n: &str| gix::refs::FullName::try_from(n).expect("valid ref name");
+        let reported = vec![
+            (BString::from("refs/heads/a"), Ok(())),
+            (BString::from("refs/heads/a"), Err("dup".to_owned())),
+            (BString::from("refs/heads/b"), Ok(())),
+        ];
+        assert_eq!(
+            reported_status(&reported, &name("refs/heads/a")),
+            Status::Rejected(Rejection::Remote("dup".into()))
+        );
+        assert_eq!(
+            reported_status(&reported, &name("refs/heads/b")),
+            Status::Ok
+        );
+        assert_eq!(
+            reported_status(&reported, &name("refs/heads/c")),
+            Status::Rejected(Rejection::NotReported)
+        );
+    }
 }

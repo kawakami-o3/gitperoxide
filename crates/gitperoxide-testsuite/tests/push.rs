@@ -1459,7 +1459,7 @@ fn remote_messages_reach_progress() {
             set_server_hook(
                 f,
                 "pre-receive",
-                "echo out; echo err >&2; echo; printf 'x%.0s' $(seq 300); echo; printf z",
+                "echo out; echo err >&2; echo; printf 'x%.0s' $(seq 300); echo; printf 'c\\rr\\n'; printf z",
             );
             PushRequest::new(
                 f.named(),
@@ -1470,7 +1470,7 @@ fn remote_messages_reach_progress() {
         let long = "x".repeat(300);
         assert_eq!(
             state.remote_messages,
-            ["out", "err", "", long.as_str(), "z"],
+            ["out", "err", "", long.as_str(), "c", "r", "z"],
             "{format:?}"
         );
     }
@@ -1905,9 +1905,10 @@ fn tracking_refs_are_written_in_command_order() {
             );
             PushRequest::new(
                 f.named(),
+                // Given in the opposite order: the advertisement order decides.
                 vec![
-                    UpdateSpec::new(&f.c2, MAIN, Expect::FastForward),
                     UpdateSpec::delete("refs/heads/other", Expect::FastForward),
+                    UpdateSpec::new(&f.c2, MAIN, Expect::FastForward),
                 ],
             )
         });
@@ -1986,39 +1987,62 @@ fn atomic_pushes_refused_by_the_remote() {
     }
 }
 
-/// Over HTTP, git reports no status for the other updates of an atomic push whose deletion the
-/// remote does not accept, so only the resulting state is compared with git.
+/// Over HTTP, git reports no status for the other updates of an atomic push stopped by a
+/// rejection it makes in send-pack (a deletion the remote does not accept, fetch first, needs
+/// force), so only the resulting state is compared with git.
 #[test]
-fn atomic_pushes_with_deletions_the_remote_does_not_accept() {
+fn atomic_pushes_stopped_where_git_reports_no_status() {
+    type Setup = fn(&Fixture) -> UpdateSpec;
+    let cases: [(&str, Setup, Rejection); 2] = [
+        (
+            "deletion the remote does not accept",
+            |f| {
+                remote_branches(f, &["refs/heads/other"]);
+                f.server.hide_capabilities(&["delete-refs"]);
+                UpdateSpec::delete("refs/heads/other", Expect::FastForward)
+            },
+            Rejection::DeletesNotSupported,
+        ),
+        (
+            "fetch first",
+            |f| {
+                let elsewhere = move_elsewhere(f);
+                run_ok(&f.srv, &["update-ref", "refs/heads/other", &elsewhere]);
+                UpdateSpec::new(&f.c2, "refs/heads/other", Expect::FastForward)
+            },
+            Rejection::FetchFirst,
+        ),
+    ];
     for format in Format::ALL {
-        let drivers: [&dyn Driver; 2] = [&GitCli, &Gitperoxide];
-        let [(_, git_state), (results, state)] = drivers.map(|driver| {
-            let f = Fixture::new(format);
-            remote_branches(&f, &["refs/heads/other"]);
-            f.server.hide_capabilities(&["delete-refs"]);
-            let mut request = PushRequest::new(
-                f.named(),
-                vec![
-                    UpdateSpec::delete("refs/heads/other", Expect::FastForward),
-                    UpdateSpec::new(&f.c2, MAIN, Expect::FastForward),
+        for (name, setup, rejection) in cases.clone() {
+            let drivers: [&dyn Driver; 2] = [&GitCli, &Gitperoxide];
+            let [(_, git_state), (results, state)] = drivers.map(|driver| {
+                let f = Fixture::new(format);
+                let first = setup(&f);
+                let mut request = PushRequest::new(
+                    f.named(),
+                    vec![
+                        first,
+                        UpdateSpec::new(&f.c2, "refs/heads/new", Expect::FastForward),
+                    ],
+                );
+                request.atomic = true;
+                let report = driver.push_all(&f.client, &request);
+                let mut state = f.state();
+                state.remote_messages = report.remote_messages;
+                (report.results, state)
+            });
+            assert_eq!(git_state, state, "{format:?} {name}");
+            assert_eq!(
+                results,
+                [
+                    PushResult::Rejected(rejection),
+                    PushResult::Rejected(Rejection::AtomicPushFailed),
                 ],
+                "{format:?} {name}"
             );
-            request.atomic = true;
-            let report = driver.push_all(&f.client, &request);
-            let mut state = f.state();
-            state.remote_messages = report.remote_messages;
-            (report.results, state)
-        });
-        assert_eq!(git_state, state, "{format:?}");
-        assert_eq!(
-            results,
-            [
-                PushResult::Rejected(Rejection::DeletesNotSupported),
-                PushResult::Rejected(Rejection::AtomicPushFailed),
-            ],
-            "{format:?}"
-        );
-        assert_eq!(state.receive_pack_posts, 0, "{format:?}");
+            assert_eq!(state.receive_pack_posts, 0, "{format:?} {name}");
+        }
     }
 }
 
