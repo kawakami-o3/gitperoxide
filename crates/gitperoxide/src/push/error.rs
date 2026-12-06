@@ -8,10 +8,13 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The requested push uses something not implemented yet. No update was sent.
+    /// The requested push uses something gitperoxide does not support. No update was sent.
     Unsupported(String),
     /// The name of a remote ref is not below `refs/`. Nothing was sent.
     InvalidRefName(gix::refs::FullName),
+    /// An update is malformed, for example its expected value uses another object format than
+    /// the repository. Nothing was sent.
+    InvalidUpdate(String),
     /// The remote has no URL to push to.
     NoPushUrl,
     /// Connecting to the remote failed.
@@ -67,10 +70,11 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Unsupported(what) => write!(f, "not supported yet: {what}"),
+            Error::Unsupported(what) => write!(f, "not supported: {what}"),
             Error::InvalidRefName(name) => {
                 write!(f, "remote ref name '{}' is not below refs/", name.as_bstr())
             }
+            Error::InvalidUpdate(what) => write!(f, "invalid update: {what}"),
             Error::NoPushUrl => f.write_str("the remote has no URL to push to"),
             Error::Connect(_) => f.write_str("could not connect to the remote"),
             Error::Configure(_) => f.write_str("could not configure the transport"),

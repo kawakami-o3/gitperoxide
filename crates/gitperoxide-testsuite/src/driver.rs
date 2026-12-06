@@ -18,12 +18,16 @@ pub enum Remote {
 }
 
 /// The condition under which an update is sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expect {
     /// Create the ref, or fast-forward it.
     FastForward,
     /// Only create the ref.
     Absent,
+    /// Update the ref whatever its value is.
+    Force,
+    /// Update the ref only if it has this value, given as a full hexadecimal object id.
+    Exactly(String),
 }
 
 /// Why an update was refused.
@@ -94,11 +98,18 @@ impl Driver for GitCli {
             Remote::Named(name) => name,
             Remote::Url(url) => url,
         };
-        let refspec = format!("{local}:{remote_ref}");
-        let lease = format!("--force-with-lease={remote_ref}:");
+        let refspec = match expect {
+            Expect::Force => format!("+{local}:{remote_ref}"),
+            _ => format!("{local}:{remote_ref}"),
+        };
+        let lease = match &expect {
+            Expect::Absent => Some(format!("--force-with-lease={remote_ref}:")),
+            Expect::Exactly(old) => Some(format!("--force-with-lease={remote_ref}:{old}")),
+            Expect::FastForward | Expect::Force => None,
+        };
         let mut args = vec!["push", "--porcelain"];
-        if expect == Expect::Absent {
-            args.push(&lease);
+        if let Some(lease) = &lease {
+            args.push(lease);
         }
         args.extend([target.as_str(), refspec.as_str()]);
         let out = git::output(repo, &args);
@@ -111,7 +122,7 @@ impl Driver for GitCli {
             (to == remote_ref).then(|| (flag.to_owned(), summary.to_owned()))
         });
         match line {
-            Some((flag, _)) if flag == " " || flag == "*" => PushResult::Ok,
+            Some((flag, _)) if flag == " " || flag == "*" || flag == "+" => PushResult::Ok,
             Some((flag, _)) if flag == "=" => PushResult::UpToDate,
             Some((flag, summary)) if flag == "!" => PushResult::Rejected(
                 if let Some(reason) = summary
@@ -160,6 +171,10 @@ impl Driver for Gitperoxide {
             expect: match expect {
                 Expect::FastForward => push::Expect::FastForward,
                 Expect::Absent => push::Expect::Absent,
+                Expect::Force => push::Expect::Force,
+                Expect::Exactly(old) => push::Expect::Exactly(
+                    gix::ObjectId::from_hex(old.as_bytes()).expect("valid object id"),
+                ),
             },
         };
         match push_with_gitperoxide(repo, remote, vec![update]) {

@@ -222,10 +222,25 @@ fn compare_masked(
     masked: &[&str],
     setup: impl Fn(&Fixture) -> (Remote, String),
 ) -> [(PushResult, State); 2] {
+    compare_full(format, fixture, remote_ref, masked, |f| {
+        let (remote, local) = setup(f);
+        (remote, local, expect.clone())
+    })
+}
+
+/// Like [`compare_masked`], with `setup` also returning the expectation, for expected values that
+/// the setup creates.
+fn compare_full(
+    format: Format,
+    fixture: fn(Format) -> Fixture,
+    remote_ref: &str,
+    masked: &[&str],
+    setup: impl Fn(&Fixture) -> (Remote, String, Expect),
+) -> [(PushResult, State); 2] {
     let drivers: [&dyn Driver; 2] = [&GitCli, &Gitperoxide];
     let results = drivers.map(|driver| {
         let fixture = fixture(format);
-        let (remote, local) = setup(&fixture);
+        let (remote, local, expect) = setup(&fixture);
         let result = driver.push(&fixture.client, &remote, &local, remote_ref, expect);
         let mut state = fixture.state();
         for line in &mut state.remote_reflogs {
@@ -449,7 +464,7 @@ fn objects_in_packs_are_sent_without_thin_deltas() {
     }
 }
 
-/// Updates gitperoxide does not support yet fail before anything is sent.
+/// Updates gitperoxide does not support fail before any update is sent.
 #[test]
 fn unsupported_updates_are_errors() {
     for format in Format::ALL {
@@ -470,10 +485,9 @@ fn unsupported_updates_are_errors() {
                 "delete",
                 vec![update(None, MAIN, push::Expect::FastForward)],
             ),
-            ("force", vec![update(c2, MAIN, push::Expect::Force)]),
             (
-                "exactly",
-                vec![update(c2, MAIN, push::Expect::Exactly(id(&fixture.c1)))],
+                "tree as new value under force",
+                vec![update(Some(&tree), MAIN, push::Expect::Force)],
             ),
             (
                 "tree as new value",
@@ -541,10 +555,17 @@ fn compare_expect(
 #[test]
 fn new_branch_is_created() {
     for format in Format::ALL {
-        for expect in [Expect::FastForward, Expect::Absent] {
-            let [(result, state), _] = compare_expect(format, "refs/heads/new", expect, |f| {
-                (f.named(), f.c2.clone())
-            });
+        let null = null_hex(format);
+        for expect in [
+            Expect::FastForward,
+            Expect::Absent,
+            Expect::Force,
+            Expect::Exactly(null),
+        ] {
+            let [(result, state), _] =
+                compare_expect(format, "refs/heads/new", expect.clone(), |f| {
+                    (f.named(), f.c2.clone())
+                });
             assert_eq!(result, PushResult::Ok, "{format:?} {expect:?}");
             assert!(
                 state
@@ -571,10 +592,13 @@ fn new_ref_in_other_namespace_is_created() {
 fn first_push_to_an_empty_repository() {
     for format in Format::ALL {
         for expect in [Expect::FastForward, Expect::Absent] {
-            let [(result, state), _] =
-                compare_with(format, Fixture::with_empty_server, MAIN, expect, |f| {
-                    (f.named(), f.c2.clone())
-                });
+            let [(result, state), _] = compare_with(
+                format,
+                Fixture::with_empty_server,
+                MAIN,
+                expect.clone(),
+                |f| (f.named(), f.c2.clone()),
+            );
             assert_eq!(result, PushResult::Ok, "{format:?} {expect:?}");
             assert_eq!(state.receive_pack_posts, 1, "{format:?} {expect:?}");
             assert_eq!(state.tracking_reflog.as_deref(), Some("update by push"));
@@ -599,8 +623,16 @@ fn up_to_date_sends_nothing_and_aligns_the_tracking_ref() {
             }),
         ];
         for (name, prepare) in cases {
-            for expect in [Expect::FastForward, Expect::Absent] {
-                let [(result, state), _] = compare_expect(format, MAIN, expect, |f| {
+            // Up to date is decided before the lease, so a lease on another value does not matter.
+            let c1 = Fixture::new(format).c1;
+            for expect in [
+                Expect::FastForward,
+                Expect::Absent,
+                Expect::Force,
+                Expect::Exactly(c1),
+                Expect::Exactly(null_hex(format)),
+            ] {
+                let [(result, state), _] = compare_expect(format, MAIN, expect.clone(), |f| {
                     prepare(f);
                     (f.named(), f.c2.clone())
                 });
@@ -1026,5 +1058,252 @@ fn symbolic_tracking_ref_cycles_and_dangling_targets() {
             outcome.updates[0].tracking_ref_error.is_some(),
             "{format:?} cycle: {outcome:?}"
         );
+    }
+}
+
+/// The null object id of `format` in hexadecimal.
+fn null_hex(format: Format) -> String {
+    let len = match format {
+        Format::Sha1 => 40,
+        Format::Sha256 => 64,
+    };
+    "0".repeat(len)
+}
+
+/// Install `script` as the server's hook `name`.
+fn set_server_hook(f: &Fixture, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = f.srv.join("hooks").join(name);
+    std::fs::create_dir_all(hook.parent().expect("has parent")).expect("create hooks directory");
+    std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).expect("write hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+        .expect("make executable");
+}
+
+/// Let the server's `main` diverge from the client's: it moves to a sibling of `c2`, which the
+/// client fetches. Returns the sibling.
+fn diverge(f: &Fixture) -> String {
+    git::run(&f.client, &["checkout", "--quiet", "-b", "side", &f.c1]);
+    let side = git::commit(&f.client, "c", "c\n", "side");
+    git::run(&f.client, &["checkout", "--quiet", "main"]);
+    f.push_from_client_directly(&format!("{side}:{MAIN}"));
+    git::run(&f.client, &["fetch", "--quiet", "origin"]);
+    side
+}
+
+/// Move the server's `main` to a commit the client does not have. Returns that commit.
+fn move_elsewhere(f: &Fixture) -> String {
+    let parent = f.client.parent().expect("has parent");
+    let other = parent.join("other");
+    git::run(parent, &["clone", "--quiet", path(&f.srv), path(&other)]);
+    let elsewhere = git::commit(&other, "d", "d\n", "elsewhere");
+    git::run(&other, &["push", "--quiet", "origin", "main"]);
+    elsewhere
+}
+
+/// Prepares a fixture and returns the remote's value of the pushed ref.
+type RemoteValue = fn(&Fixture) -> String;
+
+/// Remote values a fast-forward push of `c2` is rejected for: the remote ref, and how to set it.
+fn values_needing_force() -> [(&'static str, &'static str, RemoteValue); 3] {
+    [
+        ("non-fast-forward", MAIN, diverge),
+        ("existing tag", "refs/tags/t", |f| {
+            f.push_from_client_directly(&format!("{}:refs/tags/t", f.c1));
+            f.c1.clone()
+        }),
+        ("unknown remote value", MAIN, move_elsewhere),
+    ]
+}
+
+#[test]
+fn force_overrides_the_fast_forward_rules() {
+    for format in Format::ALL {
+        for (name, remote_ref, prepare) in values_needing_force() {
+            let [(result, state), _] = compare_full(format, Fixture::new, remote_ref, &[], |f| {
+                prepare(f);
+                (f.named(), f.c2.clone(), Expect::Force)
+            });
+            assert_eq!(result, PushResult::Ok, "{format:?} {name}");
+            let c2 = Fixture::new(format).c2;
+            assert!(
+                state.server_refs.contains(&format!("{c2} {remote_ref}")),
+                "{format:?} {name}: {state:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn matching_lease_overrides_the_fast_forward_rules() {
+    for format in Format::ALL {
+        for (name, remote_ref, prepare) in values_needing_force() {
+            let [(result, state), _] = compare_full(format, Fixture::new, remote_ref, &[], |f| {
+                let old = prepare(f);
+                (f.named(), f.c2.clone(), Expect::Exactly(old))
+            });
+            assert_eq!(result, PushResult::Ok, "{format:?} {name}");
+            let c2 = Fixture::new(format).c2;
+            assert!(
+                state.server_refs.contains(&format!("{c2} {remote_ref}")),
+                "{format:?} {name}: {state:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lease_on_another_value_is_rejected_as_stale() {
+    for format in Format::ALL {
+        // Each case: the remote ref, and the object to push and the expected value.
+        type Case = fn(&Fixture) -> (String, String);
+        let cases: [(&str, &str, Case); 4] = [
+            ("another value", MAIN, |f| {
+                let tree = git::run(&f.client, &["rev-parse", "HEAD^{tree}"]);
+                (f.c2.clone(), tree)
+            }),
+            ("missing ref", "refs/heads/new", |f| {
+                (f.c2.clone(), f.c1.clone())
+            }),
+            ("null id on an existing ref", MAIN, |f| {
+                (f.c2.clone(), "0".repeat(f.c1.len()))
+            }),
+            // The lease is checked before the new value is looked at.
+            ("tree as new value", MAIN, |f| {
+                let tree = git::run(&f.client, &["rev-parse", "HEAD^{tree}"]);
+                (tree, f.c2.clone())
+            }),
+        ];
+        for (name, remote_ref, case) in cases {
+            let [(result, state), _] = compare_full(format, Fixture::new, remote_ref, &[], |f| {
+                let (local, old) = case(f);
+                (f.named(), local, Expect::Exactly(old))
+            });
+            assert_eq!(
+                result,
+                PushResult::Rejected(Rejection::Stale),
+                "{format:?} {name}"
+            );
+            assert_eq!(state.receive_pack_posts, 0, "{format:?} {name}");
+        }
+    }
+}
+
+#[test]
+fn expected_values_of_another_object_format_are_errors() {
+    for format in Format::ALL {
+        let fixture = Fixture::new(format);
+        let before = fixture.state();
+        let other = match format {
+            Format::Sha1 => "a".repeat(64),
+            Format::Sha256 => "a".repeat(40),
+        };
+        let update = push::Update {
+            local: Some(gix::ObjectId::from_hex(fixture.c2.as_bytes()).expect("valid id")),
+            remote_ref: MAIN.try_into().expect("valid ref name"),
+            expect: push::Expect::Exactly(
+                gix::ObjectId::from_hex(other.as_bytes()).expect("valid id"),
+            ),
+        };
+        let requests = fixture.server.requests().len();
+        let result = push_with_gitperoxide(&fixture.client, &fixture.named(), vec![update]);
+        assert!(
+            matches!(result, Err(push::Error::InvalidUpdate(_))),
+            "{format:?}: {result:?}"
+        );
+        assert_eq!(
+            fixture.server.requests().len(),
+            requests,
+            "{format:?}: the remote was contacted"
+        );
+        assert_eq!(fixture.state(), before, "{format:?}");
+    }
+}
+
+/// Forced updates the remote refuses leave the remote and the remote-tracking ref unchanged.
+#[test]
+fn remote_refusals_of_forced_updates() {
+    for format in Format::ALL {
+        let cases: [(&str, Prepare, &str); 4] = [
+            (
+                "pre-receive hook",
+                |f| set_server_hook(f, "pre-receive", "exit 1"),
+                "pre-receive hook declined",
+            ),
+            (
+                "update hook",
+                |f| set_server_hook(f, "update", "exit 1"),
+                "hook declined",
+            ),
+            (
+                "non-fast-forward denied",
+                |f| {
+                    diverge(f);
+                    git::run(&f.srv, &["config", "receive.denyNonFastForwards", "true"]);
+                },
+                "non-fast-forward",
+            ),
+            (
+                "remote ref moved after the advertisement",
+                |f| {
+                    let c1_tree = git::run(&f.srv, &["rev-parse", "refs/heads/main^{tree}"]);
+                    let moved = git::run(
+                        &f.srv,
+                        &[
+                            "commit-tree",
+                            "-p",
+                            "refs/heads/main",
+                            "-m",
+                            "moved",
+                            &c1_tree,
+                        ],
+                    );
+                    set_server_hook(
+                        f,
+                        "update",
+                        &format!("git update-ref refs/heads/main {moved}"),
+                    );
+                },
+                "incorrect old value provided",
+            ),
+        ];
+        for (name, prepare, reason) in cases {
+            let [(result, state), _] = compare_full(format, Fixture::new, MAIN, &[], |f| {
+                prepare(f);
+                (f.named(), f.c2.clone(), Expect::Force)
+            });
+            assert_eq!(
+                result,
+                PushResult::Rejected(Rejection::Remote(reason.to_owned())),
+                "{format:?} {name}"
+            );
+            assert!(
+                !state
+                    .server_refs
+                    .contains(&format!("{} {MAIN}", Fixture::new(format).c2)),
+                "{format:?} {name}: {state:?}"
+            );
+            assert_ne!(
+                state.tracking.as_deref(),
+                Some(Fixture::new(format).c2.as_str()),
+                "{format:?} {name}"
+            );
+        }
+    }
+}
+
+/// `receive.denyNonFastForwards` applies to branches only.
+#[test]
+fn forced_tag_updates_pass_a_remote_denying_non_fast_forwards() {
+    for format in Format::ALL {
+        let [(result, _), _] = compare_full(format, Fixture::new, "refs/tags/t", &[], |f| {
+            git::run(&f.client, &["checkout", "--quiet", "-b", "side", &f.c1]);
+            let side = git::commit(&f.client, "c", "c\n", "side");
+            git::run(&f.client, &["checkout", "--quiet", "main"]);
+            f.push_from_client_directly(&format!("{side}:refs/tags/t"));
+            git::run(&f.srv, &["config", "receive.denyNonFastForwards", "true"]);
+            (f.named(), f.c2.clone(), Expect::Force)
+        });
+        assert_eq!(result, PushResult::Ok, "{format:?}");
     }
 }
