@@ -1,6 +1,6 @@
 //! A receive-pack client over HTTP(S) (protocol v0/v1).
 //!
-//! Supported so far: a single update that creates or updates a ref, under any [`Expect`]. Other
+//! A push consists of a single update that creates or updates a ref, under any [`Expect`]. Other
 //! kinds of updates (deleting refs, several updates at once) are rejected with
 //! [`Error::Unsupported`] before connecting. A new value that leads to neither a commit nor a tag
 //! pointing to one is rejected with [`Error::Unsupported`] after the handshake, before any update

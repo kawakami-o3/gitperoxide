@@ -487,7 +487,7 @@ fn unsupported_updates_are_errors() {
             ),
             (
                 "tree as new value under force",
-                vec![update(Some(&tree), "refs/heads/new", push::Expect::Force)],
+                vec![update(Some(&tree), MAIN, push::Expect::Force)],
             ),
             (
                 "tree as new value",
@@ -630,6 +630,7 @@ fn up_to_date_sends_nothing_and_aligns_the_tracking_ref() {
                 Expect::Absent,
                 Expect::Force,
                 Expect::Exactly(c1),
+                Expect::Exactly(null_hex(format)),
             ] {
                 let [(result, state), _] = compare_expect(format, MAIN, expect.clone(), |f| {
                     prepare(f);
@@ -1204,10 +1205,16 @@ fn expected_values_of_another_object_format_are_errors() {
                 gix::ObjectId::from_hex(other.as_bytes()).expect("valid id"),
             ),
         };
+        let requests = fixture.server.requests().len();
         let result = push_with_gitperoxide(&fixture.client, &fixture.named(), vec![update]);
         assert!(
             matches!(result, Err(push::Error::InvalidUpdate(_))),
             "{format:?}: {result:?}"
+        );
+        assert_eq!(
+            fixture.server.requests().len(),
+            requests,
+            "{format:?}: the remote was contacted"
         );
         assert_eq!(fixture.state(), before, "{format:?}");
     }

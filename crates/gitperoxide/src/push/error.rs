@@ -8,7 +8,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The requested push uses something not implemented yet. No update was sent.
+    /// The requested push uses something gitperoxide does not support. No update was sent.
     Unsupported(String),
     /// The name of a remote ref is not below `refs/`. Nothing was sent.
     InvalidRefName(gix::refs::FullName),
@@ -70,7 +70,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Unsupported(what) => write!(f, "not supported yet: {what}"),
+            Error::Unsupported(what) => write!(f, "not supported: {what}"),
             Error::InvalidRefName(name) => {
                 write!(f, "remote ref name '{}' is not below refs/", name.as_bstr())
             }
