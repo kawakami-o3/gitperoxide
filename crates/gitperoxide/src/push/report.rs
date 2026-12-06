@@ -1,13 +1,8 @@
 //! Reading the remote's report-status (or report-status-v2) response.
 
-use std::cell::RefCell;
-use std::io::Read;
-use std::rc::Rc;
-
 use gix::bstr::{BString, ByteSlice};
 use gix::protocol::transport::client::blocking_io::ExtendedBufRead;
-use gix::protocol::transport::packetline::PacketLineRef;
-use gix::protocol::transport::packetline::read::ProgressAction;
+use gix::protocol::transport::packetline::{BandRef, PacketLineRef};
 
 use super::Error;
 
@@ -21,36 +16,42 @@ pub(crate) struct Report {
 
 /// Read the report from `response`.
 ///
-/// With `side_band`, the report arrives in band 1 as packet lines of its own, progress in band 2
-/// and a fatal error in band 3.
+/// With `side_band`, the report arrives in band 1 as packet lines of its own, messages in band 2
+/// and a fatal error in band 3. Messages are passed to `progress` line by line, as git shows them.
 pub(crate) fn read<'a>(
     response: &mut Box<dyn ExtendedBufRead<'a> + Unpin + 'a>,
     side_band: bool,
     progress: &mut dyn gix::DynNestedProgress,
 ) -> Result<Report, Error> {
     let lines = if side_band {
-        let messages: Rc<RefCell<Vec<(bool, String)>>> = Rc::default();
-        let sink = Rc::clone(&messages);
-        response.set_progress_handler(Some(Box::new(move |is_error, text| {
-            sink.borrow_mut()
-                .push((is_error, text.to_str_lossy().trim_end().to_owned()));
-            ProgressAction::Continue(())
-        })));
+        // The bands are separated here rather than by gix's progress handler, which removes a
+        // trailing newline from each packet, so lines split across packets could not be joined.
         let mut band1 = Vec::new();
-        let read = response.read_to_end(&mut band1);
-        response.set_progress_handler(None);
-        let messages = Rc::try_unwrap(messages)
-            .map(RefCell::into_inner)
-            .unwrap_or_default();
-        for (is_error, text) in &messages {
-            if !is_error && !text.is_empty() {
-                progress.info(format!("remote: {text}"));
+        let mut messages = Messages::default();
+        let mut fatal = None;
+        while let Some(line) = response.readline() {
+            let line = line
+                .map_err(Error::Io)?
+                .map_err(|err| Error::Protocol(format!("invalid packet line: {err}")))?;
+            let PacketLineRef::Data(_) = line else {
+                break;
+            };
+            match line
+                .decode_band()
+                .map_err(|err| Error::Protocol(format!("invalid side-band packet: {err}")))?
+            {
+                BandRef::Data(data) => band1.extend_from_slice(data),
+                BandRef::Progress(data) => messages.push(data, progress),
+                BandRef::Error(data) => {
+                    fatal = Some(data.to_str_lossy().trim_end().to_owned());
+                    break;
+                }
             }
         }
-        if let Some((_, text)) = messages.iter().find(|(is_error, _)| *is_error) {
-            return Err(Error::Remote(text.clone()));
+        messages.finish(progress);
+        if let Some(text) = fatal {
+            return Err(Error::Remote(text));
         }
-        read.map_err(Error::Io)?;
         split_packet_lines(&band1)?
     } else {
         let mut lines = Vec::new();
@@ -66,6 +67,38 @@ pub(crate) fn read<'a>(
         lines
     };
     parse(lines)
+}
+
+/// The remote's messages, split into lines across packets.
+#[derive(Default)]
+struct Messages {
+    /// The start of a line whose end has not arrived yet.
+    partial: Vec<u8>,
+}
+
+impl Messages {
+    /// Add `data` from band 2, passing each completed line to `progress`.
+    fn push(&mut self, data: &[u8], progress: &mut dyn gix::DynNestedProgress) {
+        for &byte in data {
+            if byte == b'\n' || byte == b'\r' {
+                Self::emit(&self.partial, progress);
+                self.partial.clear();
+            } else {
+                self.partial.push(byte);
+            }
+        }
+    }
+
+    /// Pass the last line to `progress` if it did not end with a newline.
+    fn finish(self, progress: &mut dyn gix::DynNestedProgress) {
+        if !self.partial.is_empty() {
+            Self::emit(&self.partial, progress);
+        }
+    }
+
+    fn emit(line: &[u8], progress: &mut dyn gix::DynNestedProgress) {
+        progress.info(format!("remote: {}", line.to_str_lossy().trim_end()));
+    }
 }
 
 /// Split `data` into the payloads of the packet lines it contains, stopping at a flush packet.
@@ -125,7 +158,7 @@ fn parse(lines: Vec<BString>) -> Result<Report, Error> {
             };
             refs.push((BString::from(name), Err(reason)));
         } else if line.starts_with(b"option ") {
-            // report-status-v2 details of the preceding ref; not used yet.
+            // report-status-v2 details of the preceding ref, which gitperoxide does not use.
         } else {
             return Err(Error::Protocol(format!("unexpected report line {line:?}")));
         }

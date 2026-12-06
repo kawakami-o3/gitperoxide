@@ -26,8 +26,18 @@ pub struct Request {
 pub struct Server {
     http: Arc<tiny_http::Server>,
     requests: Arc<Mutex<Vec<Request>>>,
+    shared: Shared,
     port: u16,
     thread: Option<JoinHandle<()>>,
+}
+
+/// State the request handlers read and write.
+#[derive(Clone, Default)]
+struct Shared {
+    /// Capabilities to leave out of the receive-pack advertisement.
+    hidden_capabilities: Arc<Mutex<Vec<String>>>,
+    /// The bodies of receive-pack POST requests, in order.
+    receive_pack_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Server {
@@ -41,9 +51,11 @@ impl Server {
             .port();
         let root = root.to_owned();
         let requests: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let shared = Shared::default();
         let thread = std::thread::spawn({
             let http = Arc::clone(&http);
             let requests = Arc::clone(&requests);
+            let shared = shared.clone();
             move || {
                 for request in http.incoming_requests() {
                     let url = request.url();
@@ -52,13 +64,15 @@ impl Server {
                         path: url.split_once('?').map_or(url, |(path, _)| path).to_owned(),
                     });
                     let root = root.clone();
-                    std::thread::spawn(move || handle(&root, request));
+                    let shared = shared.clone();
+                    std::thread::spawn(move || handle(&root, &shared, request));
                 }
             }
         });
         Server {
             http,
             requests,
+            shared,
             port,
             thread: Some(thread),
         }
@@ -77,6 +91,44 @@ impl Server {
             .count()
     }
 
+    /// Leave `capabilities` out of the receive-pack advertisement from now on, as a remote that
+    /// does not support them would. `git http-backend` always advertises some of them.
+    pub fn hide_capabilities(&self, capabilities: &[&str]) {
+        *self
+            .shared
+            .hidden_capabilities
+            .lock()
+            .expect("capability list") = capabilities.iter().map(|c| (*c).to_owned()).collect();
+    }
+
+    /// For each receive-pack POST request so far, the capabilities the client requested on its
+    /// first command.
+    pub fn requested_capabilities(&self) -> Vec<Vec<String>> {
+        self.shared
+            .receive_pack_bodies
+            .lock()
+            .expect("body log")
+            .iter()
+            .map(|body| {
+                let line = first_packet_line(body).unwrap_or_default();
+                let caps = line.split(|b| *b == 0).nth(1).unwrap_or_default();
+                String::from_utf8_lossy(caps)
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The bodies of the receive-pack POST requests so far, in order.
+    pub fn receive_pack_bodies(&self) -> Vec<Vec<u8>> {
+        self.shared
+            .receive_pack_bodies
+            .lock()
+            .expect("body log")
+            .clone()
+    }
+
     /// The URL of the repository at `path` below the root.
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}/{}", self.port, path)
@@ -92,7 +144,54 @@ impl Drop for Server {
     }
 }
 
-fn handle(root: &PathBuf, mut request: tiny_http::Request) {
+/// The payload of the first packet line in `data`.
+fn first_packet_line(data: &[u8]) -> Option<&[u8]> {
+    let len = usize::from_str_radix(std::str::from_utf8(data.get(..4)?).ok()?, 16).ok()?;
+    data.get(4..len)
+}
+
+/// Remove `hidden` capabilities from a receive-pack advertisement (`info/refs`): they follow the
+/// NUL of the first ref line, after the service line and its flush packet.
+fn hide_capabilities(body: Vec<u8>, hidden: &[String]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body.as_slice();
+    let mut done = false;
+    while rest.len() >= 4 {
+        let Some(len) = std::str::from_utf8(&rest[..4])
+            .ok()
+            .and_then(|len| usize::from_str_radix(len, 16).ok())
+        else {
+            break;
+        };
+        let (line, next) = rest.split_at(len.max(4).min(rest.len()));
+        rest = next;
+        let payload = &line[4..];
+        match payload.iter().position(|b| *b == 0) {
+            Some(nul) if !done => {
+                done = true;
+                let caps = String::from_utf8_lossy(&payload[nul + 1..]);
+                let kept: Vec<&str> = caps
+                    .trim_end_matches('\n')
+                    .split(' ')
+                    .filter(|cap| {
+                        let name = cap.split_once('=').map_or(*cap, |(name, _)| name);
+                        !hidden.iter().any(|h| h == name)
+                    })
+                    .collect();
+                let mut new_payload = payload[..=nul].to_vec();
+                new_payload.extend_from_slice(kept.join(" ").as_bytes());
+                new_payload.push(b'\n');
+                out.extend_from_slice(format!("{:04x}", new_payload.len() + 4).as_bytes());
+                out.extend_from_slice(&new_payload);
+            }
+            _ => out.extend_from_slice(line),
+        }
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+fn handle(root: &PathBuf, shared: &Shared, mut request: tiny_http::Request) {
     let mut body = Vec::new();
     if let Err(err) = request.as_reader().read_to_end(&mut body) {
         respond_error(request, &format!("reading request body: {err}"));
@@ -100,6 +199,14 @@ fn handle(root: &PathBuf, mut request: tiny_http::Request) {
     }
     let url = request.url().to_owned();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    if request.method() == &tiny_http::Method::Post && path.ends_with("/git-receive-pack") {
+        shared
+            .receive_pack_bodies
+            .lock()
+            .expect("body log")
+            .push(body.clone());
+    }
+    let advertisement = query.contains("service=git-receive-pack");
 
     let mut cmd = Command::new("git");
     git::isolate(&mut cmd);
@@ -178,6 +285,8 @@ fn handle(root: &PathBuf, mut request: tiny_http::Request) {
                 .next()
                 .and_then(|code| code.parse().ok())
                 .unwrap_or(500);
+        } else if name.eq_ignore_ascii_case("Content-Length") {
+            // The body may be rewritten; the length is set from the body sent.
         } else if let Ok(header) = tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes())
         {
             headers.push(header);
@@ -185,6 +294,16 @@ fn handle(root: &PathBuf, mut request: tiny_http::Request) {
     }
     let mut response_body = Vec::new();
     stdout.read_to_end(&mut response_body).ok();
+    if advertisement {
+        let hidden = shared
+            .hidden_capabilities
+            .lock()
+            .expect("capability list")
+            .clone();
+        if !hidden.is_empty() {
+            response_body = hide_capabilities(response_body, &hidden);
+        }
+    }
     writer.join().ok();
     let stderr = stderr_reader.join().unwrap_or_default();
     child.wait().ok();
