@@ -6,8 +6,9 @@ This register lists the known gix issues that affect gitperoxide.
   test-suite scenario that reproduces the issue; when a driver written against the gix API alone
   passes that scenario, the entry is considered resolved.
 - **Accepted**: gitperoxide behaves as gix does. The result differs from git but is valid on disk.
-- **Deferred**: gitperoxide is affected and does not work around the issue; where it would give a
-  wrong result, it fails instead. The entry is checked again with each gix upgrade.
+- **Deferred**: gitperoxide is affected and does not work around the issue. Some of these entries
+  make gitperoxide fail instead of giving a wrong result; each entry says how gitperoxide behaves.
+  The entries are checked again with each gix upgrade.
 
 | Issue | Affects | How gitperoxide handles it | Category | Scenario |
 |---|---|---|---|---|
