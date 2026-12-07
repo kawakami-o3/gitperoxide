@@ -16,7 +16,9 @@ pub struct PathError {
 
 /// A failure of a checkout.
 ///
-/// Unless stated otherwise, neither the index nor the worktree was changed.
+/// Unless stated otherwise, neither the index nor the worktree was changed. After
+/// [`Error::Write`], and after [`Error::Index`] when writing the index failed, the worktree was
+/// changed but the index still describes the previous tree.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -37,6 +39,7 @@ pub enum Error {
     /// Some files could not be written. The other deletions and writes were carried out, but the
     /// index was not written, so it still describes the previous tree; `git status` shows the
     /// files that were changed as modifications.
+    #[non_exhaustive]
     Write {
         /// The files that could not be written, or could not be removed to be written again.
         failed: Vec<PathError>,

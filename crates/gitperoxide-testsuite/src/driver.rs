@@ -404,6 +404,7 @@ impl Driver for Gitperoxide {
             Err(checkout::Error::Write {
                 failed,
                 not_removed,
+                ..
             }) => CheckoutResult::WriteFailed {
                 failed: paths(&failed),
                 not_removed: paths(&not_removed),

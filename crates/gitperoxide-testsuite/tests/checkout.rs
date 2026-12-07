@@ -306,6 +306,33 @@ fn checking_out_the_current_tree_writes_nothing() {
     compare_success(|format| Repo::new(format, BASE, BASE));
 }
 
+/// The index is written without a checksum, as git writes it with these settings.
+#[test]
+fn index_without_checksum() {
+    for config in [("index.skipHash", "true"), ("feature.manyFiles", "true")] {
+        compare_success(|format| {
+            Repo::configured(format, &[config], BASE, &[(File, "a", "changed\n")])
+        });
+        for format in Format::ALL {
+            let repo = Repo::configured(format, &[config], BASE, &[(File, "a", "changed\n")]);
+            let result =
+                checkout_with_gitperoxide(&repo.path, &repo.target_commit, Mode::Safe, false);
+            assert!(result.is_ok(), "{config:?} {format:?}: {result:?}");
+            let index = std::fs::read(repo.index_path()).expect("read index");
+            let hash_len = match format {
+                Format::Sha1 => 20,
+                Format::Sha256 => 32,
+            };
+            let checksum = &index[index.len() - hash_len..];
+            assert!(
+                checksum.iter().all(|byte| *byte == 0),
+                "{config:?} {format:?}"
+            );
+            repo.git(&["status"]);
+        }
+    }
+}
+
 #[test]
 fn checkout_with_an_unborn_head() {
     compare_success(|format| Repo::new(format, &[], BASE));
@@ -343,23 +370,42 @@ fn trees_commits_and_tags_are_accepted() {
 #[test]
 fn renaming_a_file_to_another_case() {
     if !filesystem_ignores_case() {
+        eprintln!("skipped: the filesystem of the temporary directory distinguishes case");
         return;
     }
     compare_success(|format| {
         Repo::new(
             format,
-            &[
-                (File, "file", "content\n"),
-                (File, "dir/name", "name\n"),
-                (File, "sub/x", "x\n"),
-            ],
-            &[
-                (File, "FILE", "content\n"),
-                (File, "dir/Name", "other\n"),
-                (File, "SUB/x", "x\n"),
-            ],
+            &[(File, "file", "content\n"), (File, "dir/name", "name\n")],
+            &[(File, "FILE", "content\n"), (File, "dir/Name", "other\n")],
         )
     });
+}
+
+/// git refuses this in its safe mode when an untracked file keeps the directory from being
+/// removed, and writes into the directory of the old name otherwise; gitperoxide refuses both.
+#[test]
+fn renaming_a_directory_to_another_case_is_not_supported() {
+    if !filesystem_ignores_case() {
+        eprintln!("skipped: the filesystem of the temporary directory distinguishes case");
+        return;
+    }
+    for untracked in [false, true] {
+        unsupported(
+            "the directory 'SUB' of 'SUB/x' exists in the worktree in another case",
+            |format| {
+                let repo = Repo::new(
+                    format,
+                    &[(File, "a", "a\n"), (File, "sub/x", "x\n")],
+                    &[(File, "a", "a\n"), (File, "SUB/x", "x\n")],
+                );
+                if untracked {
+                    repo.write("sub/untracked", "untracked\n");
+                }
+                repo
+            },
+        );
+    }
 }
 
 /// git and gitperoxide carry out the other changes, do not write the index, and fail. Afterwards
@@ -781,6 +827,32 @@ fn conversions_are_not_supported() {
         repo.git(&["config", "core.autocrlf", "true"]);
         repo
     });
+    // git reads `.gitattributes` files of the worktree that the index does not have.
+    for ignored in [false, true] {
+        unsupported("'new' would be converted", |format| {
+            let repo = Repo::new(format, BASE, &[(File, "a", "a\n"), (File, "new", "new\n")]);
+            repo.write(".gitattributes", "* text eol=crlf\n");
+            if ignored {
+                repo.write(".git/info/exclude", ".gitattributes\n");
+            }
+            repo
+        });
+    }
+}
+
+/// The worktree still has the file while the checkout is checked, but git writes without it.
+#[test]
+fn removing_gitattributes_while_writing_is_not_supported() {
+    unsupported("removing 'dir/.gitattributes'", |format| {
+        Repo::new(
+            format,
+            &[
+                (File, "a", "a\n"),
+                (File, "dir/.gitattributes", "* -text\n"),
+            ],
+            &[(File, "a", "a\nchanged\n")],
+        )
+    });
 }
 
 /// gix gives `info/attributes` lower precedence than `.gitattributes` files, unlike git.
@@ -818,9 +890,16 @@ fn info_attributes_of_the_main_repository_are_not_supported_in_linked_worktrees(
                 target_commit: main.target_commit.clone(),
                 target_tree: main.target_tree.clone(),
             };
-            refused(&repo, &repo.target_commit, mode, false, |err| {
-                matches!(err, checkout::Error::Unsupported(_))
-            });
+            let main_attributes = std::fs::canonicalize(main.path.join(".git/info/attributes"))
+                .expect("the file exists");
+            let reason = format!("attributes in {}", main_attributes.display());
+            refused(
+                &repo,
+                &repo.target_commit,
+                mode,
+                false,
+                |err| matches!(err, checkout::Error::Unsupported(message) if message.contains(&reason)),
+            );
         }
     }
 }
@@ -830,6 +909,15 @@ fn shared_repositories_are_not_supported() {
     unsupported("core.sharedRepository=group", |format| {
         let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
         repo.git(&["config", "core.sharedRepository", "group"]);
+        repo
+    });
+    // git reads the key without a value as `true`.
+    unsupported("core.sharedRepository=true", |format| {
+        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
+        let config = repo.path.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).expect("read config");
+        text.push_str("[core]\n\tsharedRepository\n");
+        std::fs::write(&config, text).expect("write config");
         repo
     });
 }

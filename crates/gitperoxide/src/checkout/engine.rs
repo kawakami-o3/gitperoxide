@@ -64,7 +64,7 @@ pub(crate) fn update(
     let plan = Plan::new(&index, &target);
     check_paths(&index, &target, fs.ignore_case, fs.precompose_unicode)?;
     let refreshed = check_worktree(repo, &index, should_interrupt)?;
-    check_blocked_paths(workdir, &plan, fs.ignore_case)?;
+    check_blocked_paths(workdir, &plan, fs.ignore_case, fs.precompose_unicode)?;
     check_conversions(repo, &target, &plan)?;
 
     if should_interrupt.load(Ordering::Relaxed) {
@@ -149,6 +149,10 @@ fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
         return Err(Error::Unsupported(
             "sparse checkout (core.sparseCheckout)".into(),
         ));
+    }
+    // git reads the key without a value as `true`, which shares the repository with the group.
+    if config.boolean("core.sharedRepository") == Some(true) {
+        return Err(Error::Unsupported("core.sharedRepository=true".into()));
     }
     if let Some(value) = config.string("core.sharedRepository") {
         let permissions = gix::config::tree::Core::SHARED_REPOSITORY
@@ -373,9 +377,16 @@ impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for NoSub
 /// Refuse new paths that something in the worktree occupies, or whose parent directories are
 /// something else than directories.
 ///
-/// With `ignore_case`, a new path may name the file of a removed path that differs only in case:
-/// that file is removed before the new one is written.
-fn check_blocked_paths(workdir: &Path, plan: &Plan, ignore_case: bool) -> Result<(), Error> {
+/// With `ignore_case`, a new path may name the file of a removed path in the same directory that
+/// differs only in case: that file is removed before the new one is written. A directory of the
+/// new path must exist under the very same name, as git refuses to write into a directory whose
+/// name differs in case when something untracked keeps it from being removed.
+fn check_blocked_paths(
+    workdir: &Path,
+    plan: &Plan,
+    ignore_case: bool,
+    precompose_unicode: bool,
+) -> Result<(), Error> {
     let mut checked_dirs = HashSet::new();
     let removed_by_key: HashMap<BString, &BStr> = if ignore_case {
         plan.removals
@@ -401,6 +412,11 @@ fn check_blocked_paths(workdir: &Path, plan: &Plan, ignore_case: bool) -> Result
             };
             if is_dir {
                 if metadata.is_dir() {
+                    if ignore_case && !has_exact_name(workdir, name, precompose_unicode)? {
+                        return Err(Error::Unsupported(format!(
+                            "the directory '{name}' of '{path}' exists in the worktree in another case"
+                        )));
+                    }
                     continue;
                 }
                 return Err(Error::Unsupported(format!(
@@ -420,6 +436,26 @@ fn check_blocked_paths(workdir: &Path, plan: &Plan, ignore_case: bool) -> Result
         }
     }
     Ok(())
+}
+
+/// Whether the parent directory of `name` has an entry of exactly that name, rather than one that
+/// a filesystem ignoring case finds for it.
+fn has_exact_name(workdir: &Path, name: &BStr, precompose_unicode: bool) -> Result<bool, Error> {
+    let (parent, file_name) = match name.rfind_byte(b'/') {
+        Some(end) => (name[..end].as_bstr(), name[end + 1..].as_bstr()),
+        None => ("".into(), name),
+    };
+    let wanted = fs_key(file_name, false, precompose_unicode);
+    for entry in std::fs::read_dir(worktree_path(workdir, parent)?).map_err(Error::Worktree)? {
+        let entry = entry.map_err(Error::Worktree)?;
+        let entry_name = gix::path::os_str_into_bstr(&entry.file_name())
+            .map(|entry_name| fs_key(entry_name, false, precompose_unicode))
+            .unwrap_or_default();
+        if entry_name == wanted {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `metadata` is of the same regular file as the one at `path`.
@@ -445,7 +481,10 @@ fn same_file(workdir: &Path, path: &BStr, metadata: &std::fs::Metadata) -> Resul
 
 /// Refuse writes that would convert the content of a file.
 ///
-/// Attributes come from the target tree, as git reads them from the index it checks out.
+/// Attributes come from the target tree, as git reads them from the index it checks out, and from
+/// `.gitattributes` files in the worktree where the target tree has none, as git also reads those.
+/// The worktree still has the `.gitattributes` files that the checkout removes, which git no
+/// longer sees when it writes, so removing one is refused.
 fn check_conversions(
     repo: &gix::Repository,
     target: &gix::index::State,
@@ -457,14 +496,23 @@ fn check_conversions(
     if plan.writes.is_empty() {
         return Ok(());
     }
+    if let Some(path) = plan
+        .removals
+        .iter()
+        .find(|path| path.rsplit_str("/").next() == Some(b".gitattributes".as_slice()))
+    {
+        return Err(Error::Unsupported(format!(
+            "removing '{path}' while writing files"
+        )));
+    }
     let mut attributes = repo
-        .attributes_only(target, Source::IdMapping)
+        .attributes_only(target, Source::IdMappingThenWorktree)
         .map_err(Error::boxed(Error::Attributes))?;
     let mut matches =
         attributes.selected_attribute_matches(["filter", "ident", "working-tree-encoding"]);
     let mut pipeline = gix::filter::Pipeline::new(
         repo,
-        repo.attributes_only(target, Source::IdMapping)
+        repo.attributes_only(target, Source::IdMappingThenWorktree)
             .map_err(Error::boxed(Error::Attributes))?
             .detach(),
     )
