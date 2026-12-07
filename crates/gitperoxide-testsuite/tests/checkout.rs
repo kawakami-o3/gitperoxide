@@ -843,23 +843,44 @@ fn conversions_are_not_supported() {
 /// A filesystem that ignores case reads these as `.gitattributes`.
 #[test]
 fn gitattributes_in_another_case_are_not_supported() {
+    unsupported(
+        "'sub/.gitattribute\u{17f}', which a filesystem may store as .gitattributes",
+        |format| {
+            Repo::new(
+                format,
+                &[
+                    (File, "a", "a\n"),
+                    (File, "sub/.gitattribute\u{17f}", "* -text\n"),
+                ],
+                &[
+                    (File, "a", "a\n"),
+                    (File, "sub/.gitattribute\u{17f}", "* text\n"),
+                    (File, "sub/new", "new\n"),
+                ],
+            )
+        },
+    );
     let head: &[Entry<'_>] = &[
         (File, "a", "a\n"),
         (File, "sub/.GITATTRIBUTES", "* -text\n"),
     ];
-    unsupported("'sub/.GITATTRIBUTES', whose name differs", |format| {
-        Repo::new(format, head, &[(File, "a", "a\nchanged\n")])
-    });
-    unsupported("'sub/.GITATTRIBUTES', whose name differs", |format| {
-        Repo::new(
-            format,
-            head,
-            &[
-                (File, "a", "a\nchanged\n"),
-                (File, "sub/.GITATTRIBUTES", "* text\n"),
-            ],
-        )
-    });
+    unsupported(
+        "'sub/.GITATTRIBUTES', which a filesystem may store as .gitattributes",
+        |format| Repo::new(format, head, &[(File, "a", "a\nchanged\n")]),
+    );
+    unsupported(
+        "'sub/.GITATTRIBUTES', which a filesystem may store as .gitattributes",
+        |format| {
+            Repo::new(
+                format,
+                head,
+                &[
+                    (File, "a", "a\nchanged\n"),
+                    (File, "sub/.GITATTRIBUTES", "* text\n"),
+                ],
+            )
+        },
+    );
 }
 
 /// A filesystem that ignores case reads `SUB/.gitattributes` for files in `sub`, even when
@@ -883,14 +904,14 @@ fn files_in_another_case_of_a_directory_with_gitattributes_are_not_supported() {
         ][..],
     ] {
         unsupported(
-            "'sub/new' is in a directory whose name differs only in case",
+            "'sub/new' is in a directory that a filesystem may store as 'SUB'",
             |format| Repo::configured(format, &[("core.ignoreCase", "false")], head, target),
         );
     }
     // Filesystems also fold the case of other letters, and Unicode composition.
     for (attribute_dir, written) in [("\u{c4}", "\u{e4}/new"), ("x/a\u{308}", "x/\u{e4}/new")] {
         let attributes = format!("{attribute_dir}/.gitattributes");
-        unsupported(&format!("'{written}' is in a directory"), |format| {
+        unsupported(&format!("'{written}' is in a directory that"), |format| {
             Repo::configured(
                 format,
                 &[

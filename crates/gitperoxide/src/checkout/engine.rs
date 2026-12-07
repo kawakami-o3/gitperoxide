@@ -306,13 +306,28 @@ fn fs_key(path: &BStr, ignore_case: bool, precompose_unicode: bool) -> BString {
     name.into_owned()
 }
 
-/// `path` with case and Unicode composition folded at least as far as filesystems fold them.
-fn folded_name(path: &BStr) -> BString {
-    let composed = gix::utils::str::precompose_bstr(Cow::Borrowed(path));
-    match composed.to_str() {
-        Ok(text) => text.to_uppercase().to_lowercase().into(),
-        Err(_) => composed.to_ascii_lowercase().into(),
+/// Whether a filesystem may store the names `a` and `b` as one: they are equal ignoring ASCII
+/// case, or one of them has other characters, whose folding differs between filesystems.
+fn may_be_same_name(a: &[u8], b: &[u8]) -> bool {
+    a.eq_ignore_ascii_case(b) || !a.is_ascii() || !b.is_ascii()
+}
+
+/// Whether a filesystem may store the directories `a` and `b` (without trailing `/`) as one.
+fn may_be_same_dir(a: &BStr, b: &BStr) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a.is_empty() && b.is_empty();
     }
+    let (a, b): (Vec<_>, Vec<_>) = (a.split_str("/").collect(), b.split_str("/").collect());
+    a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| may_be_same_name(a, b))
+}
+
+/// Whether `name` folds to `.gitattributes` when each character's case is folded. A filesystem
+/// cannot fold a name to these ASCII letters in any other way.
+fn may_be_gitattributes(name: &BStr) -> bool {
+    let Ok(name) = name.to_str() else {
+        return false;
+    };
+    name.to_lowercase().to_uppercase().to_lowercase() == ".gitattributes"
 }
 
 /// `path` and each of its parent directories, with whether it is a directory.
@@ -509,7 +524,8 @@ fn check_conversions(
         return Ok(());
     }
     // A filesystem that ignores case reads a tracked `.GITATTRIBUTES` as `.gitattributes`, so
-    // the worktree may give its content before the checkout; such names are refused.
+    // the worktree may give its content before the checkout; such names are refused, whatever
+    // `core.ignoreCase` says.
     let file_name = |path: &BStr| path.rsplit_str("/").next().unwrap_or_default().to_owned();
     if let Some(path) = target
         .entries()
@@ -518,39 +534,38 @@ fn check_conversions(
         .chain(plan.removals.iter().map(|path| path.as_bstr()))
         .find(|path| {
             let name = file_name(path);
-            name.eq_ignore_ascii_case(b".gitattributes") && name != b".gitattributes".as_slice()
+            name != b".gitattributes".as_slice() && may_be_gitattributes(name.as_bstr())
         })
     {
         return Err(Error::Unsupported(format!(
-            "'{path}', whose name differs from .gitattributes only in case"
+            "'{path}', which a filesystem may store as .gitattributes"
         )));
     }
-    // For the same reason, a written file must not be in a directory whose name differs only in
-    // case or Unicode composition from one that holds a tracked `.gitattributes`, whatever
-    // `core.ignoreCase` and `core.precomposeUnicode` say. Folding to upper case and back to lower
-    // case makes more names equal than a filesystem does, which only refuses more.
-    let attribute_dirs: HashMap<BString, &BStr> = target
+    // For the same reason, a written file must not be in a directory that a filesystem may store
+    // as one that holds a tracked `.gitattributes` under another name, whatever `core.ignoreCase`
+    // and `core.precomposeUnicode` say. Names with characters other than ASCII are assumed to
+    // match, as filesystems fold their case and composition in different ways.
+    let attribute_dirs: Vec<&BStr> = target
         .entries()
         .iter()
         .map(|entry| entry.path(target))
         .chain(plan.removals.iter().map(|path| path.as_bstr()))
         .filter(|path| file_name(path) == b".gitattributes".as_slice())
-        .map(|path| {
-            let dir = path[..path.len() - b".gitattributes".len()].as_bstr();
-            (folded_name(dir), dir)
-        })
+        .map(|path| path[..path.len() - b".gitattributes".len()].as_bstr())
+        .map(|dir| dir.strip_suffix(b"/").unwrap_or(dir).as_bstr())
         .collect();
     for (path, _, _) in &plan.writes {
-        let dirs = std::iter::once(0)
-            .chain(path.find_iter("/").map(|end| end + 1))
-            .map(|end| path[..end].as_bstr());
+        let dirs = path_and_parents(path.as_bstr())
+            .filter(|(_, is_dir)| *is_dir)
+            .map(|(dir, _)| dir);
         for dir in dirs {
-            if let Some(attribute_dir) = attribute_dirs.get(&folded_name(dir))
-                && *attribute_dir != dir
+            if let Some(attribute_dir) = attribute_dirs
+                .iter()
+                .find(|attribute_dir| **attribute_dir != dir && may_be_same_dir(attribute_dir, dir))
             {
                 return Err(Error::Unsupported(format!(
-                    "'{path}' is in a directory whose name differs only in case or Unicode \
-                     composition from that of '{attribute_dir}.gitattributes'"
+                    "'{path}' is in a directory that a filesystem may store as '{attribute_dir}', \
+                     which has a .gitattributes file"
                 )));
             }
         }
@@ -758,4 +773,34 @@ fn is_absent(err: &std::io::Error) -> bool {
         err.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_that_a_filesystem_may_store_as_gitattributes() {
+        for name in [".GITATTRIBUTES", ".GitAttributes", ".gitattribute\u{17f}"] {
+            assert!(may_be_gitattributes(name.into()), "{name}");
+        }
+        for name in [".gitattribute", "gitattributes", ".gitattributes~", "x"] {
+            assert!(!may_be_gitattributes(name.into()), "{name}");
+        }
+    }
+
+    #[test]
+    fn directories_that_a_filesystem_may_store_as_one() {
+        let same = |a: &str, b: &str| may_be_same_dir(a.into(), b.into());
+        assert!(same("", ""));
+        assert!(same("sub", "SUB"));
+        assert!(same("a/B", "A/b"));
+        assert!(same("\u{df}", "\u{1e9e}"));
+        assert!(same("x/\u{e4}", "x/a\u{308}"));
+        assert!(same("k", "\u{212a}"));
+        assert!(!same("", "sub"));
+        assert!(!same("sub", "sub/x"));
+        assert!(!same("sub", "other"));
+        assert!(!same("\u{e4}/a", "\u{e4}/b"));
+    }
 }
