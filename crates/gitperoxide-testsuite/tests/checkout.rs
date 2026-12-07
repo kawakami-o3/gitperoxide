@@ -840,6 +840,28 @@ fn conversions_are_not_supported() {
     }
 }
 
+/// A filesystem that ignores case reads these as `.gitattributes`.
+#[test]
+fn gitattributes_in_another_case_are_not_supported() {
+    let head: &[Entry<'_>] = &[
+        (File, "a", "a\n"),
+        (File, "sub/.GITATTRIBUTES", "* -text\n"),
+    ];
+    unsupported("'sub/.GITATTRIBUTES', whose name differs", |format| {
+        Repo::new(format, head, &[(File, "a", "a\nchanged\n")])
+    });
+    unsupported("'sub/.GITATTRIBUTES', whose name differs", |format| {
+        Repo::new(
+            format,
+            head,
+            &[
+                (File, "a", "a\nchanged\n"),
+                (File, "sub/.GITATTRIBUTES", "* text\n"),
+            ],
+        )
+    });
+}
+
 /// The worktree still has the file while the checkout is checked, but git writes without it.
 #[test]
 fn removing_gitattributes_while_writing_is_not_supported() {
@@ -911,8 +933,13 @@ fn shared_repositories_are_not_supported() {
         repo.git(&["config", "core.sharedRepository", "group"]);
         repo
     });
+    unsupported("core.sharedRepository=0600", |format| {
+        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
+        repo.git(&["config", "core.sharedRepository", "0600"]);
+        repo
+    });
     // git reads the key without a value as `true`.
-    unsupported("core.sharedRepository=true", |format| {
+    unsupported("core.sharedRepository without a value", |format| {
         let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
         let config = repo.path.join(".git/config");
         let mut text = std::fs::read_to_string(&config).expect("read config");

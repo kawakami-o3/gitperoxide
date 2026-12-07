@@ -151,10 +151,13 @@ fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
         ));
     }
     // git reads the key without a value as `true`, which shares the repository with the group.
-    if config.boolean("core.sharedRepository") == Some(true) {
-        return Err(Error::Unsupported("core.sharedRepository=true".into()));
+    let value = config.string("core.sharedRepository");
+    if value.is_none() && config.boolean("core.sharedRepository") == Some(true) {
+        return Err(Error::Unsupported(
+            "core.sharedRepository without a value".into(),
+        ));
     }
-    if let Some(value) = config.string("core.sharedRepository") {
+    if let Some(value) = value {
         let permissions = gix::config::tree::Core::SHARED_REPOSITORY
             .try_into_shared_repository(Some(value.as_bstr()));
         // The default policy, `umask`, is the default value of the type.
@@ -496,10 +499,27 @@ fn check_conversions(
     if plan.writes.is_empty() {
         return Ok(());
     }
+    // A filesystem that ignores case reads a tracked `.GITATTRIBUTES` as `.gitattributes`, so
+    // the worktree may give its content before the checkout; such names are refused.
+    let file_name = |path: &BStr| path.rsplit_str("/").next().unwrap_or_default().to_owned();
+    if let Some(path) = target
+        .entries()
+        .iter()
+        .map(|entry| entry.path(target))
+        .chain(plan.removals.iter().map(|path| path.as_bstr()))
+        .find(|path| {
+            let name = file_name(path);
+            name.eq_ignore_ascii_case(b".gitattributes") && name != b".gitattributes".as_slice()
+        })
+    {
+        return Err(Error::Unsupported(format!(
+            "'{path}', whose name differs from .gitattributes only in case"
+        )));
+    }
     if let Some(path) = plan
         .removals
         .iter()
-        .find(|path| path.rsplit_str("/").next() == Some(b".gitattributes".as_slice()))
+        .find(|path| file_name(path.as_bstr()) == b".gitattributes".as_slice())
     {
         return Err(Error::Unsupported(format!(
             "removing '{path}' while writing files"
