@@ -22,8 +22,9 @@ pub enum Error {
     /// Applying the transport configuration failed.
     Configure(BoxError),
     /// The remote requires credentials and none were accepted: none were configured or returned,
-    /// the remote refused them, they would have been sent over plain http, or the remote asked
-    /// for them only after the initial exchange.
+    /// the remote refused them, they would have been sent over plain http or to a host or port
+    /// other than the push URL's (after a redirect), or the remote asked for them only after the
+    /// initial exchange.
     Authentication(BoxError),
     /// The initial exchange with the remote failed for another reason than authentication, for
     /// example because the server certificate is not trusted or the remote answered 403.

@@ -31,6 +31,22 @@ pub struct Request {
     pub path: String,
     /// The value of the `Authorization` header, if any.
     pub authorization: Option<String>,
+    /// The value of the `Host` header, like `127.0.0.1:8080`.
+    pub host: String,
+}
+
+/// A redirect the server answers with instead of serving a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redirect {
+    /// The status, like 301, 302 or 307.
+    pub status: u16,
+    /// The URL that replaces the matched path prefix, like `http://localhost:8080/new.git`.
+    /// The rest of the path and the query are appended, unless `exact`.
+    pub to: String,
+    /// Send `to` as it is.
+    pub exact: bool,
+    /// The methods to redirect, like `GET`; all methods if empty.
+    pub methods: Vec<String>,
 }
 
 /// What a repository requires before `git http-backend` runs.
@@ -112,6 +128,8 @@ struct Shared {
     receive_pack_bodies: Mutex<Vec<Vec<u8>>>,
     /// Requirements by path prefix below the root, like `srv.git`.
     auth: Mutex<Vec<(String, Auth)>>,
+    /// Redirects by path prefix below the root, applied after the credentials were accepted.
+    redirects: Mutex<Vec<(String, Redirect)>>,
 }
 
 impl Server {
@@ -177,6 +195,21 @@ impl Server {
             .lock()
             .expect("auth list")
             .push((prefix.to_owned(), auth));
+    }
+
+    /// Answer requests whose path below the root starts with `prefix` with `redirect`, once
+    /// the credentials [`Server::require_auth()`] asks for were accepted.
+    pub fn redirect(&self, prefix: &str, redirect: Redirect) {
+        self.shared
+            .redirects
+            .lock()
+            .expect("redirect list")
+            .push((prefix.to_owned(), redirect));
+    }
+
+    /// The port the server listens on, on `127.0.0.1`.
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     /// The requests received so far, in order.
@@ -281,6 +314,7 @@ fn serve<S: Read + Write>(shared: &Shared, stream: S) {
             method: head.method.clone(),
             path: path.clone(),
             authorization: head.header("Authorization").map(str::to_owned),
+            host: head.header("Host").unwrap_or_default().to_owned(),
         });
         let close = head
             .header("Connection")
@@ -329,7 +363,34 @@ fn serve<S: Read + Write>(shared: &Shared, stream: S) {
             return;
         };
 
+        let redirect = shared
+            .redirects
+            .lock()
+            .expect("redirect list")
+            .iter()
+            .find(|(prefix, redirect)| {
+                path.trim_start_matches('/').starts_with(prefix.as_str())
+                    && (redirect.methods.is_empty() || redirect.methods.contains(&head.method))
+            })
+            .map(|(prefix, redirect)| {
+                let rest = &path.trim_start_matches('/')[prefix.len()..];
+                let query = head.url.split_once('?').map(|(_, q)| format!("?{q}"));
+                let location = if redirect.exact {
+                    redirect.to.clone()
+                } else {
+                    format!("{}{rest}{}", redirect.to, query.unwrap_or_default())
+                };
+                (redirect.status, location)
+            });
         let response = match (refused, &auth) {
+            (None, _) if redirect.is_some() => {
+                let (status, location) = redirect.expect("checked");
+                Response {
+                    status,
+                    headers: vec![("Location".into(), location)],
+                    body: Vec::new(),
+                }
+            }
             (Some(auth), _) => Response {
                 status: 401,
                 headers: vec![("WWW-Authenticate".into(), auth.challenge().into())],
@@ -419,6 +480,10 @@ fn read_body(stream: &mut impl BufRead, head: &Head) -> Option<Vec<u8>> {
 fn write_response(stream: &mut impl Write, response: &Response, close: bool) -> bool {
     let reason = match response.status {
         200 => "OK",
+        301 => "Moved Permanently",
+        302 => "Found",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
