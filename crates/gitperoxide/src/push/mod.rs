@@ -165,8 +165,13 @@ impl<'repo> Prepare<'repo> {
     /// Errors returned for `store()` and `erase()` are ignored, as git ignores failing credential
     /// helpers there.
     ///
-    /// Credentials are never sent to an `http://` URL: `authenticate` is not called and the push
-    /// fails with [`Error::Authentication`].
+    /// Credentials are only sent over https, and only to the host and port of the push URL (or
+    /// from `http://host` to `https://host` on the same port or from port 80 to 443). When a
+    /// redirect leads elsewhere and the remote asks for credentials there, `authenticate` is not
+    /// called and the push fails with [`Error::Authentication`]; git would ask for credentials
+    /// for the new location. To push there, change the remote's URL. The URL in the `Get`
+    /// context is the one the credentials will be sent to, which differs from the push URL after
+    /// a redirect.
     ///
     /// Without this or [`Prepare::with_credential_helpers()`], no credentials are sent and no
     /// credential helper is run. The last of the two calls applies.
@@ -195,6 +200,10 @@ impl<'repo> Prepare<'repo> {
     ///
     /// This is also where to add root certificates or a client certificate: git's `http.ssl*`
     /// settings are not read. Use the `reqwest` re-exported as [`crate::reqwest`].
+    ///
+    /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
+    /// runs. Use git's `http.followRedirects` setting instead: by default only the first request
+    /// is redirected, which is the unauthenticated request for the remote's refs.
     pub fn with_http_client(mut self, configure: Box<ConfigureClientFn>) -> Self {
         self.configure_client = Some(configure);
         self
@@ -293,7 +302,7 @@ impl<'repo> Prepare<'repo> {
 
         let mut authenticate = credentials.into_fn(repo);
         let mut auth_failed = false;
-        let plain_http = url.scheme == gix::url::Scheme::Http;
+        let mut redirected_userinfo = false;
         let mut handshake_progress = progress.add_child("handshake".into());
         let handshake = gix::protocol::handshake(
             &mut transport,
@@ -301,14 +310,17 @@ impl<'repo> Prepare<'repo> {
             |action: gix::credentials::helper::Action| -> gix::Result<_> {
                 use gix::credentials::helper::Action;
                 match action {
-                    Action::Get(_) if plain_http => {
-                        auth_failed = true;
-                        Err(
-                            gix::error::unauthenticated("credentials are not sent over plain http")
-                                .unauthenticated_error(),
-                        )
-                    }
-                    Action::Get(_) => authenticate(action).inspect_err(|_| auth_failed = true),
+                    Action::Get(ref context) => match credentials_target(&url, context) {
+                        Target::Allowed => authenticate(action).inspect_err(|_| auth_failed = true),
+                        Target::Userinfo => {
+                            redirected_userinfo = true;
+                            Err(gix::error::message(REDIRECT_USERINFO).validation_error())
+                        }
+                        Target::Refused(reason) => {
+                            auth_failed = true;
+                            Err(gix::error::unauthenticated(reason).unauthenticated_error())
+                        }
+                    },
                     // Like git, do not fail the push because storing or erasing credentials failed.
                     Action::Store(_) | Action::Erase(_) => Ok(authenticate(action).ok().flatten()),
                 }
@@ -317,12 +329,21 @@ impl<'repo> Prepare<'repo> {
             &mut handshake_progress,
         )
         .map_err(|err| {
-            if auth_failed || err.is_unauthenticated() {
+            if redirected_userinfo {
+                Error::Unsupported(REDIRECT_USERINFO.into())
+            } else if auth_failed || err.is_unauthenticated() {
                 Error::Authentication(err.into())
             } else {
                 Error::Handshake(err.into())
             }
         })?;
+        // After a redirect, gix sends later requests to the new location. reqwest would turn a
+        // user name or password in it into Basic credentials on the receive-pack POST.
+        if gix::url::parse(transport.to_url().as_ref())
+            .is_ok_and(|url| url.user().is_some() || url.password().is_some())
+        {
+            return Err(Error::Unsupported(REDIRECT_USERINFO.into()));
+        }
         if handshake.server_protocol_version == Protocol::V2 {
             return Err(Error::Protocol(
                 "the remote answered receive-pack with protocol v2, which defines no push".into(),
@@ -451,6 +472,61 @@ impl<'repo> Prepare<'repo> {
                 .collect(),
         })
     }
+}
+
+const REDIRECT_USERINFO: &str = "credentials in the URL a redirect led to";
+
+/// Whether credentials may be requested for, and sent to, the URL of a `Get` action.
+enum Target {
+    Allowed,
+    /// The URL carries a user name or password, which a redirect put there.
+    Userinfo,
+    Refused(&'static str),
+}
+
+fn credentials_target(
+    push_url: &gix::Url,
+    context: &gix::credentials::protocol::Context,
+) -> Target {
+    let Some(target) = context
+        .url
+        .clone()
+        .or_else(|| context.to_url())
+        .and_then(|url| gix::url::parse(url.as_bstr()).ok())
+    else {
+        return Target::Refused("the credential request has no URL");
+    };
+    if target.user().is_some() || target.password().is_some() {
+        return Target::Userinfo;
+    }
+    if target.scheme != gix::url::Scheme::Https {
+        return Target::Refused("credentials are not sent over plain http");
+    }
+    if !same_authority(push_url, &target) {
+        return Target::Refused(
+            "credentials are not sent to a host or port other than the push URL's",
+        );
+    }
+    Target::Allowed
+}
+
+/// Whether `target` is the host and port of `push_url`, allowing an upgrade from http to https
+/// on the same port or from port 80 to 443.
+///
+/// This is the rule gix-transport applies to keep credentials after a redirect
+/// (`can_reuse_credentials`), which is not public.
+fn same_authority(push_url: &gix::Url, target: &gix::Url) -> bool {
+    use gix::url::Scheme;
+    if push_url.host() != target.host() {
+        return false;
+    }
+    let (push_port, target_port) = (push_url.port_or_default(), target.port_or_default());
+    if push_url.scheme == target.scheme {
+        return push_port == target_port;
+    }
+    push_url.scheme == Scheme::Http
+        && target.scheme == Scheme::Https
+        && (push_port == target_port || (push_port, target_port) == (Some(80), Some(443)))
 }
 
 /// The largest payload of a packet line, which bounds the length of a push option.
@@ -914,6 +990,60 @@ fn configure_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_go_only_to_the_push_urls_authority() {
+        let url = |u: &str| gix::url::parse(u).expect("valid URL");
+        let cases = [
+            ("https://h/a.git", "https://h/a.git", true),
+            ("https://h/a.git", "https://h/b.git", true),
+            ("https://h/a.git", "https://h:443/b.git", true),
+            ("https://h:8443/a.git", "https://h:8443/b.git", true),
+            ("https://h/a.git", "https://other/a.git", false),
+            ("https://h/a.git", "https://h:8443/a.git", false),
+            ("http://h/a.git", "https://h/a.git", true),
+            ("http://h:8080/a.git", "https://h:8080/a.git", true),
+            ("http://h/a.git", "https://h:8443/a.git", false),
+            ("http://h/a.git", "https://other/a.git", false),
+            ("https://h/a.git", "http://h/a.git", false),
+        ];
+        for (push, target, expected) in cases {
+            assert_eq!(
+                same_authority(&url(push), &url(target)),
+                expected,
+                "{push} -> {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_target_checks_scheme_userinfo_and_authority() {
+        let push = gix::url::parse("http://h/a.git").expect("valid URL");
+        let context = |u: &str| gix::credentials::protocol::Context {
+            url: Some(u.into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            credentials_target(&push, &context("https://h/b.git")),
+            Target::Allowed
+        ));
+        assert!(matches!(
+            credentials_target(&push, &context("http://h/a.git")),
+            Target::Refused(_)
+        ));
+        assert!(matches!(
+            credentials_target(&push, &context("https://other/a.git")),
+            Target::Refused(_)
+        ));
+        assert!(matches!(
+            credentials_target(&push, &context("https://u:p@h/b.git")),
+            Target::Userinfo
+        ));
+        assert!(matches!(
+            credentials_target(&push, &context("https://u@other/b.git")),
+            Target::Userinfo
+        ));
+    }
 
     #[test]
     fn reported_status_uses_the_last_status_and_flags_missing_ones() {
