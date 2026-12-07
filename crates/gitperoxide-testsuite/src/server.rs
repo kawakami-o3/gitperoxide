@@ -1,14 +1,23 @@
-//! A plain-HTTP server that runs `git http-backend` as a CGI program.
+//! An HTTP/1.1 server, over plain TCP or TLS, that runs `git http-backend` as a CGI program.
+//!
+//! The HTTP layer is written here rather than taken from a crate, so that the same code serves
+//! plain and TLS connections and can answer like the servers the scenarios need (for example a
+//! 401 sent without reading the request body).
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::git;
+use crate::tls::TestCa;
 
-/// The user name passed to `git http-backend` as `REMOTE_USER`.
+/// The user name passed to `git http-backend` as `REMOTE_USER` for requests that need no
+/// credentials or whose credentials were accepted.
 ///
 /// `git http-backend` refuses receive-pack for requests without a `REMOTE_USER`.
 pub const REMOTE_USER: &str = "tester";
@@ -20,67 +29,159 @@ pub struct Request {
     pub method: String,
     /// The path, without the query.
     pub path: String,
+    /// The value of the `Authorization` header, if any.
+    pub authorization: Option<String>,
 }
 
-/// A running server. It stops when dropped.
+/// What a repository requires before `git http-backend` runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Auth {
+    /// Basic authentication with the token as the user name and an empty password, as GitHub
+    /// accepts it.
+    Token(String),
+    /// Basic authentication with a user name and a password.
+    Basic {
+        /// The user name.
+        user: String,
+        /// The password.
+        password: String,
+    },
+    /// A `Bearer` token.
+    Bearer(String),
+    /// [`Auth::Token`] for receive-pack POST requests only; other requests need no credentials.
+    /// If `read_body` is false, the 401 is sent without reading the request body and the
+    /// connection is closed.
+    TokenOnPost {
+        /// The token.
+        token: String,
+        /// Read the whole request body before answering 401.
+        read_body: bool,
+    },
+    /// [`Auth::Token`], but requests with the right credentials are answered with 403.
+    Forbidden(String),
+}
+
+impl Auth {
+    fn challenge(&self) -> &'static str {
+        match self {
+            Auth::Bearer(_) => "Bearer realm=\"test\"",
+            _ => "Basic realm=\"test\"",
+        }
+    }
+
+    /// Whether `request` needs credentials under this requirement.
+    fn applies_to(&self, method: &str, path: &str) -> bool {
+        match self {
+            Auth::TokenOnPost { .. } => method == "POST" && path.ends_with("/git-receive-pack"),
+            _ => true,
+        }
+    }
+
+    fn accepts(&self, authorization: Option<&str>) -> bool {
+        let basic = |user: &str, password: &str| {
+            authorization
+                == Some(format!("Basic {}", base64(&format!("{user}:{password}"))).as_str())
+        };
+        match self {
+            Auth::Token(token) | Auth::Forbidden(token) | Auth::TokenOnPost { token, .. } => {
+                basic(token, "")
+            }
+            Auth::Basic { user, password } => basic(user, password),
+            Auth::Bearer(token) => authorization == Some(format!("Bearer {token}").as_str()),
+        }
+    }
+}
+
+/// A running server. It stops accepting connections when dropped.
 pub struct Server {
-    http: Arc<tiny_http::Server>,
-    requests: Arc<Mutex<Vec<Request>>>,
-    shared: Shared,
     port: u16,
+    scheme: &'static str,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
-/// State the request handlers read and write.
-#[derive(Clone, Default)]
+/// State the connection handlers read and write.
+#[derive(Default)]
 struct Shared {
+    root: PathBuf,
+    requests: Mutex<Vec<Request>>,
     /// Capabilities to leave out of the receive-pack advertisement.
-    hidden_capabilities: Arc<Mutex<Vec<String>>>,
+    hidden_capabilities: Mutex<Vec<String>>,
     /// The bodies of receive-pack POST requests, in order.
-    receive_pack_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+    receive_pack_bodies: Mutex<Vec<Vec<u8>>>,
+    /// Requirements by path prefix below the root, like `srv.git`.
+    auth: Mutex<Vec<(String, Auth)>>,
 }
 
 impl Server {
-    /// Serve the repositories below `root` on a free port of `127.0.0.1`.
+    /// Serve the repositories below `root` over plain HTTP on a free port of `127.0.0.1`.
     pub fn start(root: &Path) -> Server {
-        let http = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind test server"));
-        let port = http
-            .server_addr()
-            .to_ip()
-            .expect("test server listens on an IP address")
-            .port();
-        let root = root.to_owned();
-        let requests: Arc<Mutex<Vec<Request>>> = Arc::default();
-        let shared = Shared::default();
+        Server::spawn(root, None)
+    }
+
+    /// Serve the repositories below `root` over HTTPS with a certificate of `ca`.
+    pub fn start_tls(root: &Path, ca: &TestCa) -> Server {
+        Server::spawn(root, Some(ca.server_config()))
+    }
+
+    fn spawn(root: &Path, tls: Option<Arc<rustls::ServerConfig>>) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let port = listener.local_addr().expect("local address").port();
+        let shared = Arc::new(Shared {
+            root: root.to_owned(),
+            ..Default::default()
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let scheme = if tls.is_some() { "https" } else { "http" };
         let thread = std::thread::spawn({
-            let http = Arc::clone(&http);
-            let requests = Arc::clone(&requests);
-            let shared = shared.clone();
+            let shared = Arc::clone(&shared);
+            let stop = Arc::clone(&stop);
             move || {
-                for request in http.incoming_requests() {
-                    let url = request.url();
-                    requests.lock().expect("request log").push(Request {
-                        method: request.method().as_str().to_owned(),
-                        path: url.split_once('?').map_or(url, |(path, _)| path).to_owned(),
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    let shared = Arc::clone(&shared);
+                    let tls = tls.clone();
+                    std::thread::spawn(move || {
+                        // A connection left open by a client must not keep the thread forever.
+                        stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
+                        match tls {
+                            Some(config) => {
+                                let Ok(connection) = rustls::ServerConnection::new(config) else {
+                                    return;
+                                };
+                                serve(&shared, rustls::StreamOwned::new(connection, stream));
+                            }
+                            None => serve(&shared, stream),
+                        }
                     });
-                    let root = root.clone();
-                    let shared = shared.clone();
-                    std::thread::spawn(move || handle(&root, &shared, request));
                 }
             }
         });
         Server {
-            http,
-            requests,
-            shared,
             port,
+            scheme,
+            shared,
+            stop,
             thread: Some(thread),
         }
     }
 
+    /// Require `auth` for the repositories whose path below the root starts with `prefix`.
+    pub fn require_auth(&self, prefix: &str, auth: Auth) {
+        self.shared
+            .auth
+            .lock()
+            .expect("auth list")
+            .push((prefix.to_owned(), auth));
+    }
+
     /// The requests received so far, in order.
     pub fn requests(&self) -> Vec<Request> {
-        self.requests.lock().expect("request log").clone()
+        self.shared.requests.lock().expect("request log").clone()
     }
 
     /// The number of receive-pack POST requests received so far, which carry pushed updates.
@@ -101,13 +202,10 @@ impl Server {
             .expect("capability list") = capabilities.iter().map(|c| (*c).to_owned()).collect();
     }
 
-    /// For each receive-pack POST request so far, the capabilities the client requested on its
-    /// first command.
+    /// For each receive-pack POST request so far that reached `git http-backend`, the
+    /// capabilities the client requested on its first command.
     pub fn requested_capabilities(&self) -> Vec<Vec<String>> {
-        self.shared
-            .receive_pack_bodies
-            .lock()
-            .expect("body log")
+        self.receive_pack_bodies()
             .iter()
             .map(|body| {
                 let line = first_packet_line(body).unwrap_or_default();
@@ -120,7 +218,8 @@ impl Server {
             .collect()
     }
 
-    /// The bodies of the receive-pack POST requests so far, in order.
+    /// The bodies of the receive-pack POST requests so far that reached `git http-backend`, in
+    /// order.
     pub fn receive_pack_bodies(&self) -> Vec<Vec<u8>> {
         self.shared
             .receive_pack_bodies
@@ -131,17 +230,213 @@ impl Server {
 
     /// The URL of the repository at `path` below the root.
     pub fn url(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}/{}", self.port, path)
+        format!("{}://127.0.0.1:{}/{}", self.scheme, self.port, path)
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.http.unblock();
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the accepting thread up.
+        TcpStream::connect(("127.0.0.1", self.port)).ok();
         if let Some(thread) = self.thread.take() {
             thread.join().ok();
         }
     }
+}
+
+/// A parsed request head.
+struct Head {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+}
+
+impl Head {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// A response to send.
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// Serve the requests of one connection until the client closes it.
+fn serve<S: Read + Write>(shared: &Shared, stream: S) {
+    let mut stream = BufReader::new(stream);
+    loop {
+        let Some(head) = read_head(&mut stream) else {
+            return;
+        };
+        let (path, _) = head.url.split_once('?').unwrap_or((&head.url, ""));
+        let path = path.to_owned();
+        shared.requests.lock().expect("request log").push(Request {
+            method: head.method.clone(),
+            path: path.clone(),
+            authorization: head.header("Authorization").map(str::to_owned),
+        });
+        let close = head
+            .header("Connection")
+            .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+
+        let auth = shared
+            .auth
+            .lock()
+            .expect("auth list")
+            .iter()
+            .find(|(prefix, _)| path.trim_start_matches('/').starts_with(prefix.as_str()))
+            .map(|(_, auth)| auth.clone())
+            .filter(|auth| auth.applies_to(&head.method, &path));
+        let refused = auth
+            .as_ref()
+            .filter(|auth| !auth.accepts(head.header("Authorization")));
+        if let Some(auth) = refused
+            && matches!(
+                auth,
+                Auth::TokenOnPost {
+                    read_body: false,
+                    ..
+                }
+            )
+        {
+            let response = Response {
+                status: 401,
+                headers: vec![("WWW-Authenticate".into(), auth.challenge().into())],
+                body: Vec::new(),
+            };
+            write_response(stream.get_mut(), &response, true);
+            return;
+        }
+
+        if head
+            .header("Expect")
+            .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+            && stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .is_err()
+        {
+            return;
+        }
+        let Some(body) = read_body(&mut stream, &head) else {
+            return;
+        };
+
+        let response = match (refused, &auth) {
+            (Some(auth), _) => Response {
+                status: 401,
+                headers: vec![("WWW-Authenticate".into(), auth.challenge().into())],
+                body: Vec::new(),
+            },
+            (None, Some(Auth::Forbidden(_))) => Response {
+                status: 403,
+                headers: Vec::new(),
+                body: b"forbidden\n".to_vec(),
+            },
+            (None, _) => run_backend(shared, &head, body),
+        };
+        if !write_response(stream.get_mut(), &response, close) || close {
+            return;
+        }
+    }
+}
+
+fn read_head(stream: &mut impl BufRead) -> Option<Head> {
+    let mut line = String::new();
+    if stream.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let url = parts.next()?.to_owned();
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':')?;
+        headers.push((name.trim().to_owned(), value.trim().to_owned()));
+    }
+    Some(Head {
+        method,
+        url,
+        headers,
+    })
+}
+
+/// Read the request body, from `Content-Length` or chunked transfer encoding.
+fn read_body(stream: &mut impl BufRead, head: &Head) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    if head
+        .header("Transfer-Encoding")
+        .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
+    {
+        loop {
+            let mut size = String::new();
+            stream.read_line(&mut size).ok()?;
+            let size = size.trim_end_matches(['\r', '\n']);
+            let size = size.split(';').next()?.trim();
+            let size = usize::from_str_radix(size, 16).ok()?;
+            if size == 0 {
+                // Trailers, up to the empty line.
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).ok()? == 0
+                        || line.trim_end_matches(['\r', '\n']).is_empty()
+                    {
+                        return Some(body);
+                    }
+                }
+            }
+            let start = body.len();
+            body.resize(start + size, 0);
+            stream.read_exact(&mut body[start..]).ok()?;
+            let mut crlf = [0; 2];
+            stream.read_exact(&mut crlf).ok()?;
+        }
+    }
+    let len = head
+        .header("Content-Length")
+        .map_or(Some(0), |v| v.parse::<usize>().ok())?;
+    body.resize(len, 0);
+    stream.read_exact(&mut body).ok()?;
+    Some(body)
+}
+
+/// Write `response`; return whether that succeeded.
+fn write_response(stream: &mut impl Write, response: &Response, close: bool) -> bool {
+    let reason = match response.status {
+        200 => "OK",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "Status",
+    };
+    let mut head = format!("HTTP/1.1 {} {reason}\r\n", response.status);
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+    if close {
+        head.push_str("Connection: close\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).is_ok()
+        && stream.write_all(&response.body).is_ok()
+        && stream.flush().is_ok()
 }
 
 /// The payload of the first packet line in `data`.
@@ -191,15 +486,10 @@ fn hide_capabilities(body: Vec<u8>, hidden: &[String]) -> Vec<u8> {
     out
 }
 
-fn handle(root: &PathBuf, shared: &Shared, mut request: tiny_http::Request) {
-    let mut body = Vec::new();
-    if let Err(err) = request.as_reader().read_to_end(&mut body) {
-        respond_error(request, &format!("reading request body: {err}"));
-        return;
-    }
-    let url = request.url().to_owned();
-    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-    if request.method() == &tiny_http::Method::Post && path.ends_with("/git-receive-pack") {
+/// Run `git http-backend` for the request and return its response.
+fn run_backend(shared: &Shared, head: &Head, body: Vec<u8>) -> Response {
+    let (path, query) = head.url.split_once('?').unwrap_or((&head.url, ""));
+    if head.method == "POST" && path.ends_with("/git-receive-pack") {
         shared
             .receive_pack_bodies
             .lock()
@@ -211,29 +501,24 @@ fn handle(root: &PathBuf, shared: &Shared, mut request: tiny_http::Request) {
     let mut cmd = Command::new("git");
     git::isolate(&mut cmd);
     cmd.arg("http-backend")
-        .env("GIT_PROJECT_ROOT", root)
+        .env("GIT_PROJECT_ROOT", &shared.root)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("PATH_INFO", path)
         .env("QUERY_STRING", query)
-        .env("REQUEST_METHOD", request.method().as_str())
+        .env("REQUEST_METHOD", &head.method)
         .env("REMOTE_USER", REMOTE_USER)
         .env("REMOTE_ADDR", "127.0.0.1")
         .env("CONTENT_LENGTH", body.len().to_string())
         .env("SERVER_PROTOCOL", "HTTP/1.1")
         .env("GATEWAY_INTERFACE", "CGI/1.1");
-    for header in request.headers() {
-        let name = header
-            .field
-            .as_str()
-            .as_str()
-            .to_ascii_uppercase()
-            .replace('-', "_");
-        let value = header.value.as_str();
+    for (name, value) in &head.headers {
+        let name = name.to_ascii_uppercase().replace('-', "_");
         match name.as_str() {
             "CONTENT_TYPE" => {
                 cmd.env("CONTENT_TYPE", value);
             }
-            "CONTENT_LENGTH" => {}
+            // The body is passed whole, with its length set above.
+            "CONTENT_LENGTH" | "TRANSFER_ENCODING" | "AUTHORIZATION" => {}
             _ => {
                 cmd.env(format!("HTTP_{name}"), value);
             }
@@ -244,10 +529,7 @@ fn handle(root: &PathBuf, shared: &Shared, mut request: tiny_http::Request) {
         .stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(err) => {
-            respond_error(request, &format!("starting git http-backend: {err}"));
-            return;
-        }
+        Err(err) => return error_response(&format!("starting git http-backend: {err}")),
     };
     let mut stdin = child.stdin.take().expect("piped stdin");
     let writer = std::thread::spawn(move || stdin.write_all(&body));
@@ -266,10 +548,7 @@ fn handle(root: &PathBuf, shared: &Shared, mut request: tiny_http::Request) {
         match stdout.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(err) => {
-                respond_error(request, &format!("reading CGI headers: {err}"));
-                return;
-            }
+            Err(err) => return error_response(&format!("reading CGI headers: {err}")),
         }
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
@@ -287,9 +566,8 @@ fn handle(root: &PathBuf, shared: &Shared, mut request: tiny_http::Request) {
                 .unwrap_or(500);
         } else if name.eq_ignore_ascii_case("Content-Length") {
             // The body may be rewritten; the length is set from the body sent.
-        } else if let Ok(header) = tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes())
-        {
-            headers.push(header);
+        } else {
+            headers.push((name.to_owned(), value.to_owned()));
         }
     }
     let mut response_body = Vec::new();
@@ -310,17 +588,50 @@ fn handle(root: &PathBuf, shared: &Shared, mut request: tiny_http::Request) {
     if !stderr.is_empty() {
         eprintln!("git http-backend: {stderr}");
     }
-
-    let mut response = tiny_http::Response::from_data(response_body).with_status_code(status);
-    for header in headers {
-        response.add_header(header);
+    Response {
+        status,
+        headers,
+        body: response_body,
     }
-    request.respond(response).ok();
 }
 
-fn respond_error(request: tiny_http::Request, message: &str) {
+fn error_response(message: &str) -> Response {
     eprintln!("test server: {message}");
-    request
-        .respond(tiny_http::Response::from_string(message).with_status_code(500))
-        .ok();
+    Response {
+        status: 500,
+        headers: Vec::new(),
+        body: message.as_bytes().to_vec(),
+    }
+}
+
+/// Standard base64 with padding, for comparing Basic credentials.
+fn base64(input: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.as_bytes().chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(TABLE[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_matches_known_values() {
+        assert_eq!(super::base64("tok:"), "dG9rOg==");
+        assert_eq!(super::base64("alice:secret"), "YWxpY2U6c2VjcmV0");
+        assert_eq!(super::base64("ab"), "YWI=");
+    }
 }

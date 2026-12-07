@@ -10,6 +10,10 @@ publish = false
 [dependencies]
 gitperoxide = { path = "../gitperoxide" }
 tempfile = "3"
-tiny_http = "0.12"
+# TLS through reqwest's `rustls-no-provider` and ring rather than gitperoxide's TLS features, so
+# that the suite checks the configuration without aws-lc (rustls' default features would add it).
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 # The progress tree collects the remote's messages for comparison.
 gix = { workspace = true, features = ["progress-tree"] }

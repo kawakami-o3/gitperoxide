@@ -9,3 +9,13 @@ license.workspace = true
 [dependencies]
 gix = { workspace = true, features = ["blocking-http-transport-reqwest", "credentials", "revision"] }
 gix-pack.workspace = true
+reqwest.workspace = true
+
+[features]
+# No TLS implementation is enabled by default: choose one, or enable reqwest's `rustls-no-provider`
+# in your own dependency and install a rustls crypto provider before pushing.
+default = []
+# TLS through rustls with the aws-lc-rs crypto provider and the platform's certificate verifier.
+rustls = ["gix/blocking-http-transport-reqwest-rust-tls"]
+# TLS through the platform's native TLS library (OpenSSL, Security.framework, SChannel).
+native-tls = ["gix/blocking-http-transport-reqwest-native-tls"]

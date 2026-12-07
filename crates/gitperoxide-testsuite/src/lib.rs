@@ -7,3 +7,4 @@
 pub mod driver;
 pub mod git;
 pub mod server;
+pub mod tls;
