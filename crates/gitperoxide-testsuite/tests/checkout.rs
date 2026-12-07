@@ -887,6 +887,25 @@ fn files_in_another_case_of_a_directory_with_gitattributes_are_not_supported() {
             |format| Repo::configured(format, &[("core.ignoreCase", "false")], head, target),
         );
     }
+    // Filesystems also fold the case of other letters, and Unicode composition.
+    for (attribute_dir, written) in [("\u{c4}", "\u{e4}/new"), ("x/a\u{308}", "x/\u{e4}/new")] {
+        let attributes = format!("{attribute_dir}/.gitattributes");
+        unsupported(&format!("'{written}' is in a directory"), |format| {
+            Repo::configured(
+                format,
+                &[
+                    ("core.ignoreCase", "false"),
+                    ("core.precomposeUnicode", "false"),
+                ],
+                &[(File, "a", "a\n"), (File, &attributes, "* -text\n")],
+                &[
+                    (File, "a", "a\n"),
+                    (File, &attributes, "* text eol=crlf\n"),
+                    (File, written, "new\n"),
+                ],
+            )
+        });
+    }
 }
 
 /// The worktree still has the file while the checkout is checked, but git writes without it.

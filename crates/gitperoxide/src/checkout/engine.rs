@@ -306,6 +306,15 @@ fn fs_key(path: &BStr, ignore_case: bool, precompose_unicode: bool) -> BString {
     name.into_owned()
 }
 
+/// `path` with case and Unicode composition folded at least as far as filesystems fold them.
+fn folded_name(path: &BStr) -> BString {
+    let composed = gix::utils::str::precompose_bstr(Cow::Borrowed(path));
+    match composed.to_str() {
+        Ok(text) => text.to_uppercase().to_lowercase().into(),
+        Err(_) => composed.to_ascii_lowercase().into(),
+    }
+}
+
 /// `path` and each of its parent directories, with whether it is a directory.
 fn path_and_parents(path: &BStr) -> impl Iterator<Item = (&BStr, bool)> {
     path.find_iter("/")
@@ -517,7 +526,9 @@ fn check_conversions(
         )));
     }
     // For the same reason, a written file must not be in a directory whose name differs only in
-    // case from one that holds a tracked `.gitattributes`, whatever `core.ignoreCase` says.
+    // case or Unicode composition from one that holds a tracked `.gitattributes`, whatever
+    // `core.ignoreCase` and `core.precomposeUnicode` say. Folding to upper case and back to lower
+    // case makes more names equal than a filesystem does, which only refuses more.
     let attribute_dirs: HashMap<BString, &BStr> = target
         .entries()
         .iter()
@@ -526,7 +537,7 @@ fn check_conversions(
         .filter(|path| file_name(path) == b".gitattributes".as_slice())
         .map(|path| {
             let dir = path[..path.len() - b".gitattributes".len()].as_bstr();
-            (dir.to_ascii_lowercase().into(), dir)
+            (folded_name(dir), dir)
         })
         .collect();
     for (path, _, _) in &plan.writes {
@@ -534,13 +545,12 @@ fn check_conversions(
             .chain(path.find_iter("/").map(|end| end + 1))
             .map(|end| path[..end].as_bstr());
         for dir in dirs {
-            let lowered: BString = dir.to_ascii_lowercase().into();
-            if let Some(attribute_dir) = attribute_dirs.get(&lowered)
+            if let Some(attribute_dir) = attribute_dirs.get(&folded_name(dir))
                 && *attribute_dir != dir
             {
                 return Err(Error::Unsupported(format!(
-                    "'{path}' is in a directory whose name differs only in case from that of \
-                     '{attribute_dir}.gitattributes'"
+                    "'{path}' is in a directory whose name differs only in case or Unicode \
+                     composition from that of '{attribute_dir}.gitattributes'"
                 )));
             }
         }
