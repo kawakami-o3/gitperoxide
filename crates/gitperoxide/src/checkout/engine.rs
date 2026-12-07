@@ -321,12 +321,20 @@ fn may_be_same_dir(a: &BStr, b: &BStr) -> bool {
     a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| may_be_same_name(a, b))
 }
 
-/// Whether `name` folds to `.gitattributes` when each character's case is folded. A filesystem
-/// cannot fold a name to these ASCII letters in any other way.
+/// Whether `name` folds to `.gitattributes` when the code points that case-insensitive HFS+
+/// ignores are left out and each character's case is folded, as a filesystem may store it.
 fn may_be_gitattributes(name: &BStr) -> bool {
     let Ok(name) = name.to_str() else {
         return false;
     };
+    // The code points HFS+ ignores when comparing names, as git and gix-validate list them.
+    let ignorable = |c: &char| {
+        matches!(
+            *c as u32,
+            0x200c..=0x200f | 0x202a..=0x202e | 0x206a..=0x206f | 0xfeff
+        )
+    };
+    let name: String = name.chars().filter(|c| !ignorable(c)).collect();
     name.to_lowercase().to_uppercase().to_lowercase() == ".gitattributes"
 }
 
@@ -781,7 +789,13 @@ mod tests {
 
     #[test]
     fn names_that_a_filesystem_may_store_as_gitattributes() {
-        for name in [".GITATTRIBUTES", ".GitAttributes", ".gitattribute\u{17f}"] {
+        for name in [
+            ".GITATTRIBUTES",
+            ".GitAttributes",
+            ".gitattribute\u{17f}",
+            ".git\u{200c}attributes",
+            "\u{feff}.gitattributes",
+        ] {
             assert!(may_be_gitattributes(name.into()), "{name}");
         }
         for name in [".gitattribute", "gitattributes", ".gitattributes~", "x"] {
