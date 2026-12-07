@@ -143,3 +143,107 @@ pub fn last_reflog_message(dir: &Path, name: &str) -> Option<String> {
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (out.status.success() && !text.is_empty()).then_some(text)
 }
+
+/// Run git in `dir` with `input` on its standard input and the extra environment variables
+/// `env`, panic unless it succeeds, and return its trimmed standard output.
+pub fn run_with(dir: &Path, args: &[&str], input: &[u8], env: &[(&str, &Path)]) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut cmd = Command::new("git");
+    isolate(&mut cmd);
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
+    let mut child = cmd
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|err| panic!("running git {args:?}: {err}"));
+    child
+        .stdin
+        .take()
+        .expect("piped standard input")
+        .write_all(input)
+        .expect("write to git's standard input");
+    let out = child
+        .wait_with_output()
+        .unwrap_or_else(|err| panic!("running git {args:?}: {err}"));
+    assert!(
+        out.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .expect("git output is UTF-8")
+        .trim_end()
+        .to_owned()
+}
+
+/// The kind of a tree entry made by [`tree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A regular file (`100644`).
+    File,
+    /// An executable file (`100755`).
+    Executable,
+    /// A symbolic link (`120000`) to the entry's content.
+    Symlink,
+    /// A submodule (`160000`) at the commit whose id is the entry's content.
+    Submodule,
+}
+
+/// Write a tree with `entries` (kind, path, content) to the object database of the repository at
+/// `dir` and return its id. The index of the repository is not used.
+pub fn tree(dir: &Path, entries: &[(EntryKind, &str, &str)]) -> String {
+    let scratch = tempfile::tempdir().expect("create temporary directory");
+    let index = scratch.path().join("index");
+    let mut info = String::new();
+    for (kind, path, content) in entries {
+        let (mode, id) = match kind {
+            EntryKind::Submodule => ("160000", (*content).to_owned()),
+            kind => {
+                let id = run_with(
+                    dir,
+                    &["hash-object", "-w", "--no-filters", "--stdin"],
+                    content.as_bytes(),
+                    &[],
+                );
+                let mode = match kind {
+                    EntryKind::File => "100644",
+                    EntryKind::Executable => "100755",
+                    _ => "120000",
+                };
+                (mode, id)
+            }
+        };
+        info.push_str(&format!("{mode} {id}\t{path}\n"));
+    }
+    let env = [("GIT_INDEX_FILE", index.as_path())];
+    run_with(
+        dir,
+        &["update-index", "--index-info"],
+        info.as_bytes(),
+        &env,
+    );
+    run_with(dir, &["write-tree", "--missing-ok"], b"", &env)
+}
+
+/// Create a commit of `tree` with `parents` and `message`, without changing any ref, and return
+/// its id.
+pub fn commit_tree(dir: &Path, tree: &str, parents: &[&str], message: &str) -> String {
+    let mut args = vec!["commit-tree", tree, "-m", message];
+    for parent in parents {
+        args.extend(["-p", parent]);
+    }
+    run(dir, &args)
+}
+
+/// The id of the empty tree in the object format of the repository at `dir`.
+pub fn empty_tree(dir: &Path) -> String {
+    run_with(dir, &["hash-object", "-t", "tree", "--stdin"], b"", &[])
+}

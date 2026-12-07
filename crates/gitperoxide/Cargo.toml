@@ -7,7 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gix = { workspace = true, features = ["blocking-http-transport-reqwest", "credentials", "revision"] }
+# `index`, `attributes` and `status` are for checkout: building and writing the index, reading
+# attributes from the target tree, and comparing the index with the worktree.
+gix = { workspace = true, features = [
+    "blocking-http-transport-reqwest",
+    "credentials",
+    "revision",
+    "index",
+    "attributes",
+    "status",
+] }
 gix-pack.workspace = true
 reqwest.workspace = true
 
