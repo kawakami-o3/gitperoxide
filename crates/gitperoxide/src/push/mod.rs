@@ -180,8 +180,9 @@ impl<'repo> Prepare<'repo> {
         self
     }
 
-    /// Obtain credentials from the credential helpers configured for the push URL
-    /// (`credential.helper` and `credential.<url>.*`), as git does.
+    /// Obtain credentials from the configured credential helpers (`credential.helper` and
+    /// `credential.<url>.*`), as git does. Helpers are selected by the URL the credentials will be
+    /// sent to, which is the new location after a redirect.
     ///
     /// Unlike git, the user is never prompted, neither on the terminal nor through an askpass
     /// program: if the helpers do not provide complete credentials, the push fails with
@@ -204,6 +205,10 @@ impl<'repo> Prepare<'repo> {
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
     /// runs. Use git's `http.followRedirects` setting instead: by default only the first request
     /// is redirected, which is the unauthenticated request for the remote's refs.
+    ///
+    /// Headers added here (with `default_headers`) are also sent after a redirect to another
+    /// host: reqwest removes only `Authorization`, `Cookie`, `Proxy-Authorization` and
+    /// `WWW-Authenticate` there. Do not put credentials in them.
     pub fn with_http_client(mut self, configure: Box<ConfigureClientFn>) -> Self {
         self.configure_client = Some(configure);
         self

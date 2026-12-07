@@ -379,11 +379,14 @@ fn redirects_of_the_first_request_are_followed() {
             }
             .compare(format);
             assert_eq!(result, PushResult::Ok, "{format:?} {to:?}");
-            assert_eq!(
-                state.requests.last().map(|r| r.host),
-                Some(to),
-                "{format:?}"
-            );
+            // Requests are listed by server, so look at the POST rather than the last one.
+            let posts: Vec<Host> = state
+                .requests
+                .iter()
+                .filter(|r| r.method == "POST")
+                .map(|r| r.host)
+                .collect();
+            assert_eq!(posts, [to], "{format:?}");
         }
     }
 }
@@ -863,6 +866,7 @@ fn callbacks_are_asked_about_the_new_location() {
         });
         let calls = Calls::default();
         push_with(&fixture, |p| p.with_credentials(recording(&calls))).expect("push succeeds");
+        assert_credentials_stay(&fixture, &fixture.state(), format);
         assert_eq!(
             *calls.borrow(),
             [
