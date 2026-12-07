@@ -90,7 +90,8 @@ impl Fixture {
         for line in lines {
             text.push_str(&format!("  echo '{line}'\n"));
         }
-        text.push_str("fi\n");
+        // `:` keeps the branch valid when the helper answers nothing.
+        text.push_str("  :\nfi\n");
         std::fs::write(&script, text).expect("write helper");
         make_executable(&script);
         git::run(
@@ -277,6 +278,20 @@ fn untrusted_certificate_fails_before_any_request() {
         );
         assert_eq!(result, PushResult::Error(String::new()), "{format:?}");
         assert!(state.requests.is_empty(), "{format:?}: {state:#?}");
+
+        let fixture = Fixture::new(format, true, None);
+        let err = run_gitperoxide(
+            &fixture.client,
+            &Remote::Named("origin".into()),
+            vec![update(&fixture)],
+            |prepare| prepare,
+            &mut gix::progress::Discard,
+        )
+        .expect_err("the certificate is not trusted");
+        assert!(
+            matches!(err, push::Error::Handshake(_)),
+            "{format:?}: {err:?}"
+        );
     }
 }
 
@@ -398,14 +413,18 @@ fn credentials_in_the_url_are_not_supported() {
                 .server
                 .url("srv.git")
                 .replace("://", &format!("://{userinfo}"));
-            let report =
-                Gitperoxide.push_all(&fixture.client, &fixture.request_to(Remote::Url(url)));
+            let ca_file = fixture.ca.ca_file().to_owned();
+            let err = run_gitperoxide(
+                &fixture.client,
+                &Remote::Url(url),
+                vec![update(&fixture)],
+                |prepare| prepare.with_http_client(tls::client_trusting(&ca_file)),
+                &mut gix::progress::Discard,
+            )
+            .expect_err("credentials in the URL are refused");
             assert!(
-                matches!(
-                    report.results.as_slice(),
-                    [PushResult::Error(message)] if message.contains("not supported")
-                ),
-                "{format:?} {userinfo}: {report:?}"
+                matches!(err, push::Error::Unsupported(_)),
+                "{format:?} {userinfo}: {err:?}"
             );
             assert!(
                 fixture.server.requests().is_empty(),
@@ -428,6 +447,15 @@ fn forbidden_is_not_an_authentication_failure() {
         );
         assert_eq!(result, PushResult::Error(String::new()), "{format:?}");
         assert_eq!(state.helper_log, log(&["get"]), "{format:?}");
+
+        let fixture = Fixture::new(format, true, Some(Auth::Forbidden(TOKEN.into())));
+        fixture.helper(&token_helper());
+        let err = push_with(&fixture, |p| p.with_credential_helpers())
+            .expect_err("the remote forbids the push");
+        assert!(
+            matches!(err, push::Error::Handshake(_)),
+            "{format:?}: {err:?}"
+        );
     }
 }
 
@@ -517,17 +545,12 @@ fn push_with(
     fixture: &Fixture,
     configure: impl FnOnce(push::Prepare<'_>) -> push::Prepare<'_>,
 ) -> Result<push::Outcome, push::Error> {
-    let id = gix::ObjectId::from_hex(fixture.c2.as_bytes()).expect("valid id");
     let ca_file = fixture.ca.ca_file().to_owned();
     let tls = fixture.tls;
     run_gitperoxide(
         &fixture.client,
         &Remote::Named("origin".into()),
-        vec![push::Update {
-            local: Some(id),
-            remote_ref: MAIN.try_into().expect("valid ref name"),
-            expect: push::Expect::FastForward,
-        }],
+        vec![update(fixture)],
         |prepare| {
             let prepare = if tls {
                 prepare.with_http_client(tls::client_trusting(&ca_file))
@@ -538,6 +561,15 @@ fn push_with(
         },
         &mut gix::progress::Discard,
     )
+}
+
+/// The update of `main` to `c2`.
+fn update(fixture: &Fixture) -> push::Update {
+    push::Update {
+        local: Some(gix::ObjectId::from_hex(fixture.c2.as_bytes()).expect("valid id")),
+        remote_ref: MAIN.try_into().expect("valid ref name"),
+        expect: push::Expect::FastForward,
+    }
 }
 
 type Calls = Rc<RefCell<Vec<String>>>;
