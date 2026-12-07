@@ -516,6 +516,35 @@ fn check_conversions(
             "'{path}', whose name differs from .gitattributes only in case"
         )));
     }
+    // For the same reason, a written file must not be in a directory whose name differs only in
+    // case from one that holds a tracked `.gitattributes`, whatever `core.ignoreCase` says.
+    let attribute_dirs: HashMap<BString, &BStr> = target
+        .entries()
+        .iter()
+        .map(|entry| entry.path(target))
+        .chain(plan.removals.iter().map(|path| path.as_bstr()))
+        .filter(|path| file_name(path) == b".gitattributes".as_slice())
+        .map(|path| {
+            let dir = path[..path.len() - b".gitattributes".len()].as_bstr();
+            (dir.to_ascii_lowercase().into(), dir)
+        })
+        .collect();
+    for (path, _, _) in &plan.writes {
+        let dirs = std::iter::once(0)
+            .chain(path.find_iter("/").map(|end| end + 1))
+            .map(|end| path[..end].as_bstr());
+        for dir in dirs {
+            let lowered: BString = dir.to_ascii_lowercase().into();
+            if let Some(attribute_dir) = attribute_dirs.get(&lowered)
+                && *attribute_dir != dir
+            {
+                return Err(Error::Unsupported(format!(
+                    "'{path}' is in a directory whose name differs only in case from that of \
+                     '{attribute_dir}.gitattributes'"
+                )));
+            }
+        }
+    }
     if let Some(path) = plan
         .removals
         .iter()

@@ -862,6 +862,33 @@ fn gitattributes_in_another_case_are_not_supported() {
     });
 }
 
+/// A filesystem that ignores case reads `SUB/.gitattributes` for files in `sub`, even when
+/// `core.ignoreCase` is false.
+#[test]
+fn files_in_another_case_of_a_directory_with_gitattributes_are_not_supported() {
+    let head: &[Entry<'_>] = &[
+        (File, "a", "a\n"),
+        (File, "SUB/.gitattributes", "* -text\n"),
+    ];
+    for target in [
+        &[
+            (File, "a", "a\n"),
+            (File, "SUB/.gitattributes", "* text eol=crlf\n"),
+            (File, "sub/new", "new\n"),
+        ][..],
+        &[
+            (File, "a", "a\n"),
+            (File, "SUB/.gitattributes", "* -text\n"),
+            (File, "sub/new", "new\n"),
+        ][..],
+    ] {
+        unsupported(
+            "'sub/new' is in a directory whose name differs only in case",
+            |format| Repo::configured(format, &[("core.ignoreCase", "false")], head, target),
+        );
+    }
+}
+
 /// The worktree still has the file while the checkout is checked, but git writes without it.
 #[test]
 fn removing_gitattributes_while_writing_is_not_supported() {
