@@ -1441,8 +1441,6 @@ scenarios! {
     unmerged_symlink_parent_target_removes: "unmerged_symlink_parent_target_removes" =>
         Both(Seen::Unmerged), Differ(Seen::Ok, Unsupported);
 
-    // An untracked symbolic link at the parent of a new path: Force removes the link itself,
-    // and the directory it points to is unchanged.
     // assume-unchanged entries are smudged like others, as git does.
     assume_unchanged_racily_changed: "6h_assume_unchanged" => ok(), ok();
     // Force removes the file once and writes both paths.
@@ -1453,6 +1451,8 @@ scenarios! {
         Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
     symlink_at_tracked_path_target_changes: "symlink_at_tracked_path_target_changes" =>
         Differ(refusal(NotUpToDate, "f"), Unsupported), Differ(Seen::Ok, Unsupported);
+    // An untracked symbolic link at the parent of a new path: Force removes the link itself,
+    // and the directory it points to is unchanged.
     symlink_at_new_parent: "symlink_at_new_parent" =>
         both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
     symlink_at_new_parent_with_file_outside: "symlink_at_new_parent_with_file_outside" =>
