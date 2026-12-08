@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use gitperoxide::checkout;
 use gitperoxide::gix;
 use gitperoxide::push;
 
@@ -143,10 +144,49 @@ pub struct PushReport {
     pub remote_messages: Vec<String>,
 }
 
+/// How a checkout treats local changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Keep local changes and refuse to overwrite them.
+    Safe,
+    /// Discard local changes.
+    Force,
+}
+
+impl Mode {
+    /// Both modes, for running a scenario once per mode.
+    pub const ALL: [Mode; 2] = [Mode::Safe, Mode::Force];
+}
+
+/// The result of a checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckoutResult {
+    /// The index and the worktree were moved to the target, except for the files listed, which
+    /// could not be removed and remain untracked.
+    Ok {
+        /// The paths that could not be removed, sorted.
+        not_removed: Vec<String>,
+    },
+    /// Some files could not be written, so the index was not written.
+    WriteFailed {
+        /// The paths that could not be written, sorted.
+        failed: Vec<String>,
+        /// The paths that could not be removed, sorted.
+        not_removed: Vec<String>,
+    },
+    /// The checkout failed for another reason, with this message. Messages are not compared
+    /// between implementations.
+    Error(String),
+}
+
 /// Operations a scenario performs, independent of the implementation.
 pub trait Driver {
     /// A name for messages.
     fn name(&self) -> &'static str;
+
+    /// Check out `target` (the hexadecimal id of a tree, or of a commit or tag leading to one)
+    /// into the index and the worktree of `repo`, without changing `HEAD`.
+    fn checkout_tree(&self, repo: &Path, target: &str, mode: Mode) -> CheckoutResult;
 
     /// Run `request` in `repo`.
     fn push_all(&self, repo: &Path, request: &PushRequest) -> PushReport;
@@ -180,6 +220,43 @@ pub struct GitCli;
 impl Driver for GitCli {
     fn name(&self) -> &'static str {
         "git"
+    }
+
+    /// `git read-tree -m -u <HEAD^{tree}> <target>` for [`Mode::Safe`], with the empty tree if
+    /// `HEAD` is unborn, and `git read-tree --reset -u <target>` for [`Mode::Force`].
+    fn checkout_tree(&self, repo: &Path, target: &str, mode: Mode) -> CheckoutResult {
+        let out = match mode {
+            Mode::Safe => {
+                let head =
+                    git::rev_parse(repo, "HEAD^{tree}").unwrap_or_else(|| git::empty_tree(repo));
+                git::output(repo, &["read-tree", "-m", "-u", &head, target])
+            }
+            Mode::Force => git::output(repo, &["read-tree", "--reset", "-u", target]),
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let mut not_removed = Vec::new();
+        let mut failed = Vec::new();
+        for line in stderr.lines() {
+            if let Some(rest) = line.strip_prefix("warning: unable to unlink '") {
+                not_removed.extend(rest.split_once('\'').map(|(path, _)| path.to_owned()));
+            } else if let Some(rest) = line.strip_prefix("error: unable to unlink old '") {
+                failed.extend(rest.split_once('\'').map(|(path, _)| path.to_owned()));
+            } else if let Some(rest) = line.strip_prefix("error: unable to create file ") {
+                failed.extend(rest.rsplit_once(": ").map(|(path, _)| path.to_owned()));
+            }
+        }
+        not_removed.sort();
+        failed.sort();
+        if out.status.success() {
+            CheckoutResult::Ok { not_removed }
+        } else if !failed.is_empty() {
+            CheckoutResult::WriteFailed {
+                failed,
+                not_removed,
+            }
+        } else {
+            CheckoutResult::Error(stderr.into_owned())
+        }
     }
 
     fn push_all(&self, repo: &Path, request: &PushRequest) -> PushReport {
@@ -314,6 +391,28 @@ impl Driver for Gitperoxide {
         "gitperoxide"
     }
 
+    fn checkout_tree(&self, repo: &Path, target: &str, mode: Mode) -> CheckoutResult {
+        let paths = |errors: &[checkout::PathError]| {
+            let mut paths: Vec<String> = errors.iter().map(|err| err.path.to_string()).collect();
+            paths.sort();
+            paths
+        };
+        match checkout_with_gitperoxide(repo, target, mode, false) {
+            Ok(outcome) => CheckoutResult::Ok {
+                not_removed: paths(&outcome.not_removed),
+            },
+            Err(checkout::Error::Write {
+                failed,
+                not_removed,
+                ..
+            }) => CheckoutResult::WriteFailed {
+                failed: paths(&failed),
+                not_removed: paths(&not_removed),
+            },
+            Err(err) => CheckoutResult::Error(err.to_string()),
+        }
+    }
+
     fn push_all(&self, repo: &Path, request: &PushRequest) -> PushReport {
         let id = |hex: &str| gix::ObjectId::from_hex(hex.as_bytes()).expect("valid object id");
         let updates = request
@@ -407,6 +506,24 @@ fn map_status(status: &push::Status) -> PushResult {
 /// Open `repo` without reading the environment or global configuration, as the tests require.
 pub fn open(repo: &Path) -> gix::Repository {
     gix::open_opts(repo, gix::open::Options::isolated()).expect("open repository")
+}
+
+/// Check out `target` (a hexadecimal object id) into `repo` with gitperoxide, for scenarios that
+/// check gitperoxide's own errors. With `interrupted`, the interrupt flag is set from the start.
+pub fn checkout_with_gitperoxide(
+    repo: &Path,
+    target: &str,
+    mode: Mode,
+    interrupted: bool,
+) -> Result<checkout::Outcome, checkout::Error> {
+    let repo = open(repo);
+    let target = gix::ObjectId::from_hex(target.as_bytes()).expect("valid object id");
+    let mode = match mode {
+        Mode::Safe => checkout::Mode::Safe,
+        Mode::Force => checkout::Mode::Force,
+    };
+    let interrupt = AtomicBool::new(interrupted);
+    checkout::tree(&repo, target, mode).execute(&mut gix::progress::Discard, &interrupt)
 }
 
 /// Push `updates` with gitperoxide, for scenarios that check gitperoxide's own errors.
