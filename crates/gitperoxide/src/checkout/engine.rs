@@ -387,17 +387,16 @@ impl Plan {
 /// The file metadata of a kept entry: refreshed if the file is unchanged but the metadata is
 /// outdated, and with the size set to zero ("smudged", as git does) if the file was changed in
 /// a way the metadata does not show, so that `git status` keeps showing the change after the new
-/// index is written. Entries marked assume-unchanged keep their metadata, as with git.
+/// index is written. Entries marked assume-unchanged keep outdated metadata, as with git, but
+/// are smudged all the same: git smudges them too, and without it a later checkout would not
+/// see the change once the mark is cleared.
 fn kept_stat(entry: &gix::index::Entry, seen: Option<&Seen>) -> Stat {
-    if entry.flags.contains(Flags::ASSUME_VALID) {
-        return entry.stat;
-    }
     match seen {
-        Some(Seen::Fresh(stat)) => *stat,
         Some(Seen::Modified { smudge: true }) => Stat {
             size: 0,
             ..entry.stat
         },
+        Some(Seen::Fresh(stat)) if !entry.flags.contains(Flags::ASSUME_VALID) => *stat,
         _ => entry.stat,
     }
 }
@@ -987,8 +986,12 @@ fn write_file(repo: &gix::Repository, workdir: &Path, write: &Write) -> std::io:
     let file_path = worktree_path(workdir, write.path.as_bstr()).map_err(invalid)?;
     let blob = repo.find_blob(write.id).map_err(std::io::Error::other)?;
     // A file or symbolic link in the way is removed itself; symbolic links are not followed.
+    // Several new paths may share it, so it may already have been replaced by the directory.
     if let Some(clear) = &write.clear {
-        remove_if_present(&worktree_path(workdir, clear.as_bstr()).map_err(invalid)?)?;
+        let clear = worktree_path(workdir, clear.as_bstr()).map_err(invalid)?;
+        if !std::fs::symlink_metadata(&clear).is_ok_and(|metadata| metadata.is_dir()) {
+            remove_if_present(&clear)?;
+        }
     }
     // Like git, remove an existing file and create it again rather than writing into it.
     remove_if_present(&file_path)?;

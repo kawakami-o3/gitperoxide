@@ -1044,6 +1044,7 @@ struct Run {
     result: CheckoutResult,
     index_before: Option<Vec<u8>>,
     index_after: Option<Vec<u8>>,
+    lock_left: bool,
     before: Snapshot,
     after: Snapshot,
     stat_mismatches: Vec<String>,
@@ -1070,6 +1071,9 @@ fn run_scenario(driver: &dyn Driver, id: &str, format: Format, mode: Mode) -> Ru
     let result = driver.checkout_tree(&repo.path, &repo.target_commit, mode);
 
     let index_after = read_index();
+    let mut lock = repo.index_path().into_os_string();
+    lock.push(".lock");
+    let lock_left = std::path::Path::new(&lock).exists();
     let after = Snapshot::take(&repo.path);
     let stat_mismatches = snapshot::stat_mismatches_of_unchanged_files(&repo.path);
     let smudged = snapshot::smudged_entries(&repo.path);
@@ -1085,6 +1089,7 @@ fn run_scenario(driver: &dyn Driver, id: &str, format: Format, mode: Mode) -> Ru
         result,
         index_before,
         index_after,
+        lock_left,
         before,
         after,
         stat_mismatches,
@@ -1102,6 +1107,7 @@ fn run_scenario(driver: &dyn Driver, id: &str, format: Format, mode: Mode) -> Ru
 impl Run {
     /// Check that nothing changed.
     fn unchanged(&self, context: &str) {
+        assert!(!self.lock_left, "{context}: the index lock was left behind");
         assert_eq!(
             self.index_after, self.index_before,
             "{context}: the index changed"
@@ -1437,6 +1443,16 @@ scenarios! {
 
     // An untracked symbolic link at the parent of a new path: Force removes the link itself,
     // and the directory it points to is unchanged.
+    // assume-unchanged entries are smudged like others, as git does.
+    assume_unchanged_racily_changed: "6h_assume_unchanged" => ok(), ok();
+    // Force removes the file once and writes both paths.
+    untracked_file_at_parent_of_two_paths: "7h_two_paths" =>
+        both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+    // Intended difference: a symbolic link at a tracked path is not supported (checkout 3).
+    symlink_at_tracked_path_target_same: "symlink_at_tracked_path_target_same" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    symlink_at_tracked_path_target_changes: "symlink_at_tracked_path_target_changes" =>
+        Differ(refusal(NotUpToDate, "f"), Unsupported), Differ(Seen::Ok, Unsupported);
     symlink_at_new_parent: "symlink_at_new_parent" =>
         both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
     symlink_at_new_parent_with_file_outside: "symlink_at_new_parent_with_file_outside" =>
@@ -1492,5 +1508,21 @@ fn racily_clean_kept_entries_are_smudged() {
             }
         );
         assert_eq!(run.smudged, vec!["f".to_owned()], "{format:?}");
+    }
+}
+
+/// Entries marked assume-unchanged are smudged too, as git does.
+#[test]
+fn racily_clean_kept_entries_marked_assume_unchanged_are_smudged() {
+    for format in Format::ALL {
+        for driver in [&GitCli as &dyn Driver, &Gitperoxide] {
+            let run = run_scenario(driver, "6h_assume_unchanged", format, Mode::Safe);
+            assert_eq!(
+                run.smudged,
+                vec!["f".to_owned()],
+                "{format:?} {}",
+                driver.name()
+            );
+        }
     }
 }

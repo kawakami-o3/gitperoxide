@@ -35,7 +35,8 @@ pub enum LocalChangeKind {
     /// The file was changed in the worktree, and the target tree changes or removes it. git:
     /// "Entry 'P' not uptodate. Cannot merge."
     NotUpToDate,
-    /// The index entry differs from both `HEAD` and the target tree, which changes the path. git:
+    /// The index differs from both `HEAD` and the target tree at the path, which the target tree
+    /// changes: the entry was changed, added or removed (a staged deletion). git:
     /// "Entry 'P' would be overwritten by merge. Cannot merge."
     WouldOverwrite,
     /// A file or symbolic link that is not tracked, or ignored, is at a path the target tree adds,

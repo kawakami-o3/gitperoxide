@@ -425,6 +425,11 @@ fn set_mtime(path: &Path, time: SystemTime) {
 /// shows the edit. With `racy`, the index gets the same modification time as the file, which
 /// makes the entry racily clean.
 fn edit_keeping_stat(repo: &Repo, trust_ctime: bool, racy: bool) {
+    edit_keeping_stat_with(repo, trust_ctime, racy, |_| {});
+}
+
+/// Like [`edit_keeping_stat`], calling `before_edit` once the index records the file's metadata.
+fn edit_keeping_stat_with(repo: &Repo, trust_ctime: bool, racy: bool, before_edit: fn(&Repo)) {
     use std::io::Write;
 
     if !trust_ctime {
@@ -433,6 +438,7 @@ fn edit_keeping_stat(repo: &Repo, trust_ctime: bool, racy: bool) {
     let file = repo.path.join("f");
     set_mtime(&file, past());
     refresh(repo);
+    before_edit(repo);
     if trust_ctime {
         // The status change time is compared in whole seconds.
         std::thread::sleep(Duration::from_millis(1100));
@@ -723,6 +729,20 @@ pub fn all() -> Vec<Scenario> {
             None,
         )
         .then(link_d_outside_with_f),
+        // A racily changed file whose entry is kept and marked assume-unchanged.
+        s("6h_assume_unchanged", &["f A A A A"])
+            .then(|repo| edit_keeping_stat_with(repo, false, true, assume_unchanged_f))
+            .without_refresh(),
+        // One untracked file at the parent of two new paths.
+        s("7h_two_paths", &["n/y - B - -", "n/z - C - -"])
+            .then(|repo| repo.write("n", Content::C.as_str())),
+        // A tracked file replaced by a symbolic link.
+        #[cfg(unix)]
+        s("symlink_at_tracked_path_target_same", &["f A A A A"])
+            .then(|repo| repo.link_outside("f")),
+        #[cfg(unix)]
+        s("symlink_at_tracked_path_target_changes", &["f A C A A"])
+            .then(|repo| repo.link_outside("f")),
         // An untracked symbolic link at the parent of a new path.
         s("symlink_at_new_parent", &["n/y - B - -"]).then(|repo| repo.link_outside("n")),
         s("symlink_at_new_parent_with_file_outside", &["n/y - B - -"]).then(|repo| {
