@@ -8,3 +8,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+
+[dev-dependencies]
+gitperoxide-testsuite = { path = "../gitperoxide-testsuite" }
+# Pinned, with the bundled libgit2 rather than one found through pkg-config, so that the recorded
+# differences belong to one libgit2 version.
+git2 = { version = "=0.20.4", default-features = false, features = ["vendored-libgit2"] }

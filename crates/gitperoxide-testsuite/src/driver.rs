@@ -158,6 +158,21 @@ impl Mode {
     pub const ALL: [Mode; 2] = [Mode::Safe, Mode::Force];
 }
 
+/// Why a checkout refused to lose a local change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The file was changed in the worktree.
+    NotUpToDate,
+    /// The index entry has staged changes.
+    WouldOverwrite,
+    /// An untracked file is in the way of a new path.
+    UntrackedWouldBeOverwritten,
+    /// An untracked file is at a path whose deletion is staged.
+    UntrackedWouldBeRemoved,
+    /// A directory with untracked files is at a new file's path (git only).
+    WouldLoseUntrackedFiles,
+}
+
 /// The result of a checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckoutResult {
@@ -174,6 +189,12 @@ pub enum CheckoutResult {
         /// The paths that could not be removed, sorted.
         not_removed: Vec<String>,
     },
+    /// The checkout was refused, as it would lose local changes. git reports the first only.
+    LocalChanges(Vec<(Refusal, String)>),
+    /// The checkout was refused, as the index has unmerged entries.
+    Unmerged,
+    /// gitperoxide refused the checkout as unsupported, with this message.
+    Unsupported(String),
     /// The checkout failed for another reason, with this message. Messages are not compared
     /// between implementations.
     Error(String),
@@ -247,6 +268,42 @@ impl Driver for GitCli {
         }
         not_removed.sort();
         failed.sort();
+        let refusals = [
+            (
+                "error: Entry '",
+                "' not uptodate. Cannot merge.",
+                Refusal::NotUpToDate,
+            ),
+            (
+                "error: Entry '",
+                "' would be overwritten by merge. Cannot merge.",
+                Refusal::WouldOverwrite,
+            ),
+            (
+                "error: Untracked working tree file '",
+                "' would be overwritten by merge.",
+                Refusal::UntrackedWouldBeOverwritten,
+            ),
+            (
+                "error: Untracked working tree file '",
+                "' would be removed by merge.",
+                Refusal::UntrackedWouldBeRemoved,
+            ),
+            (
+                "error: Updating '",
+                "' would lose untracked files in it",
+                Refusal::WouldLoseUntrackedFiles,
+            ),
+        ];
+        let refused: Vec<(Refusal, String)> = stderr
+            .lines()
+            .filter_map(|line| {
+                refusals.iter().find_map(|(prefix, suffix, refusal)| {
+                    let path = line.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                    Some((*refusal, path.to_owned()))
+                })
+            })
+            .collect();
         if out.status.success() {
             CheckoutResult::Ok { not_removed }
         } else if !failed.is_empty() {
@@ -254,6 +311,10 @@ impl Driver for GitCli {
                 failed,
                 not_removed,
             }
+        } else if !refused.is_empty() {
+            CheckoutResult::LocalChanges(refused)
+        } else if stderr.contains("You need to resolve your current index first") {
+            CheckoutResult::Unmerged
         } else {
             CheckoutResult::Error(stderr.into_owned())
         }
@@ -409,6 +470,27 @@ impl Driver for Gitperoxide {
                 failed: paths(&failed),
                 not_removed: paths(&not_removed),
             },
+            Err(checkout::Error::LocalChanges(changes)) => CheckoutResult::LocalChanges(
+                changes
+                    .iter()
+                    .map(|change| {
+                        let refusal = match change.kind {
+                            checkout::LocalChangeKind::NotUpToDate => Refusal::NotUpToDate,
+                            checkout::LocalChangeKind::WouldOverwrite => Refusal::WouldOverwrite,
+                            checkout::LocalChangeKind::UntrackedWouldBeOverwritten => {
+                                Refusal::UntrackedWouldBeOverwritten
+                            }
+                            checkout::LocalChangeKind::UntrackedWouldBeRemoved => {
+                                Refusal::UntrackedWouldBeRemoved
+                            }
+                            other => panic!("unknown kind of local change {other:?}"),
+                        };
+                        (refusal, change.path.to_string())
+                    })
+                    .collect(),
+            ),
+            Err(checkout::Error::Unmerged) => CheckoutResult::Unmerged,
+            Err(checkout::Error::Unsupported(message)) => CheckoutResult::Unsupported(message),
             Err(err) => CheckoutResult::Error(err.to_string()),
         }
     }

@@ -14,6 +14,50 @@ pub struct PathError {
     pub error: std::io::Error,
 }
 
+/// A local change that a checkout would lose, and why it would be lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LocalChange {
+    /// The path relative to the root of the worktree, with `/` as separator. For a file or
+    /// symbolic link that is in the way of a parent directory of a new path, this is the path of
+    /// that file or symbolic link.
+    pub path: BString,
+    /// Why the change would be lost.
+    pub kind: LocalChangeKind,
+}
+
+/// Why a checkout refuses to go ahead because of a [`LocalChange`].
+///
+/// The kinds correspond to the errors of git's two-way merge (`git read-tree -m -u`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LocalChangeKind {
+    /// The file was changed in the worktree, and the target tree changes or removes it. git:
+    /// "Entry 'P' not uptodate. Cannot merge."
+    NotUpToDate,
+    /// The index entry differs from both `HEAD` and the target tree, which changes the path. git:
+    /// "Entry 'P' would be overwritten by merge. Cannot merge."
+    WouldOverwrite,
+    /// A file or symbolic link that is not tracked, or ignored, is at a path the target tree adds,
+    /// or at a parent directory of such a path. git: "Untracked working tree file 'P' would be
+    /// overwritten by merge."
+    UntrackedWouldBeOverwritten,
+    /// A file that is not tracked, or ignored, is at a path whose deletion is staged and that the
+    /// target tree also removes. git: "Untracked working tree file 'P' would be removed by merge."
+    UntrackedWouldBeRemoved,
+}
+
+impl fmt::Display for LocalChangeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            LocalChangeKind::NotUpToDate => "changed in the worktree",
+            LocalChangeKind::WouldOverwrite => "has staged changes",
+            LocalChangeKind::UntrackedWouldBeOverwritten => "untracked file would be overwritten",
+            LocalChangeKind::UntrackedWouldBeRemoved => "untracked file would be removed",
+        })
+    }
+}
+
 /// A failure of a checkout.
 ///
 /// Unless stated otherwise, neither the index nor the worktree was changed. After
@@ -25,6 +69,12 @@ pub enum Error {
     /// The checkout involves a state or a change that gitperoxide does not support, with the
     /// reason and, where known, the path.
     Unsupported(String),
+    /// With [`Mode::Safe`](super::Mode::Safe), the checkout would lose these local changes, ordered
+    /// by path as git checks them.
+    LocalChanges(Vec<LocalChange>),
+    /// With [`Mode::Safe`](super::Mode::Safe), the index has unmerged entries, which need to be
+    /// resolved first, as git requires.
+    Unmerged,
     /// The repository is bare, so there is no worktree to check out into.
     NoWorktree,
     /// The index is locked: `index.lock` exists, as another process may be updating the index.
@@ -75,6 +125,19 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Unsupported(what) => write!(f, "not supported: {what}"),
+            Error::LocalChanges(changes) => {
+                f.write_str("the checkout would lose local changes: ")?;
+                for (index, LocalChange { path, kind }) in changes.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "'{path}' ({kind})")?;
+                }
+                Ok(())
+            }
+            Error::Unmerged => {
+                f.write_str("the index has unmerged entries; resolve them before checking out")
+            }
             Error::NoWorktree => f.write_str("the repository has no worktree"),
             Error::Locked => {
                 f.write_str("the index is locked by another process (index.lock exists)")

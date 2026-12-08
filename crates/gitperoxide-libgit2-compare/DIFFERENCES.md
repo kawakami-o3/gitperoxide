@@ -1,0 +1,53 @@
+# Differences between libgit2 and git in checkouts with local changes
+
+gitperoxide's `checkout::tree` follows git: `Mode::Safe` behaves as `git read-tree -m -u <HEAD> <tree>`
+and `Mode::Force` as `git read-tree --reset -u <tree>`. Programs moving from git2 may rely on
+`CheckoutBuilder::safe()` and `CheckoutBuilder::force()` instead. This file lists where those two
+differ from git, so that such programs know where gitperoxide behaves differently from what they
+had.
+
+The list comes from the test in `tests/local_changes.rs`, which runs every checkout scenario with
+local changes of `gitperoxide-testsuite` (`src/local_changes.rs`) in a SHA-1 repository, once with
+git 2.54 and once with git2 0.20.4 (libgit2 1.9.7, `Repository::checkout_tree` with the target
+commit, which writes the index and leaves `HEAD` alone). It compares whether the checkout
+succeeded, `git ls-files -s` afterwards, and the files in the worktree. The test fails if the
+scenarios that differ are not exactly the ones below. Everything here was observed in those runs;
+nothing is taken from libgit2's documentation.
+
+Scenario ids are the rows of the table the checkout is designed from (`1a` to `12a`) or the names
+in `local_changes.rs`. In every repository, `HEAD` has the file `keep`, which no scenario changes.
+"Target" is the tree checked out.
+
+## Safe
+
+| Scenario | Local state | git (and gitperoxide) | git2 `safe()` |
+|---|---|---|---|
+| `1d` | The worktree file was changed to the target's content. | Refuses: the file is not up to date. | Succeeds: the index takes the target's entry. |
+| `2b` | The file was deleted from the worktree; the target changes it. | Succeeds and writes the target's file. | Fails; nothing changes. |
+| `3h` | Staged addition of a file the target has with the same content. | Succeeds and keeps the entry. | Fails; nothing changes. |
+| `4a`, `4h` | Staged change (`4a`) or addition (`4h`) equal to the target, with a further change in the worktree. | Succeeds and keeps the entry and the file. | Fails; nothing changes. |
+| `4e` | Staged change equal to the target, with the file deleted from the worktree. | Succeeds and keeps the entry; the file stays deleted. | Fails; nothing changes. |
+| `3k` | Staged deletion, the file left in the worktree with `HEAD`'s content; the target changes it. | Refuses: the entry would be overwritten. | Succeeds: the index and the file take the target's version. |
+| `3l` | Staged deletion, the file left in the worktree; the target removes it. | Refuses: the untracked file would be removed. | Succeeds and removes the file. |
+| `ignored_3l` | As `3l`, with the file ignored. | Succeeds and leaves the file. gitperoxide refuses, as for `3l`. | Succeeds and removes the file. |
+| `6b` | A same-size edit with the modification time restored; only the status change time shows it (`core.trustCTime` is true). | Refuses: the file is not up to date. | Succeeds and overwrites the edit with the target's file. |
+| `6s1`, `6s3` | A file that was only touched (newer modification time, same content); the target changes (`6s1`) or removes (`6s3`) it. | git refuses: the file is not up to date. gitperoxide compares the content and succeeds, as git2 does. | Succeeds and writes or removes the file. |
+| `assume_unchanged_touched` | As `6s1`, for an entry marked assume-unchanged. | git refuses. gitperoxide succeeds, as git2 does. | Succeeds and writes the target's file. |
+| `staged_file_target_dir` | Staged addition of the file `s`; the target adds `s/x`. | Succeeds: the staged entry is dropped and `s/x` is written. gitperoxide refuses it as unsupported. | Fails; nothing changes. |
+| `staged_dir_target_file` | Staged addition of `s/x`; the target adds the file `s`. | Succeeds: the staged entry is dropped and `s` is written. gitperoxide refuses it as unsupported. | Fails; nothing changes. |
+| `intent_to_add_empty_target`, `intent_to_add_empty_target_head_file` | An intent-to-add entry where the target has an empty file. | Succeeds and keeps the intent-to-add entry. gitperoxide refuses it as unsupported. | Fails; nothing changes. |
+| `dir_at_file_target_removes` | A tracked file replaced by a directory with a file in it; the target removes the path. | Refuses: the untracked files in the directory would be lost. gitperoxide refuses it as unsupported. | Succeeds, but leaves the index entry of the removed path. |
+
+## Force
+
+| Scenario | Local state | git (and gitperoxide) | git2 `force()` |
+|---|---|---|---|
+| `3j` | Staged deletion, the file left in the worktree with `HEAD`'s content; the target has the file as `HEAD` has it. | The index has the target's entry again. | The index stays without the entry; the file stays. |
+| `3l` | Staged deletion, the file left in the worktree; the target removes it. | The file stays, untracked. | The file is removed. |
+| `ignored_3l` | As `3l`, with the file ignored. | The file stays. | The file is removed. |
+| `4d` | Staged change, the worktree file back to `HEAD`'s content; the target has `HEAD`'s version. | The index takes the target's entry. | The index keeps the staged entry. |
+| `4j` | Staged addition, the file deleted from the worktree; the target does not have the path. | The entry is removed from the index. | The index keeps the entry. |
+| `9b`, `9c` | An entry marked assume-unchanged whose file was changed; the target changes (`9b`) or removes (`9c`) it. | Refuses: the file is not up to date. | Succeeds: the change is overwritten or the file removed. |
+| `assume_unchanged_touched` | As `9b`, with the file only touched. | git refuses. gitperoxide succeeds, as git2 does. | Succeeds and writes the target's file. |
+| `file_at_parent_target_removes` | The directory of a tracked file replaced by an untracked file; the target removes the tracked file. | git succeeds and leaves the untracked file. gitperoxide refuses it as unsupported. | Succeeds and removes the untracked file. |
+| `dir_at_file_target_removes` | A tracked file replaced by a directory with a file in it; the target removes the path. | git succeeds, removes the entry and leaves the directory. gitperoxide refuses it as unsupported. | Succeeds, but leaves the index entry of the removed path. |
