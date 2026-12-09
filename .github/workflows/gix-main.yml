@@ -13,14 +13,15 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  GIT_VERSION: 2.54.0
-  GIT_SOURCE_SHA256: f689162364c10de79ef89aa8dbf48731eb057e34edbbd20aca510ce0154681a3
 
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The job runs code from another repository; it has no use for the token.
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       # No cache: this job builds and runs code from another repository's main branch, which
       # must not be able to change what the CI workflow restores.
@@ -38,4 +39,6 @@ jobs:
             -e "s|^gix-pack = { version = \"[^\"]*\"|gix-pack = { $source|" \
             Cargo.toml
           grep -E '^gix(-pack)? = ' Cargo.toml
+          # Fail rather than test the released gix if the dependencies are written differently.
+          test "$(grep -cF "$source" Cargo.toml)" -eq 2
       - run: cargo test --workspace --no-fail-fast

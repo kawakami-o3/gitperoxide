@@ -12,6 +12,17 @@ inputs:
 runs:
   using: composite
   steps:
+    # The git release the tests compare against, on every platform, in this one place.
+    - name: Choose the git release
+      shell: pwsh
+      run: |
+        @(
+          'GIT_VERSION=2.54.0'
+          'GIT_SOURCE_SHA256=f689162364c10de79ef89aa8dbf48731eb057e34edbbd20aca510ce0154681a3'
+          'GIT_WINDOWS_URL=https://github.com/git-for-windows/git/releases/download/v2.54.0.windows.1/PortableGit-2.54.0-64-bit.7z.exe'
+          'GIT_WINDOWS_SHA256=bea006a6cc69673f27b1647e84ab3a68e912fbc175ab6320c5987e012897f311'
+        ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
     # Linux and macOS: build the release from source, with curl for the HTTP(S) pushes of the
     # tests. The build leaves out what the tests do not run (translations, Tcl/Tk, Perl and
     # Python scripts).

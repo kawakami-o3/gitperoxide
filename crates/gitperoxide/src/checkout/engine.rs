@@ -847,10 +847,11 @@ fn same_file(
 /// Whether, of the directory entries `entries`, exactly one may be what the filesystem finds
 /// for `name` when it ignores case, and that entry is `removed`.
 ///
-/// gitperoxide folds case with Unicode's lowercase mapping, which may differ from the
-/// filesystem's: when it folds more names together, the entries count more than one and the
-/// file is taken as another one, which refuses rather than overwrites. A directory that
-/// distinguishes case lists `name` itself as well, with the same result.
+/// An entry may be found for `name` when the two are equal under Unicode's lowercase or its
+/// uppercase mapping. The filesystem's folding may differ from both (NTFS compares uppercase
+/// with its own table): taking more names as possibly the same makes the entries count more
+/// than one, and the file is taken as another one, which refuses rather than overwrites. A
+/// directory that distinguishes case lists `name` itself as well, with the same result.
 #[cfg(any(not(unix), test))]
 fn only_entry_is(
     entries: &[BString],
@@ -859,10 +860,22 @@ fn only_entry_is(
     precompose_unicode: bool,
 ) -> bool {
     let key = fs_key(name, true, precompose_unicode);
-    let mut matching = entries
-        .iter()
-        .filter(|entry| fs_key(entry.as_bstr(), true, precompose_unicode) == key);
+    let upper = upper_key(name, precompose_unicode);
+    let mut matching = entries.iter().filter(|entry| {
+        fs_key(entry.as_bstr(), true, precompose_unicode) == key
+            || upper_key(entry.as_bstr(), precompose_unicode) == upper
+    });
     matches!((matching.next(), matching.next()), (Some(only), None) if only.as_bstr() == removed)
+}
+
+/// `name` under Unicode's uppercase mapping, after precomposing it if `precompose_unicode`.
+#[cfg(any(not(unix), test))]
+fn upper_key(name: &BStr, precompose_unicode: bool) -> BString {
+    let name = fs_key(name, false, precompose_unicode);
+    match name.to_str() {
+        Ok(text) => text.to_uppercase().into(),
+        Err(_) => name.to_ascii_uppercase().into(),
+    }
 }
 
 /// Refuse writes that would convert the content of a file.
@@ -1230,6 +1243,18 @@ mod tests {
             &names(&["\u{e5}", "\u{212B}"]),
             "\u{c5}".into(),
             "\u{212B}".into(),
+            false
+        ));
+    }
+
+    /// The final and medial sigma lowercase differently and uppercase alike, as NTFS compares
+    /// them: the untracked `kς` is not taken for the removed `\u{212A}σ`.
+    #[test]
+    fn names_that_only_the_uppercase_mapping_folds_together_count_as_several() {
+        assert!(!only_entry_is(
+            &names(&["k\u{3C2}", "\u{212A}\u{3C3}"]),
+            "k\u{3C3}".into(),
+            "\u{212A}\u{3C3}".into(),
             false
         ));
     }

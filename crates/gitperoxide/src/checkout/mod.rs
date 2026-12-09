@@ -51,18 +51,20 @@
 //!   `working-tree-encoding` attribute, or end-of-line conversion
 //! - an `info/attributes` file, since gix gives it lower precedence than git does
 //! - a `core.sharedRepository` setting other than the default
+//! - on Windows without `core.longPaths`, a file to write or remove whose absolute path has 248
+//!   UTF-16 units or more, where Git for Windows fails
 //!
 //! # How the checkout proceeds
 //!
 //! The index is locked first, and is kept locked until it is written. With the lock held, the
 //! index and `HEAD` are read again, and the checks run in this order: the repository's
 //! configuration; with Safe, unmerged entries; the entries of `HEAD`, the index and the target
-//! tree; the worktree, path by path, where unsupported states come before local changes; and the
-//! index after the checkout. Then the files of removed paths are removed, along with directories
-//! that become empty, and new and changed files are written. Files that do not change are not
-//! touched. Finally the index is written: entries that are kept keep their file metadata and
-//! marks (refreshed where the file is unchanged), entries taken from the target tree get the
-//! metadata of the written file.
+//! tree; the worktree, path by path, where unsupported states come before local changes; the
+//! index after the checkout; and, on Windows, the length of the paths to write and remove. Then
+//! the files of removed paths are removed, along with directories that become empty, and new and
+//! changed files are written. Files that do not change are not touched. Finally the index is
+//! written: entries that are kept keep their file metadata and marks (refreshed where the file
+//! is unchanged), entries taken from the target tree get the metadata of the written file.
 //!
 //! The index is written in version 2 (or 3, if an entry needs it) and without extensions, which
 //! git recreates when it needs them.
