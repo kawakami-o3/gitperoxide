@@ -72,9 +72,9 @@ enum Shows {
     /// Not on Windows, where git, too, overwrites the scenario's edit: the edit shows only in
     /// the status change time, which Git for Windows does not use to detect it.
     NotWindows,
-    /// Not on Linux. git2 gives git's result there, for reasons not established, so the scenario
-    /// is not compared on Linux.
-    NotLinux,
+    /// Where the filesystem ignores case: with `core.ignorecase` false, git refuses the scenario
+    /// as git2 does.
+    CaseInsensitive,
 }
 
 /// The scenarios and modes where git2 differs from git, as `<id> safe` or `<id> force`, in the
@@ -97,7 +97,7 @@ const DIFFERENCES: &[(&str, Shows)] = &[
     ("6s3 safe", Shows::Everywhere),
     ("9b force", Shows::Everywhere),
     ("9c force", Shows::Everywhere),
-    ("staged_file_target_dir safe", Shows::NotLinux),
+    ("staged_file_target_dir safe", Shows::CaseInsensitive),
     ("staged_dir_target_file safe", Shows::Everywhere),
     ("intent_to_add_empty_target safe", Shows::Everywhere),
     (
@@ -141,23 +141,16 @@ const DIFFERENCES: &[(&str, Shows)] = &[
     ),
 ];
 
-/// Whether `id` is compared on this platform.
-fn compared(id: &str) -> bool {
-    !(cfg!(target_os = "linux") && DIFFERENCES.contains(&(id, Shows::NotLinux)))
-}
-
 /// The recorded differences that show on this platform.
 fn expected_differences() -> Vec<&'static str> {
     let case_sensitive = filesystem_distinguishes_case();
     DIFFERENCES
         .iter()
-        .filter(|(id, shows)| {
-            compared(id)
-                && match shows {
-                    Shows::Everywhere | Shows::NotLinux => true,
-                    Shows::CaseSensitive => case_sensitive,
-                    Shows::NotWindows => !cfg!(windows),
-                }
+        .filter(|(_, shows)| match shows {
+            Shows::Everywhere => true,
+            Shows::CaseSensitive => case_sensitive,
+            Shows::CaseInsensitive => !case_sensitive,
+            Shows::NotWindows => !cfg!(windows),
         })
         .map(|(id, _)| *id)
         .collect()
@@ -199,7 +192,6 @@ fn differences_from_git_are_the_recorded_ones() {
             [(Mode::Safe, "safe"), (Mode::Force, "force")]
                 .map(|(mode, name)| (format!("{} {name}", scenario.id), scenario.clone(), mode))
         })
-        .filter(|(id, _, _)| compared(id))
         .collect();
     let threads = std::thread::available_parallelism().map_or(4, usize::from);
     let chunk_size = runs.len().div_ceil(threads);

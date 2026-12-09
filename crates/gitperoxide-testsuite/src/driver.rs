@@ -327,6 +327,11 @@ impl Driver for GitCli {
         };
         let mut args: Vec<String> = Vec::new();
         if let Some(ca_file) = &request.ca_file {
+            // Git for Windows uses schannel by default, which checks the test CA's revocation
+            // status and fails; OpenSSL takes the CA from `http.sslCAInfo` as on other platforms.
+            if cfg!(windows) {
+                args.extend(["-c".into(), "http.sslBackend=openssl".into()]);
+            }
             args.push("-c".into());
             args.push(format!(
                 "http.sslCAInfo={}",

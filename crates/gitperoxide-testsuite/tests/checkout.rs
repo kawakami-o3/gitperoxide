@@ -308,7 +308,7 @@ fn files_are_added_modified_and_removed() {
 }
 
 /// A path longer than the 260 characters Windows allows without the long path prefix, which
-/// Git for Windows refuses to write unless `core.longpaths` is set.
+/// Git for Windows refuses to write unless `core.longPaths` is set.
 #[test]
 fn paths_longer_than_windows_allows() {
     let long = [
@@ -320,7 +320,18 @@ fn paths_longer_than_windows_allows() {
     ]
     .join("/")
         + "/file";
-    compare_success(|format| Repo::new(format, BASE, &[(File, &long, "long\n")]));
+    let target: &[Entry<'_>] = &[(File, &long, "long\n")];
+    if cfg!(windows) {
+        // git fails to write the file; gitperoxide refuses before changing anything.
+        unsupported("too long for Windows without core.longPaths", |format| {
+            Repo::new(format, BASE, target)
+        });
+        compare_success(|format| {
+            Repo::configured(format, &[("core.longPaths", "true")], BASE, target)
+        });
+    } else {
+        compare_success(|format| Repo::new(format, BASE, target));
+    }
 }
 
 #[test]
@@ -821,11 +832,14 @@ fn removing_gitattributes_while_writing_is_not_supported() {
 /// gix gives `info/attributes` lower precedence than `.gitattributes` files, unlike git.
 #[test]
 fn info_attributes_are_not_supported() {
-    unsupported("info/attributes", |format| {
-        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
-        repo.write(".git/info/attributes", "*.txt -text\n");
-        repo
-    });
+    unsupported(
+        "which gix applies with lower precedence than git",
+        |format| {
+            let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
+            repo.write(".git/info/attributes", "*.txt -text\n");
+            repo
+        },
+    );
 }
 
 /// A linked worktree uses the `info/attributes` of the repository it belongs to.
@@ -1318,7 +1332,10 @@ scenarios! {
     row_5c: "5c" => both_refuse(WouldOverwrite, "f"), ok();
     // 6. Stat-only and racy changes.
     row_6a: "6a" => both_refuse(NotUpToDate, "f"), ok();
-    row_6b: "6b" => both_refuse(NotUpToDate, "f"), ok();
+    // The edit shows only in the status change time, which Git for Windows does not use to
+    // detect it: there, git and gitperoxide both take it for an unchanged file and overwrite it.
+    row_6b: "6b" =>
+        if cfg!(windows) { ok() } else { both_refuse(NotUpToDate, "f") }, ok();
     row_6c: "6c" => ok(), ok();
     row_6d: "6d" => ok(), ok();
     row_6e: "6e" => ok(), ok();
@@ -1379,8 +1396,14 @@ scenarios! {
     // Intended differences: changes between files and directories involving staged entries are
     // not supported. git drops or keeps the staged entries with Safe, and removes untracked
     // files in the way with Force.
+    // With Safe, git refuses it instead where `core.ignorecase` is false.
     staged_file_target_dir: "staged_file_target_dir" =>
-        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+        if filesystem_ignores_case() {
+            Differ(Seen::Ok, Unsupported)
+        } else {
+            Differ(refusal(UntrackedWouldBeOverwritten, "s"), Unsupported)
+        },
+        Differ(Seen::Ok, Unsupported);
     staged_dir_target_file: "staged_dir_target_file" =>
         Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
     staged_dir_target_file_untracked: "staged_dir_target_file_untracked" =>

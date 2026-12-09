@@ -111,6 +111,7 @@ pub(crate) fn update(
         key,
     )?;
     check_conversions(repo, &plan)?;
+    check_path_lengths(repo, workdir, &plan)?;
 
     if should_interrupt.load(Ordering::Relaxed) {
         return Err(Error::Interrupted);
@@ -1113,6 +1114,48 @@ fn worktree_path(workdir: &Path, path: &BStr) -> Result<PathBuf, Error> {
     Ok(workdir.join(relative))
 }
 
+/// Refuse to write or remove files whose paths Git for Windows cannot use.
+///
+/// Without `core.longPaths`, git refuses paths of `MAX_PATH` (260) characters or more, and
+/// directories of 248 or more, as Windows APIs without the long path prefix do. The standard
+/// library adds that prefix, so gitperoxide could write and remove such files where git fails.
+/// Paths of 248 characters or more are refused, which covers the directories they need; it
+/// refuses some files of 248 to 259 characters that git writes.
+fn check_path_lengths(repo: &gix::Repository, workdir: &Path, plan: &Plan) -> Result<(), Error> {
+    if !cfg!(windows)
+        || repo
+            .config_snapshot()
+            .boolean("core.longPaths")
+            .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let paths = plan
+        .writes
+        .iter()
+        .map(|write| write.path.as_bstr())
+        .chain(plan.removals.iter().map(|path| path.as_bstr()));
+    for path in paths {
+        let absolute =
+            std::path::absolute(worktree_path(workdir, path)?).map_err(Error::Worktree)?;
+        if too_long_without_long_paths(&absolute.to_string_lossy()) {
+            return Err(Error::Unsupported(format!(
+                "the path '{path}', too long for Windows without core.longPaths"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the absolute Windows path `path` reaches the length from which Git for Windows
+/// refuses to create a directory without `core.longPaths`. The length counts UTF-16 units
+/// without the long path prefix.
+fn too_long_without_long_paths(path: &str) -> bool {
+    const MAX_DIRECTORY_PATH: usize = 260 - 12;
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    path.encode_utf16().count() >= MAX_DIRECTORY_PATH
+}
+
 /// Whether `err` means that nothing exists at the path, including because a parent is a file.
 fn is_absent(err: &std::io::Error) -> bool {
     matches!(
@@ -1124,6 +1167,20 @@ fn is_absent(err: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_from_the_directory_limit_of_windows_are_too_long() {
+        let path = |len: usize| format!(r"C:\{}", "a".repeat(len - 3));
+        assert!(!too_long_without_long_paths(&path(247)));
+        assert!(too_long_without_long_paths(&path(248)));
+        assert!(!too_long_without_long_paths(&format!(r"\\?\{}", path(247))));
+        // Characters outside the basic multilingual plane count twice.
+        assert!(too_long_without_long_paths(&format!(
+            "{}{}",
+            path(246),
+            '\u{1F600}'
+        )));
+    }
 
     fn names(entries: &[&str]) -> Vec<BString> {
         entries.iter().map(|entry| BString::from(*entry)).collect()

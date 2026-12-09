@@ -2117,12 +2117,15 @@ fn unsupported_atomic_pushes_and_push_options_are_errors() {
 #[test]
 fn push_options_reach_the_remote() {
     for format in Format::ALL {
-        let long = "y".repeat(65516);
-        let cases: [(&str, Vec<String>); 3] = [
+        let mut cases: Vec<(&str, Vec<String>)> = vec![
             ("none", vec![]),
             ("several", vec!["a".into(), "b c".into(), String::new()]),
-            ("longest", vec![long.clone()]),
         ];
+        // The git CLI takes push options as arguments, and Windows limits a command line to
+        // 32767 characters.
+        if !cfg!(windows) {
+            cases.push(("longest", vec!["y".repeat(65516)]));
+        }
         for (name, options) in cases {
             let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
                 run_ok(&f.srv, &["config", "receive.advertisePushOptions", "true"]);

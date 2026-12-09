@@ -74,5 +74,7 @@ in `local_changes.rs`. In every repository, `HEAD` has the file `keep`, which no
   The edit shows only in the status change time, which Git for Windows does not use to detect
   it.
 
-- **Linux**: `staged_file_target_dir` with `safe()` gives git's result, for reasons not
-  established, so the test does not compare that scenario on Linux.
+- **Filesystems that distinguish case**, again: `staged_file_target_dir` does not differ with
+  `safe()`. With `core.ignorecase` false, git refuses it too ("Untracked working tree file 's'
+  would be overwritten"), and git2 fails as in the table. gitperoxide refuses it as unsupported
+  either way.
