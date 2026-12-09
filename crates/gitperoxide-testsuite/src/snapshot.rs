@@ -12,6 +12,10 @@ use crate::git;
 pub struct Snapshot {
     /// `git ls-files -s`.
     pub index: String,
+    /// `git ls-files -v`, which marks entries that are assume-unchanged.
+    pub flags: String,
+    /// The paths of the index entries added with intent-to-add.
+    pub intent_to_add: Vec<String>,
     /// Every directory, file and symbolic link below the worktree root, `.git` excluded.
     pub worktree: Vec<Item>,
     /// What `HEAD` points to: the ref name if it is symbolic, and the object id if it resolves.
@@ -25,29 +29,39 @@ pub struct Snapshot {
 impl Snapshot {
     /// Take a snapshot of the repository whose worktree is `dir`.
     ///
-    /// No command writes to the repository, so the index file is unchanged.
+    /// Every git command runs with `--no-optional-locks`, and none writes to the repository, so
+    /// the index file is unchanged.
     pub fn take(dir: &Path) -> Snapshot {
+        let run = |args: &[&str]| {
+            let args: Vec<&str> = std::iter::once("--no-optional-locks")
+                .chain(args.iter().copied())
+                .collect();
+            git::run(dir, &args)
+        };
+        let symbolic = git::output(dir, &["--no-optional-locks", "symbolic-ref", "-q", "HEAD"]);
+        let resolved = git::output(
+            dir,
+            &[
+                "--no-optional-locks",
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "HEAD",
+            ],
+        );
         let head = format!(
             "{} {}",
-            git::output(dir, &["symbolic-ref", "-q", "HEAD"])
-                .stdout
-                .escape_ascii(),
-            git::rev_parse(dir, "HEAD").unwrap_or_default()
+            symbolic.stdout.escape_ascii(),
+            String::from_utf8_lossy(&resolved.stdout).trim()
         );
         Snapshot {
-            index: git::run(dir, &["ls-files", "-s"]),
+            index: run(&["ls-files", "-s"]),
+            flags: run(&["ls-files", "-v"]),
+            intent_to_add: intent_to_add(dir),
             worktree: worktree(dir),
             head,
-            refs: git::refs(dir),
-            status: git::run(
-                dir,
-                &[
-                    "--no-optional-locks",
-                    "status",
-                    "--porcelain=v2",
-                    "--untracked-files=all",
-                ],
-            ),
+            refs: run(&["for-each-ref", "--format=%(objectname) %(refname)"]),
+            status: run(&["status", "--porcelain=v2", "--untracked-files=all"]),
         }
     }
 }
@@ -195,4 +209,89 @@ pub fn stat_mismatches(dir: &Path) -> Vec<String> {
         }
     }
     mismatches
+}
+
+/// The paths of index entries added with intent-to-add, read with gix.
+fn intent_to_add(dir: &Path) -> Vec<String> {
+    read_index(dir)
+        .map(|index| {
+            index
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .flags
+                        .contains(gix::index::entry::Flags::INTENT_TO_ADD)
+                })
+                .map(|entry| entry.path(&index).to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn read_index(dir: &Path) -> Option<gix::index::File> {
+    let repo = gix::open_opts(dir, gix::open::Options::isolated()).expect("open repository");
+    repo.index_path()
+        .exists()
+        .then(|| repo.open_index().expect("readable index"))
+}
+
+/// Like [`stat_mismatches`], leaving out the entries that need not match their file after a
+/// checkout that keeps local changes: entries whose file is missing or has other content, and
+/// entries added with intent-to-add or marked assume-unchanged.
+pub fn stat_mismatches_of_unchanged_files(dir: &Path) -> Vec<String> {
+    use gix::index::entry::Flags;
+
+    let Some(index) = read_index(dir) else {
+        return Vec::new();
+    };
+    let mut mismatches = Vec::new();
+    for entry in index.entries() {
+        if entry
+            .flags
+            .intersects(Flags::INTENT_TO_ADD | Flags::ASSUME_VALID)
+        {
+            continue;
+        }
+        let path = entry.path(&index).to_string();
+        let file = dir.join(&path);
+        let Ok(content) = std::fs::read(&file) else {
+            continue;
+        };
+        let id = gix::objs::compute_hash(entry.id.kind(), gix::objs::Kind::Blob, &content)
+            .expect("hashing works");
+        if id != entry.id {
+            continue;
+        }
+        let actual = gix::index::fs::Metadata::from_path_no_follow(&file)
+            .ok()
+            .and_then(|metadata| gix::index::entry::Stat::from_fs(&metadata).ok());
+        let recorded = &entry.stat;
+        let same = actual.is_some_and(|actual| {
+            actual.mtime == recorded.mtime
+                && actual.ctime == recorded.ctime
+                && actual.size == recorded.size
+                && actual.ino == recorded.ino
+                && actual.dev == recorded.dev
+        });
+        if !same {
+            mismatches.push(format!("{path}: index {recorded:?}, file {actual:?}"));
+        }
+    }
+    mismatches
+}
+
+/// The paths of index entries whose recorded size is zero although their blob is not empty: git
+/// sets it so ("smudges" the entry) for racily clean entries whose file was changed, so that the
+/// change remains visible.
+pub fn smudged_entries(dir: &Path) -> Vec<String> {
+    let Some(index) = read_index(dir) else {
+        return Vec::new();
+    };
+    index
+        .entries()
+        .iter()
+        .filter(|entry| entry.stat.size == 0 && !entry.id.is_empty_blob())
+        .map(|entry| entry.path(&index).to_string())
+        .collect()
 }

@@ -1,29 +1,50 @@
 //! Checkout into an existing worktree.
 //!
 //! [`tree()`] moves the index and the worktree from the tree of `HEAD` to another tree, with
-//! the two-way merge of `git read-tree -m -u <HEAD> <tree>`. `HEAD` itself is not changed.
+//! the two-way merge of `git read-tree -m -u <HEAD> <tree>` ([`Mode::Safe`]) or the reset of
+//! `git read-tree --reset -u <tree>` ([`Mode::Force`]). `HEAD` itself is not changed.
 //!
-//! # What is supported
+//! # Local changes
 //!
-//! The worktree must be clean, and the change must consist of regular files (mode `100644`)
-//! being added, modified or removed. Without local changes, [`Mode::Safe`] and [`Mode::Force`]
-//! give the same result, as with git.
+//! Local changes are differences of the index from `HEAD`, of the worktree from the index, and
+//! files that are not tracked at paths the target tree adds. Each path is decided from its entry
+//! in `HEAD`, in the index and in the target tree, and from whether its file is unchanged,
+//! modified or missing; modifications that keep the file's size and modification time are found
+//! by the content, and a file that was only touched counts as unchanged.
 //!
-//! Everything else is refused with [`Error::Unsupported`] before anything is changed, in both
+//! - [`Mode::Safe`] follows git's two-way merge. Staged changes and changes in the worktree are
+//!   kept where the target tree has the path as `HEAD` has it, or as the index has it. A path
+//!   whose index entry matches `HEAD` takes the target's version if its file is unchanged or
+//!   missing. Everything else that would lose a change is refused with [`Error::LocalChanges`],
+//!   which lists every such path. An index with unmerged entries is refused with
+//!   [`Error::Unmerged`].
+//! - [`Mode::Force`] follows `git read-tree --reset -u`: the index becomes the target tree, and
+//!   files are written or removed accordingly, including files only the index has. Files that
+//!   are not tracked, or ignored, at paths of the target tree are replaced, as are files and
+//!   symbolic links at their parent directories; a symbolic link is removed itself, never
+//!   followed. As with git, an entry marked assume-unchanged whose file was modified is refused
+//!   with [`Error::LocalChanges`] if the target tree changes or removes it.
+//!
+//! Unlike git, Safe refuses ignored files in the way as it refuses files that are not tracked.
+//!
+//! # What is not supported
+//!
+//! The following are refused with [`Error::Unsupported`] before anything is changed, in both
 //! modes:
 //!
-//! - local changes: an index that differs from `HEAD` (including intent-to-add entries and
-//!   unmerged entries), and tracked files that were modified or removed in the worktree,
-//!   including modifications that keep the size and modification time
-//! - entries marked assume-unchanged, since their files are not examined
-//! - files that are not tracked, or ignored, at a path the target tree adds, and anything other
-//!   than a directory at a parent of such a path
-//! - with `core.ignoreCase`, paths of the target tree that differ only in case from a path that
-//!   exists, other than a file renamed to a name that differs only in case; with
-//!   `core.ignoreCase` or `core.precomposeUnicode`, paths of the target tree that the
-//!   filesystem would treat as the same path
-//! - modes other than `100644` (executable files, symbolic links, submodules), and paths that
-//!   change between a file and a directory
+//! - a tracked path (of `HEAD` or the index) whose worktree has a directory, a symbolic link or
+//!   anything else than a regular file at it, or something other than a directory at one of its
+//!   parents
+//! - a directory at a path where the target tree adds a file
+//! - an intent-to-add entry at a path where `HEAD` or the target tree has an empty file
+//! - with `core.ignoreCase`, paths of the target tree whose directory exists in another case, or
+//!   that differ only in case from a path that exists, other than a file renamed to a name that
+//!   differs only in case; with `core.ignoreCase` or `core.precomposeUnicode`, paths of the
+//!   target tree, or of the index after the checkout, that the filesystem would treat as the same
+//!   path
+//! - modes other than `100644` (executable files, symbolic links, submodules) in `HEAD`, the
+//!   index or the target tree, and paths that are a file in one of them and a directory in
+//!   another
 //! - sparse checkout, entries marked skip-worktree, sparse indexes, and
 //!   `extensions.compatObjectFormat`
 //! - files whose content would be converted when written: a `filter`, `ident` or
@@ -34,10 +55,14 @@
 //! # How the checkout proceeds
 //!
 //! The index is locked first, and is kept locked until it is written. With the lock held, the
-//! index and `HEAD` are read again and every condition above is checked. Then files that the
-//! target tree no longer has are removed, along with directories that become empty, and new and
-//! modified files are written. Files that do not change are not touched. Finally the index is
-//! written from the target tree; entries of unchanged files keep their recorded file metadata.
+//! index and `HEAD` are read again, and the checks run in this order: the repository's
+//! configuration; with Safe, unmerged entries; the entries of `HEAD`, the index and the target
+//! tree; the worktree, path by path, where unsupported states come before local changes; and the
+//! index after the checkout. Then the files of removed paths are removed, along with directories
+//! that become empty, and new and changed files are written. Files that do not change are not
+//! touched. Finally the index is written: entries that are kept keep their file metadata and
+//! marks (refreshed where the file is unchanged), entries taken from the target tree get the
+//! metadata of the written file.
 //!
 //! The index is written in version 2 (or 3, if an entry needs it) and without extensions, which
 //! git recreates when it needs them.
@@ -47,24 +72,23 @@
 //! written fails the checkout with [`Error::Write`] once all other files were handled, and the
 //! index is not written, as git does.
 
+mod decision;
 mod engine;
 mod error;
 
 use std::sync::atomic::AtomicBool;
 
-pub use error::{Error, PathError};
+pub use error::{Error, LocalChange, LocalChangeKind, PathError};
 
-/// How to treat local changes.
-///
-/// Local changes are refused with [`Error::Unsupported`] in both modes, so both modes give the
-/// same result.
+/// How to treat local changes. Without local changes, both modes give the same result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Mode {
-    /// Keep local changes, and refuse the checkout if it would overwrite them, like
-    /// `git read-tree -m -u <HEAD> <tree>`.
+    /// Keep local changes, and refuse the checkout with [`Error::LocalChanges`] if it would lose
+    /// them, like `git read-tree -m -u <HEAD> <tree>`.
     Safe,
-    /// Discard local changes, like `git read-tree --reset -u <tree>`.
+    /// Discard local changes, like `git read-tree --reset -u <tree>`. Untracked files are kept,
+    /// except where they are in the way of the target tree's files.
     Force,
 }
 
@@ -154,9 +178,9 @@ impl Prepare<'_> {
                 workdir: &workdir,
                 lock,
                 index,
-                rule: engine::Rule::TwoWayMerge {
-                    head: head.into(),
-                    mode,
+                rule: match mode {
+                    Mode::Safe => engine::Rule::TwoWayMerge { head: head.into() },
+                    Mode::Force => engine::Rule::Reset { head: head.into() },
                 },
                 target: target.into(),
             },

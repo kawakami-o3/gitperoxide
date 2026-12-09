@@ -5,6 +5,9 @@ members = [
     "crates/gitperoxide-testsuite",
     "crates/gitperoxide-libgit2-compare",
 ]
+# The libgit2 comparison builds libgit2 from source, so a plain `cargo test` leaves it out;
+# `cargo test --workspace` or `cargo test -p gitperoxide-libgit2-compare` runs it.
+default-members = ["crates/gitperoxide", "crates/gitperoxide-testsuite"]
 
 [workspace.package]
 version = "0.1.0"

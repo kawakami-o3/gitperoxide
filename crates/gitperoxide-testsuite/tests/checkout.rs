@@ -2,15 +2,21 @@
 //!
 //! Scenarios that succeed run with the git CLI and with gitperoxide from the same initial state,
 //! and the resulting index, worktree, refs and status are compared. Scenarios that gitperoxide
-//! refuses check that it changed nothing; git is not asked, since it handles many of them.
+//! refuses as unsupported check that it changed nothing; git is not asked, since it handles many
+//! of them.
+//!
+//! Scenarios with local changes (`local_changes`) always run with both, and compare the outcome:
+//! the state left behind if both succeed, and the first refused path if both refuse. Where
+//! gitperoxide deliberately differs from git, the scenario states both outcomes.
 
 use std::path::{Path, PathBuf};
 
 use gitperoxide::checkout;
 use gitperoxide_testsuite::driver::{
-    CheckoutResult, Driver, GitCli, Gitperoxide, Mode, checkout_with_gitperoxide,
+    CheckoutResult, Driver, GitCli, Gitperoxide, Mode, Refusal, checkout_with_gitperoxide,
 };
 use gitperoxide_testsuite::git::{self, EntryKind, Format};
+use gitperoxide_testsuite::local_changes;
 use gitperoxide_testsuite::snapshot::{self, Snapshot};
 
 use EntryKind::{Executable, File, Submodule, Symlink};
@@ -497,137 +503,6 @@ fn files_that_cannot_be_removed() {
 
 // Scenarios that gitperoxide refuses with `Error::Unsupported`.
 
-#[test]
-fn staged_changes_are_not_supported() {
-    unsupported("'dir/b' has local changes", |format| {
-        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
-        repo.write("dir/b", "staged\n");
-        repo.git(&["add", "dir/b"]);
-        repo
-    });
-    unsupported("'staged' has local changes", |format| {
-        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
-        repo.write("staged", "staged\n");
-        repo.git(&["add", "staged"]);
-        repo
-    });
-}
-
-#[test]
-fn intent_to_add_entries_are_not_supported() {
-    unsupported("intent-to-add", |format| {
-        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
-        repo.write("new", "new\n");
-        repo.git(&["add", "--intent-to-add", "new"]);
-        repo
-    });
-}
-
-#[test]
-fn modified_files_are_not_supported() {
-    unsupported("'dir/b' was changed in the worktree", |format| {
-        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
-        repo.write("dir/b", "modified\n");
-        repo
-    });
-}
-
-#[test]
-fn removed_files_are_not_supported() {
-    unsupported("'dir/b' was changed in the worktree", |format| {
-        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
-        std::fs::remove_file(repo.path.join("dir/b")).expect("remove file");
-        repo
-    });
-}
-
-/// A modification that keeps the size, inode and modification time of the file, made after the
-/// index was written: only the content shows it.
-#[test]
-fn racily_clean_modifications_are_not_supported() {
-    unsupported("'dir/b' was changed in the worktree", |format| {
-        let repo = Repo::configured(
-            format,
-            &[("core.trustCTime", "false")],
-            BASE,
-            &[(File, "a", "changed\n")],
-        );
-        let file = repo.path.join("dir/b");
-        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-        let set_mtime = || {
-            std::fs::File::options()
-                .write(true)
-                .open(&file)
-                .and_then(|file| file.set_modified(future))
-                .expect("set the modification time");
-        };
-        set_mtime();
-        repo.git(&["update-index", "--refresh"]);
-        std::fs::write(&file, "B\n").expect("write in place, keeping the size");
-        set_mtime();
-        repo
-    });
-}
-
-/// gix-status skips assume-unchanged entries, so their files cannot be examined.
-#[test]
-fn assume_unchanged_entries_are_not_supported() {
-    unsupported("assume-unchanged", |format| {
-        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
-        repo.git(&["update-index", "--assume-unchanged", "dir/b"]);
-        repo
-    });
-}
-
-#[test]
-fn untracked_and_ignored_files_at_new_paths_are_not_supported() {
-    let target: &[Entry<'_>] = &[(File, "a", "a\n"), (File, "new", "new\n")];
-    unsupported(
-        "'new' exists in the worktree but is not tracked",
-        |format| {
-            let repo = Repo::new(format, BASE, target);
-            repo.write("new", "untracked\n");
-            repo
-        },
-    );
-    unsupported(
-        "'new' exists in the worktree but is not tracked",
-        |format| {
-            let repo = Repo::new(format, BASE, target);
-            repo.write(".git/info/exclude", "new\n");
-            repo.write("new", "ignored\n");
-            repo
-        },
-    );
-    unsupported(
-        "'new' exists in the worktree but is not tracked",
-        |format| {
-            let repo = Repo::new(format, BASE, target);
-            repo.write("new/inside", "untracked\n");
-            repo
-        },
-    );
-}
-
-#[test]
-fn non_directories_at_parents_of_new_paths_are_not_supported() {
-    let target: &[Entry<'_>] = &[(File, "a", "a\n"), (File, "new/deeper/file", "new\n")];
-    unsupported(
-        "'new/deeper' in the worktree is not a directory",
-        |format| {
-            let repo = Repo::new(format, BASE, target);
-            repo.write("new/deeper", "untracked\n");
-            repo
-        },
-    );
-    #[cfg(unix)]
-    unsupported("'new' in the worktree is not a directory", |format| {
-        let repo = Repo::new(format, BASE, target);
-        std::os::unix::fs::symlink("dir", repo.path.join("new")).expect("create symlink");
-        repo
-    });
-}
-
 /// git checks this out, but gitperoxide only accepts files renamed to another case.
 #[test]
 fn a_directory_replaced_by_a_file_of_another_case_is_not_supported() {
@@ -712,23 +587,6 @@ fn changes_between_files_and_directories_are_not_supported() {
     });
     unsupported("'dir' changes between a file and a directory", |format| {
         Repo::new(format, BASE, &[(File, "a", "a\n"), (File, "dir", "d\n")])
-    });
-}
-
-#[test]
-fn unmerged_entries_are_not_supported() {
-    unsupported("the unmerged path 'dir/b'", |format| {
-        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
-        let id = repo.git(&["rev-parse", "HEAD:dir/b"]);
-        repo.git(&["update-index", "--force-remove", "dir/b"]);
-        let stages = format!("100644 {id} 1\tdir/b\n100644 {id} 2\tdir/b\n100644 {id} 3\tdir/b\n");
-        git::run_with(
-            &repo.path,
-            &["update-index", "--index-info"],
-            stages.as_bytes(),
-            &[],
-        );
-        repo
     });
 }
 
@@ -1100,6 +958,571 @@ fn an_interrupted_checkout_changes_nothing() {
             refused(&repo, &repo.target_commit, mode, true, |err| {
                 matches!(err, checkout::Error::Interrupted)
             });
+        }
+    }
+}
+
+#[test]
+fn untracked_directories_at_new_file_paths_are_not_supported() {
+    unsupported(
+        "'new' is a directory in the worktree, where the target tree has a file",
+        |format| {
+            let repo = Repo::new(format, BASE, &[(File, "a", "a\n"), (File, "new", "new\n")]);
+            repo.write("new/inside", "untracked\n");
+            repo
+        },
+    );
+}
+
+/// A staged file that is kept, and a new path of the target that the filesystem treats as the
+/// same path. The kept file is missing from the worktree, so that nothing is in the new path's
+/// way.
+#[test]
+fn kept_and_new_paths_that_the_filesystem_treats_as_one_are_not_supported() {
+    for format in Format::ALL {
+        let repo = Repo::configured(
+            format,
+            &[("core.ignoreCase", "true")],
+            BASE,
+            &[(File, "a", "a\n"), (File, "foo", "foo\n")],
+        );
+        repo.write("Foo", "staged\n");
+        repo.git(&["add", "Foo"]);
+        std::fs::remove_file(repo.path.join("Foo")).expect("remove file");
+        refused(&repo, &repo.target_commit, Mode::Safe, false, |err| {
+            matches!(err, checkout::Error::Unsupported(message)
+                if message.contains("the index after the checkout has both 'Foo' and 'foo'"))
+        });
+    }
+}
+
+// Scenarios with local changes, built by `local_changes`. Each runs with both drivers from the
+// same initial state.
+
+/// The outcome of a checkout, as compared between git and gitperoxide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    Ok,
+    /// Refused because of local changes: the kind and path git reports, or the first that
+    /// gitperoxide reports.
+    Refused(Refusal, String),
+    Unmerged,
+    /// gitperoxide only.
+    Unsupported,
+}
+
+fn seen(result: &CheckoutResult) -> Seen {
+    match result {
+        CheckoutResult::Ok { .. } => Seen::Ok,
+        CheckoutResult::LocalChanges(changes) => {
+            let (refusal, path) = changes.first().expect("at least one change").clone();
+            Seen::Refused(refusal, path)
+        }
+        CheckoutResult::Unmerged => Seen::Unmerged,
+        CheckoutResult::Unsupported(_) => Seen::Unsupported,
+        other => panic!("unexpected result {other:?}"),
+    }
+}
+
+fn refusal(refusal: Refusal, path: &str) -> Seen {
+    Seen::Refused(refusal, path.to_owned())
+}
+
+/// What to expect of git and gitperoxide in one mode.
+enum Expect {
+    /// Both have this outcome, and leave the same state behind.
+    Both(Seen),
+    /// An intended difference: git has the first outcome, gitperoxide the second. gitperoxide
+    /// refuses more than git, or loses nothing where git refuses.
+    Differ(Seen, Seen),
+}
+
+/// What a checkout left behind, captured in an order that does not change the index: the index
+/// bytes, `ls-files`, and the comparison of index entries with their files come first, and
+/// `git write-tree`, which writes the index, last.
+struct Run {
+    result: CheckoutResult,
+    index_before: Option<Vec<u8>>,
+    index_after: Option<Vec<u8>>,
+    lock_left: bool,
+    before: Snapshot,
+    after: Snapshot,
+    stat_mismatches: Vec<String>,
+    smudged: Vec<String>,
+    identities_before: std::collections::BTreeMap<String, snapshot::FileIdentity>,
+    identities_after: std::collections::BTreeMap<String, snapshot::FileIdentity>,
+    outside_before: Vec<snapshot::Item>,
+    outside_after: Vec<snapshot::Item>,
+    /// For a checkout that succeeded: whether `git diff` finds the worktree matches the index.
+    worktree_matches_index: bool,
+    /// For a checkout that succeeded: `git write-tree`.
+    tree: Option<String>,
+    target_tree: String,
+}
+
+fn run_scenario(driver: &dyn Driver, id: &str, format: Format, mode: Mode) -> Run {
+    let repo = local_changes::scenario(id).build(format);
+    let read_index = || std::fs::read(repo.index_path()).ok();
+    let index_before = read_index();
+    let before = Snapshot::take(&repo.path);
+    let identities_before = snapshot::file_identities(&repo.path);
+    let outside_before = snapshot::worktree(&repo.outside);
+
+    let result = driver.checkout_tree(&repo.path, &repo.target_commit, mode);
+
+    let index_after = read_index();
+    let mut lock = repo.index_path().into_os_string();
+    lock.push(".lock");
+    let lock_left = std::path::Path::new(&lock).exists();
+    let after = Snapshot::take(&repo.path);
+    let stat_mismatches = snapshot::stat_mismatches_of_unchanged_files(&repo.path);
+    let smudged = snapshot::smudged_entries(&repo.path);
+    let identities_after = snapshot::file_identities(&repo.path);
+    let outside_after = snapshot::worktree(&repo.outside);
+    let succeeded = matches!(result, CheckoutResult::Ok { .. });
+    let worktree_matches_index = succeeded
+        && git::output(&repo.path, &["--no-optional-locks", "diff", "--quiet"])
+            .status
+            .success();
+    let tree = succeeded.then(|| repo.git(&["write-tree"]));
+    Run {
+        result,
+        index_before,
+        index_after,
+        lock_left,
+        before,
+        after,
+        stat_mismatches,
+        smudged,
+        identities_before,
+        identities_after,
+        outside_before,
+        outside_after,
+        worktree_matches_index,
+        tree,
+        target_tree: repo.target_tree.clone(),
+    }
+}
+
+impl Run {
+    /// Check that nothing changed.
+    fn unchanged(&self, context: &str) {
+        assert!(!self.lock_left, "{context}: the index lock was left behind");
+        assert_eq!(
+            self.index_after, self.index_before,
+            "{context}: the index changed"
+        );
+        assert_eq!(self.after, self.before, "{context}: the repository changed");
+        assert_eq!(
+            self.identities_after, self.identities_before,
+            "{context}: files were touched"
+        );
+    }
+
+    /// For gitperoxide after a checkout that succeeded: index entries of unchanged files record
+    /// the file's metadata, and files whose content and index entry did not change were not
+    /// touched.
+    fn check_metadata(&self, context: &str) {
+        assert_eq!(
+            self.stat_mismatches,
+            Vec::<String>::new(),
+            "{context}: index entries and files disagree"
+        );
+        let contents =
+            |snapshot: &Snapshot| -> std::collections::HashMap<String, snapshot::ItemKind> {
+                snapshot
+                    .worktree
+                    .iter()
+                    .map(|item| (item.path.clone(), item.kind.clone()))
+                    .collect()
+            };
+        let entries = |snapshot: &Snapshot, path: &str| -> Vec<String> {
+            snapshot
+                .index
+                .lines()
+                .filter(|line| line.split_once('\t').is_some_and(|(_, p)| p == path))
+                .map(str::to_owned)
+                .collect()
+        };
+        let (before, after) = (contents(&self.before), contents(&self.after));
+        for (path, identity) in &self.identities_before {
+            let untouched = before.get(path) == after.get(path)
+                && entries(&self.before, path) == entries(&self.after, path);
+            if untouched {
+                assert_eq!(
+                    self.identities_after.get(path),
+                    Some(identity),
+                    "{context}: '{path}' was touched"
+                );
+            }
+        }
+    }
+}
+
+/// Run the scenario `id` with git and gitperoxide in both formats and modes, and check the
+/// expectations of each mode.
+fn local(id: &str, safe: Expect, force: Expect) {
+    for format in Format::ALL {
+        for (mode, expect) in [(Mode::Safe, &safe), (Mode::Force, &force)] {
+            let context = format!("{id} {format:?} {mode:?}");
+            let git = run_scenario(&GitCli, id, format, mode);
+            let ours = run_scenario(&Gitperoxide, id, format, mode);
+            for (run, name) in [(&git, "git"), (&ours, "gitperoxide")] {
+                assert_eq!(
+                    run.outside_after, run.outside_before,
+                    "{context} {name}: the directory outside the worktree changed"
+                );
+            }
+            let (seen_git, seen_ours) = (seen(&git.result), seen(&ours.result));
+            match expect {
+                Expect::Both(expected) => {
+                    assert_eq!(&seen_git, expected, "{context}: git, {:?}", git.result);
+                    assert_eq!(
+                        &seen_ours, expected,
+                        "{context}: gitperoxide, {:?}",
+                        ours.result
+                    );
+                    if seen_ours == Seen::Ok {
+                        assert_eq!(ours.result, git.result, "{context}");
+                        assert_eq!(ours.after, git.after, "{context}: the states differ");
+                        assert_eq!(ours.smudged, git.smudged, "{context}: smudged entries");
+                        assert_eq!(ours.tree, git.tree, "{context}: write-tree");
+                        ours.check_metadata(&context);
+                    } else {
+                        git.unchanged(&format!("{context} git"));
+                        ours.unchanged(&format!("{context} gitperoxide"));
+                    }
+                }
+                Expect::Differ(expected_git, expected_ours) => {
+                    assert_eq!(&seen_git, expected_git, "{context}: git, {:?}", git.result);
+                    assert_eq!(
+                        &seen_ours, expected_ours,
+                        "{context}: gitperoxide, {:?}",
+                        ours.result
+                    );
+                    if seen_ours == Seen::Ok {
+                        assert_eq!(ours.tree.as_ref(), Some(&ours.target_tree), "{context}");
+                        assert!(ours.worktree_matches_index, "{context}: worktree differs");
+                        ours.check_metadata(&context);
+                    } else {
+                        ours.unchanged(&format!("{context} gitperoxide"));
+                    }
+                    if seen_git != Seen::Ok {
+                        git.unchanged(&format!("{context} git"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+use Expect::{Both, Differ};
+use Refusal::{
+    NotUpToDate, UntrackedWouldBeOverwritten, UntrackedWouldBeRemoved, WouldLoseUntrackedFiles,
+    WouldOverwrite,
+};
+use Seen::Unsupported;
+
+fn ok() -> Expect {
+    Both(Seen::Ok)
+}
+
+fn both_refuse(kind: Refusal, path: &str) -> Expect {
+    Both(refusal(kind, path))
+}
+
+/// Tests for scenarios, by id, with the expectation for Safe and for Force.
+macro_rules! scenarios {
+    ($($name:ident: $id:literal => $safe:expr, $force:expr;)*) => {
+        $(
+            #[test]
+            fn $name() {
+                local($id, $safe, $force);
+            }
+        )*
+
+        const TESTED_SCENARIOS: &[&str] = &[$($id),*];
+    };
+}
+
+#[test]
+fn every_scenario_is_tested() {
+    let mut all: Vec<&str> = local_changes::all()
+        .iter()
+        .map(|scenario| scenario.id)
+        .collect();
+    let mut tested = TESTED_SCENARIOS.to_vec();
+    #[cfg(not(unix))]
+    tested.retain(|id| all.contains(id));
+    all.sort_unstable();
+    tested.sort_unstable();
+    assert_eq!(all, tested);
+}
+
+scenarios! {
+    // 1. Worktree-only modification.
+    row_1a: "1a" => ok(), ok();
+    row_1b: "1b" => both_refuse(NotUpToDate, "f"), ok();
+    row_1c: "1c" => both_refuse(NotUpToDate, "f"), ok();
+    row_1d: "1d" => both_refuse(NotUpToDate, "f"), ok();
+    // 2. Worktree deletion.
+    row_2a: "2a" => ok(), ok();
+    row_2b: "2b" => ok(), ok();
+    row_2c: "2c" => ok(), ok();
+    // 3. Staged changes, with the worktree as the index.
+    row_3a: "3a" => ok(), ok();
+    row_3b: "3b" => ok(), ok();
+    row_3c: "3c" => both_refuse(WouldOverwrite, "f"), ok();
+    row_3d: "3d" => ok(), ok();
+    row_3e: "3e" => both_refuse(WouldOverwrite, "f"), ok();
+    row_3f: "3f" => ok(), ok();
+    row_3g: "3g" => ok(), ok();
+    row_3h: "3h" => ok(), ok();
+    row_3i: "3i" => both_refuse(WouldOverwrite, "f"), ok();
+    row_3j: "3j" => ok(), ok();
+    row_3k: "3k" => both_refuse(WouldOverwrite, "f"), ok();
+    row_3l: "3l" => both_refuse(UntrackedWouldBeRemoved, "f"), ok();
+    // 4. Staged changes and a further change in the worktree.
+    row_4a: "4a" => ok(), ok();
+    row_4b: "4b" => ok(), ok();
+    row_4c: "4c" => both_refuse(WouldOverwrite, "f"), ok();
+    row_4d: "4d" => ok(), ok();
+    row_4e: "4e" => ok(), ok();
+    row_4f: "4f" => ok(), ok();
+    row_4g: "4g" => ok(), ok();
+    row_4h: "4h" => ok(), ok();
+    row_4i: "4i" => both_refuse(WouldOverwrite, "f"), ok();
+    row_4j: "4j" => ok(), ok();
+    row_4k: "4k" => both_refuse(WouldOverwrite, "f"), ok();
+    row_4l: "4l" => both_refuse(WouldOverwrite, "f"), ok();
+    // 5. Intent-to-add.
+    row_5a: "5a" => ok(), ok();
+    row_5b: "5b" => both_refuse(WouldOverwrite, "f"), ok();
+    row_5c: "5c" => both_refuse(WouldOverwrite, "f"), ok();
+    // 6. Stat-only and racy changes.
+    row_6a: "6a" => both_refuse(NotUpToDate, "f"), ok();
+    row_6b: "6b" => both_refuse(NotUpToDate, "f"), ok();
+    row_6c: "6c" => ok(), ok();
+    row_6d: "6d" => ok(), ok();
+    row_6e: "6e" => ok(), ok();
+    row_6f: "6f" => both_refuse(NotUpToDate, "f"), ok();
+    row_6g: "6g" => both_refuse(NotUpToDate, "f"), ok();
+    row_6h: "6h" => ok(), ok();
+    // Intended difference: git refuses a file that was only touched, as it compares the file
+    // metadata only; gitperoxide compares the content.
+    row_6s1: "6s1" => Differ(refusal(NotUpToDate, "f"), Seen::Ok), ok();
+    row_6s2: "6s2" => ok(), ok();
+    // Intended difference: as 6s1.
+    row_6s3: "6s3" => Differ(refusal(NotUpToDate, "f"), Seen::Ok), ok();
+    row_6s4: "6s4" => ok(), ok();
+    row_6s5: "6s5" => ok(), ok();
+    // 7. Untracked and ignored files in the way.
+    row_7a: "7a" => both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+    row_7b: "7b" => both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+    // Intended difference: git overwrites an ignored file; gitperoxide refuses as for
+    // untracked files.
+    row_7c: "7c" => Differ(Seen::Ok, refusal(UntrackedWouldBeOverwritten, "n")), ok();
+    // Intended difference: an untracked directory at a new file's path is not supported; git
+    // refuses with Safe and removes it with Force.
+    row_7d: "7d" =>
+        Differ(refusal(WouldLoseUntrackedFiles, "n"), Unsupported),
+        Differ(Seen::Ok, Unsupported);
+    row_7e: "7e" => ok(), ok();
+    row_7f: "7f" => ok(), ok();
+    row_7g: "7g" => ok(), ok();
+    row_7h: "7h" => both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+    // Intended difference: as 7d, for an ignored directory, which git removes in both modes.
+    row_7i: "7i" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    row_7j: "7j" => ok(), ok();
+    // 8. Unmerged paths.
+    row_8a: "8a" => Both(Seen::Unmerged), ok();
+    row_8b: "8b" => Both(Seen::Unmerged), ok();
+    row_8c: "8c" => Both(Seen::Unmerged), ok();
+    row_8d: "8d" => Both(Seen::Unmerged), ok();
+    // 9. assume-unchanged.
+    row_9a: "9a" => ok(), ok();
+    row_9b: "9b" => both_refuse(NotUpToDate, "f"), both_refuse(NotUpToDate, "f");
+    row_9c: "9c" => both_refuse(NotUpToDate, "f"), both_refuse(NotUpToDate, "f");
+    // 10. Several offending paths: git reports the first, gitperoxide all of them.
+    row_10a: "10a" => both_refuse(NotUpToDate, "a1"), ok();
+    row_10b: "10b" => both_refuse(WouldOverwrite, "m"), ok();
+    row_10c: "10c" => both_refuse(NotUpToDate, "p"), ok();
+    row_10d: "10d" => both_refuse(UntrackedWouldBeOverwritten, "p"), ok();
+    row_10e: "10e" => both_refuse(WouldOverwrite, "p"), ok();
+    row_10f: "10f" => both_refuse(UntrackedWouldBeOverwritten, "a"), ok();
+    row_10g: "10g" => both_refuse(NotUpToDate, "a"), ok();
+    row_10h: "10h" => both_refuse(WouldOverwrite, "a"), ok();
+    // 11. Paths only the index has.
+    row_11a: "11a" => ok(), ok();
+    row_11b: "11b" => ok(), ok();
+    row_11c: "11c" => ok(), ok();
+    // 12. The file metadata of kept entries.
+    row_12a: "12a" => ok(), ok();
+
+    // Intended differences: changes between files and directories involving staged entries are
+    // not supported. git drops or keeps the staged entries with Safe, and removes untracked
+    // files in the way with Force.
+    staged_file_target_dir: "staged_file_target_dir" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    staged_dir_target_file: "staged_dir_target_file" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    staged_dir_target_file_untracked: "staged_dir_target_file_untracked" =>
+        Differ(refusal(WouldLoseUntrackedFiles, "s"), Unsupported), Differ(Seen::Ok, Unsupported);
+    staged_dir_head_file: "staged_dir_head_file" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+
+    // Intended differences: git takes an intent-to-add entry as equal to the empty blob of a
+    // tree; gitperoxide does not support that case.
+    intent_to_add_empty_target: "intent_to_add_empty_target" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    intent_to_add_empty_target_head_file: "intent_to_add_empty_target_head_file" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    intent_to_add_empty_head_target_changes: "intent_to_add_empty_head_target_changes" =>
+        Differ(refusal(NotUpToDate, "e"), Unsupported), Differ(Seen::Ok, Unsupported);
+    intent_to_add_empty_head_target_removes: "intent_to_add_empty_head_target_removes" =>
+        Differ(refusal(NotUpToDate, "e"), Unsupported), Differ(Seen::Ok, Unsupported);
+    intent_to_add_empty_head_and_target: "intent_to_add_empty_head_and_target" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    intent_to_add_empty_head_and_target_other_change:
+        "intent_to_add_empty_head_and_target_other_change" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+
+    // Intended difference: an ignored file at a path whose deletion is staged is refused like
+    // an untracked one; git leaves it.
+    ignored_3l: "ignored_3l" => Differ(Seen::Ok, refusal(UntrackedWouldBeRemoved, "g")), ok();
+
+    // The mark is kept where the entry does not change, and dropped where it does.
+    assume_unchanged_target_changes_other: "assume_unchanged_target_changes_other" => ok(), ok();
+    assume_unchanged_modified_target_same: "assume_unchanged_modified_target_same" => ok(), ok();
+    // Intended difference: git refuses a touched assume-unchanged file in both modes, as it
+    // compares the file metadata only; gitperoxide compares the content.
+    assume_unchanged_touched: "assume_unchanged_touched" =>
+        Differ(refusal(NotUpToDate, "g"), Seen::Ok), Differ(refusal(NotUpToDate, "g"), Seen::Ok);
+
+    // `n.txt` sorts before `n/y`, so it comes first although `n` is the reported path of `n/y`.
+    order: "order" => both_refuse(UntrackedWouldBeOverwritten, "n.txt"), ok();
+
+    // Intended differences: tracked paths blocked by a file at a parent or by a directory are
+    // not supported; git refuses some of them with Safe and handles them with Force.
+    file_at_parent_target_changes: "file_at_parent_target_changes" =>
+        Differ(refusal(NotUpToDate, "d/f"), Unsupported), Differ(Seen::Ok, Unsupported);
+    file_at_parent_target_removes: "file_at_parent_target_removes" =>
+        Differ(refusal(NotUpToDate, "d/f"), Unsupported), Differ(Seen::Ok, Unsupported);
+    dir_at_file_target_changes: "dir_at_file_target_changes" =>
+        Differ(refusal(NotUpToDate, "g"), Unsupported), Differ(Seen::Ok, Unsupported);
+    dir_at_file_target_removes: "dir_at_file_target_removes" =>
+        Differ(refusal(WouldLoseUntrackedFiles, "g"), Unsupported), Differ(Seen::Ok, Unsupported);
+    dir_at_file_target_same: "dir_at_file_target_same" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    unmerged_dir_target_changes: "unmerged_dir_target_changes" =>
+        Both(Seen::Unmerged), Differ(Seen::Ok, Unsupported);
+    unmerged_dir_target_removes: "unmerged_dir_target_removes" =>
+        Both(Seen::Unmerged), Differ(Seen::Ok, Unsupported);
+
+    // Intended differences: tracked paths behind a symbolic link to a directory outside the
+    // worktree are not supported. git refuses some of them with Safe and handles them with
+    // Force, without changing the directory outside.
+    symlink_parent_target_same: "symlink_parent_target_same" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    symlink_parent_target_changes: "symlink_parent_target_changes" =>
+        Differ(refusal(NotUpToDate, "d/f"), Unsupported), Differ(Seen::Ok, Unsupported);
+    symlink_parent_target_removes: "symlink_parent_target_removes" =>
+        Differ(refusal(NotUpToDate, "d/f"), Unsupported), Differ(Seen::Ok, Unsupported);
+    staged_deletion_symlink_parent_target_removes:
+        "staged_deletion_symlink_parent_target_removes" =>
+        Differ(refusal(UntrackedWouldBeRemoved, "d"), Unsupported), Differ(Seen::Ok, Unsupported);
+    staged_deletion_symlink_parent_target_same: "staged_deletion_symlink_parent_target_same" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    staged_deletion_symlink_parent_target_changes:
+        "staged_deletion_symlink_parent_target_changes" =>
+        Differ(refusal(WouldOverwrite, "d/f"), Unsupported), Differ(Seen::Ok, Unsupported);
+    unmerged_symlink_parent_target_changes: "unmerged_symlink_parent_target_changes" =>
+        Both(Seen::Unmerged), Differ(Seen::Ok, Unsupported);
+    unmerged_symlink_parent_target_removes: "unmerged_symlink_parent_target_removes" =>
+        Both(Seen::Unmerged), Differ(Seen::Ok, Unsupported);
+
+    // assume-unchanged entries are smudged like others, as git does.
+    assume_unchanged_racily_changed: "6h_assume_unchanged" => ok(), ok();
+    // Force removes the file once and writes both paths.
+    untracked_file_at_parent_of_two_paths: "7h_two_paths" =>
+        both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+    // Intended difference: a symbolic link at a tracked path is not supported (checkout 3).
+    symlink_at_tracked_path_target_same: "symlink_at_tracked_path_target_same" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    symlink_at_tracked_path_target_changes: "symlink_at_tracked_path_target_changes" =>
+        Differ(refusal(NotUpToDate, "f"), Unsupported), Differ(Seen::Ok, Unsupported);
+    // An untracked symbolic link at the parent of a new path: Force removes the link itself,
+    // and the directory it points to is unchanged.
+    symlink_at_new_parent: "symlink_at_new_parent" =>
+        both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+    symlink_at_new_parent_with_file_outside: "symlink_at_new_parent_with_file_outside" =>
+        both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+}
+
+/// gitperoxide reports every path that would lose a local change, in the order git checks them,
+/// with the path in the way where that is a parent of the path of the target.
+#[test]
+fn all_local_changes_are_reported_in_order() {
+    let all = |id: &str| -> Vec<(Refusal, String)> {
+        let repo = local_changes::scenario(id).build(Format::Sha1);
+        match Gitperoxide.checkout_tree(&repo.path, &repo.target_commit, Mode::Safe) {
+            CheckoutResult::LocalChanges(changes) => changes,
+            other => panic!("{id}: unexpected result {other:?}"),
+        }
+    };
+    let changes = |list: &[(Refusal, &str)]| -> Vec<(Refusal, String)> {
+        list.iter()
+            .map(|(refusal, path)| (*refusal, (*path).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        all("10a"),
+        changes(&[
+            (NotUpToDate, "a1"),
+            (NotUpToDate, "a2"),
+            (WouldOverwrite, "b1"),
+            (WouldOverwrite, "b2"),
+            (UntrackedWouldBeOverwritten, "c1"),
+            (UntrackedWouldBeOverwritten, "c2"),
+        ])
+    );
+    assert_eq!(
+        all("order"),
+        changes(&[
+            (UntrackedWouldBeOverwritten, "n.txt"),
+            (UntrackedWouldBeOverwritten, "n"),
+        ])
+    );
+}
+
+/// A kept entry whose file was changed while its metadata stayed the same gets the size zero,
+/// so that the change stays visible after the index is written, as git does.
+#[test]
+fn racily_clean_kept_entries_are_smudged() {
+    for format in Format::ALL {
+        let run = run_scenario(&Gitperoxide, "6h", format, Mode::Safe);
+        assert_eq!(
+            run.result,
+            CheckoutResult::Ok {
+                not_removed: Vec::new()
+            }
+        );
+        assert_eq!(run.smudged, vec!["f".to_owned()], "{format:?}");
+    }
+}
+
+/// Entries marked assume-unchanged are smudged too, as git does.
+#[test]
+fn racily_clean_kept_entries_marked_assume_unchanged_are_smudged() {
+    for format in Format::ALL {
+        for driver in [&GitCli as &dyn Driver, &Gitperoxide] {
+            let run = run_scenario(driver, "6h_assume_unchanged", format, Mode::Safe);
+            assert_eq!(
+                run.smudged,
+                vec!["f".to_owned()],
+                "{format:?} {}",
+                driver.name()
+            );
         }
     }
 }

@@ -5,7 +5,7 @@
 //! removed first, then directories that became empty, then files are written, and the index last.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,13 +13,28 @@ use gix::Progress;
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::index::entry::{Flags, Mode as EntryMode, Stat};
 
-use super::{Error, Mode, Outcome, PathError};
+use super::decision::{self, Current, Decision, Tree, Worktree};
+use super::{Error, LocalChange, Mode, Outcome, PathError};
 
-/// What the current index must look like for the update to go ahead.
+/// How local changes are treated.
 pub(crate) enum Rule {
-    /// A two-way merge from `head`: the index must match `head`. Local changes are refused in
-    /// either `mode`.
-    TwoWayMerge { head: gix::index::State, mode: Mode },
+    /// A two-way merge from `head` (the tree `HEAD` points to, as an index), like
+    /// `git read-tree -m -u`: local changes are kept, or the update is refused if it would lose
+    /// them.
+    TwoWayMerge { head: gix::index::State },
+    /// A reset, like `git read-tree --reset -u`: local changes are discarded. `head` is the tree
+    /// `HEAD` points to; its paths are checked for blocked parents and changes between files and
+    /// directories, as with a two-way merge.
+    Reset { head: gix::index::State },
+}
+
+impl Rule {
+    fn parts(&self) -> (Mode, &gix::index::State) {
+        match self {
+            Rule::TwoWayMerge { head } => (Mode::Safe, head),
+            Rule::Reset { head } => (Mode::Force, head),
+        }
+    }
 }
 
 /// An update of the index and the worktree to `target`.
@@ -49,23 +64,53 @@ pub(crate) fn update(
         rule,
         target,
     } = update;
+    let (mode, head) = rule.parts();
 
     check_repository(repo)?;
-    check_index(&index, "index")?;
-    match &rule {
-        Rule::TwoWayMerge { head, mode } => check_matches_head(&index, head, *mode)?,
+    for (state, what) in [
+        (&index, "index"),
+        (head, "tree of HEAD"),
+        (&target, "target tree"),
+    ] {
+        if state.is_sparse() {
+            return Err(Error::Unsupported(format!("a sparse {what}")));
+        }
     }
-    check_index(&target, "target tree")?;
+    // Like git, refuse an unmerged index before looking at any path.
+    if mode == Mode::Safe && index.entries().iter().any(|entry| entry.stage_raw() != 0) {
+        return Err(Error::Unmerged);
+    }
+    for (state, what) in [
+        (&index, "index"),
+        (head, "tree of HEAD"),
+        (&target, "target tree"),
+    ] {
+        check_entries(state, what)?;
+    }
 
     // The same settings decide how gix-status looks at the worktree.
     let fs = repo
         .filesystem_options()
         .map_err(Error::boxed(Error::Status))?;
-    let plan = Plan::new(&index, &target);
-    check_paths(&index, &target, fs.ignore_case, fs.precompose_unicode)?;
-    let refreshed = check_worktree(repo, &index, should_interrupt)?;
-    check_blocked_paths(workdir, &plan, fs.ignore_case, fs.precompose_unicode)?;
-    check_conversions(repo, &target, &plan)?;
+    let key = |path: &BStr| fs_key(path, fs.ignore_case, fs.precompose_unicode);
+    check_same_names(entry_paths(&target), "the target tree", key)?;
+    check_file_directory_changes([&target, &index, head], key)?;
+
+    let status = worktree_status(repo, &index, should_interrupt)?;
+    let plan = Plan::new(
+        &Paths::new(head, &index, &target),
+        mode,
+        workdir,
+        &status,
+        &index,
+        (fs.ignore_case, fs.precompose_unicode),
+    )?;
+    check_same_names(
+        entry_paths(&plan.result),
+        "the index after the checkout",
+        key,
+    )?;
+    check_conversions(repo, &plan)?;
 
     if should_interrupt.load(Ordering::Relaxed) {
         return Err(Error::Interrupted);
@@ -90,50 +135,289 @@ pub(crate) fn update(
         });
     }
 
-    write_index(repo, lock, &index, target, &written, &refreshed)?;
+    write_index(repo, lock, plan.result, &written)?;
     Ok(outcome)
 }
 
-/// The changes to make, as paths relative to the worktree root.
+fn entry_paths(state: &gix::index::State) -> impl Iterator<Item = &BStr> {
+    state.entries().iter().map(|entry| entry.path(state))
+}
+
+/// The entries of `HEAD`, the index and the target tree, by path.
+struct Paths<'a> {
+    head: HashMap<&'a BStr, Tree>,
+    /// The stage 0 entry of each path, or `None` if the path is unmerged.
+    index: HashMap<&'a BStr, Option<&'a gix::index::Entry>>,
+    target: HashMap<&'a BStr, &'a gix::index::Entry>,
+    /// All paths, in the order of the index.
+    all: BTreeSet<&'a BStr>,
+}
+
+impl<'a> Paths<'a> {
+    fn new(
+        head: &'a gix::index::State,
+        index: &'a gix::index::State,
+        target: &'a gix::index::State,
+    ) -> Paths<'a> {
+        let tree = |entry: &gix::index::Entry| Tree {
+            id: entry.id,
+            mode: entry.mode,
+        };
+        let head: HashMap<_, _> = head
+            .entries()
+            .iter()
+            .map(|entry| (entry.path(head), tree(entry)))
+            .collect();
+        let mut current = HashMap::new();
+        for entry in index.entries() {
+            let stage_0 = (entry.stage_raw() == 0).then_some(entry);
+            current.insert(entry.path(index), stage_0);
+        }
+        let target: HashMap<_, _> = target
+            .entries()
+            .iter()
+            .map(|entry| (entry.path(target), entry))
+            .collect();
+        let all = head
+            .keys()
+            .chain(current.keys())
+            .chain(target.keys())
+            .copied()
+            .collect();
+        Paths {
+            head,
+            index: current,
+            target,
+            all,
+        }
+    }
+
+    fn target(&self, path: &BStr) -> Option<Tree> {
+        self.target.get(path).map(|entry| Tree {
+            id: entry.id,
+            mode: entry.mode,
+        })
+    }
+
+    fn current(&self, path: &BStr) -> Option<Current> {
+        self.index.get(path).map(|entry| Current {
+            entry: entry.map(|entry| Tree {
+                id: entry.id,
+                mode: entry.mode,
+            }),
+            intent_to_add: entry.is_some_and(|entry| entry.flags.contains(Flags::INTENT_TO_ADD)),
+            assume_unchanged: entry.is_some_and(|entry| entry.flags.contains(Flags::ASSUME_VALID)),
+        })
+    }
+}
+
+/// A file to write.
+struct Write {
+    path: BString,
+    id: gix::ObjectId,
+    /// A file or symbolic link that is in the way of a parent directory, to remove first.
+    clear: Option<BString>,
+}
+
+/// The changes to make, as paths relative to the worktree root, and the index to write.
 struct Plan {
-    /// Paths of the current index that the target does not have.
+    /// Paths whose file is removed.
     removals: Vec<BString>,
-    /// Paths of the target that are new or have new content, with their blob, and whether the
-    /// current index has them.
-    writes: Vec<(BString, gix::ObjectId, bool)>,
+    /// Files to write.
+    writes: Vec<Write>,
+    /// The index after the checkout. Entries of written files get their file metadata once they
+    /// are written.
+    result: gix::index::State,
 }
 
 impl Plan {
-    fn new(index: &gix::index::State, target: &gix::index::State) -> Plan {
-        let current: HashMap<&BStr, gix::ObjectId> = index
-            .entries()
-            .iter()
-            .map(|entry| (entry.path(index), entry.id))
-            .collect();
-        let target_paths: HashSet<&BStr> = target
-            .entries()
-            .iter()
-            .map(|entry| entry.path(target))
-            .collect();
-        let removals = index
-            .entries()
-            .iter()
-            .map(|entry| entry.path(index))
-            .filter(|path| !target_paths.contains(path))
-            .map(ToOwned::to_owned)
-            .collect();
-        let writes = target
-            .entries()
-            .iter()
-            .filter_map(|entry| {
-                let path = entry.path(target);
-                match current.get(path) {
-                    Some(id) if *id == entry.id => None,
-                    existing => Some((path.to_owned(), entry.id, existing.is_some())),
+    /// Decide what happens to each path, and refuse with [`Error::Unsupported`] or
+    /// [`Error::LocalChanges`] if any path calls for it.
+    fn new(
+        paths: &Paths<'_>,
+        mode: Mode,
+        workdir: &Path,
+        status: &HashMap<BString, Seen>,
+        index: &gix::index::State,
+        (ignore_case, precompose_unicode): (bool, bool),
+    ) -> Result<Plan, Error> {
+        // Paths of HEAD and the index first, since a new path may take the place of a removed
+        // file whose name differs in case only.
+        let mut decisions: BTreeMap<&BStr, (Decision, Option<BString>)> = BTreeMap::new();
+        let mut new_paths = Vec::new();
+        for &path in &paths.all {
+            let current = paths.current(path);
+            let head = paths.head.get(path).copied();
+            let worktree = match current {
+                Some(Current { entry: None, .. }) => match probe(workdir, path)? {
+                    Probe::Missing => Worktree::Missing,
+                    Probe::File => Worktree::Modified,
+                    _ => Worktree::Blocked,
+                },
+                Some(_) => match status.get(path) {
+                    None | Some(Seen::Fresh(_)) => Worktree::Unchanged,
+                    Some(Seen::Modified { .. } | Seen::IntentToAdd) => Worktree::Modified,
+                    Some(Seen::Removed) => match probe(workdir, path)? {
+                        Probe::Missing => Worktree::Missing,
+                        _ => Worktree::Blocked,
+                    },
+                    Some(Seen::Other) => Worktree::Blocked,
+                },
+                None if head.is_some() => match probe(workdir, path)? {
+                    Probe::Missing => Worktree::Missing,
+                    Probe::File => Worktree::Untracked,
+                    _ => Worktree::Blocked,
+                },
+                None => {
+                    new_paths.push(path);
+                    continue;
                 }
-            })
-            .collect();
-        Plan { removals, writes }
+            };
+            let decision = decision::decide(mode, head, current, worktree, paths.target(path));
+            decisions.insert(path, (decision, None));
+        }
+
+        let removed_by_key: HashMap<BString, &BStr> = if ignore_case {
+            decisions
+                .iter()
+                .filter(|(_, (decision, _))| *decision == Decision::Remove)
+                .map(|(path, _)| (fs_key(path, true, false), *path))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut checked_dirs = HashSet::new();
+        for path in new_paths {
+            let (worktree, blocker) = classify_new_path(
+                workdir,
+                path,
+                &removed_by_key,
+                &mut checked_dirs,
+                ignore_case,
+                precompose_unicode,
+            )?;
+            let decision = decision::decide(mode, None, None, worktree, paths.target(path));
+            decisions.insert(path, (decision, blocker));
+        }
+
+        for (path, (decision, _)) in &decisions {
+            if let Decision::Unsupported(reason) = decision {
+                return Err(Error::Unsupported(unsupported_reason(path, *reason)));
+            }
+        }
+        let mut refused: Vec<LocalChange> = Vec::new();
+        for (path, (decision, blocker)) in &decisions {
+            if let Decision::Refuse(kind) = decision {
+                let change = LocalChange {
+                    path: blocker.clone().unwrap_or_else(|| (*path).to_owned()),
+                    kind: *kind,
+                };
+                if !refused.contains(&change) {
+                    refused.push(change);
+                }
+            }
+        }
+        if !refused.is_empty() {
+            return Err(Error::LocalChanges(refused));
+        }
+
+        let mut result = gix::index::State::new(index.object_hash());
+        let mut removals = Vec::new();
+        let mut writes = Vec::new();
+        for (path, (decision, blocker)) in decisions {
+            let current = paths.index.get(path).copied().flatten();
+            match decision {
+                Decision::Keep => {
+                    if let Some(entry) = current {
+                        let stat = kept_stat(entry, status.get(path));
+                        result.dangerously_push_entry(
+                            stat,
+                            entry.id,
+                            entry.flags,
+                            entry.mode,
+                            path,
+                        );
+                    }
+                }
+                Decision::Write => {
+                    let target = paths.target[path];
+                    // An entry that does not change keeps its flags, such as assume-unchanged.
+                    let flags = match current {
+                        Some(entry)
+                            if paths
+                                .current(path)
+                                .is_some_and(|current| current.entry == paths.target(path))
+                                && !entry.flags.contains(Flags::INTENT_TO_ADD) =>
+                        {
+                            entry.flags
+                        }
+                        _ => target.flags,
+                    };
+                    result.dangerously_push_entry(
+                        Stat::default(),
+                        target.id,
+                        flags,
+                        target.mode,
+                        path,
+                    );
+                    // Only a file or symbolic link at a parent needs clearing first; one at the
+                    // path itself is removed when the file is written.
+                    let clear = blocker.filter(|blocker| blocker.as_bstr() != path);
+                    writes.push(Write {
+                        path: path.to_owned(),
+                        id: target.id,
+                        clear,
+                    });
+                }
+                Decision::Remove => removals.push(path.to_owned()),
+                Decision::Refuse(_) | Decision::Unsupported(_) => {
+                    unreachable!("refused before")
+                }
+            }
+        }
+        result.sort_entries();
+        Ok(Plan {
+            removals,
+            writes,
+            result,
+        })
+    }
+}
+
+/// The file metadata of a kept entry: refreshed if the file is unchanged but the metadata is
+/// outdated, and with the size set to zero ("smudged", as git does) if the file was changed in
+/// a way the metadata does not show, so that `git status` keeps showing the change after the new
+/// index is written. Entries marked assume-unchanged keep outdated metadata, as with git, but
+/// are smudged all the same: git smudges them too, and without it a later checkout would not
+/// see the change once the mark is cleared.
+fn kept_stat(entry: &gix::index::Entry, seen: Option<&Seen>) -> Stat {
+    match seen {
+        Some(Seen::Modified { smudge: true }) => Stat {
+            size: 0,
+            ..entry.stat
+        },
+        Some(Seen::Fresh(stat)) if !entry.flags.contains(Flags::ASSUME_VALID) => *stat,
+        _ => entry.stat,
+    }
+}
+
+fn unsupported_reason(path: &BStr, reason: decision::Unsupported) -> String {
+    use decision::Unsupported as U;
+    match reason {
+        U::Blocked => format!(
+            "'{path}' is blocked in the worktree: something other than a file is at it, or \
+             something other than a directory at one of its parents"
+        ),
+        U::UntrackedDirectory => {
+            format!("'{path}' is a directory in the worktree, where the target tree has a file")
+        }
+        U::IntentToAddWithEmptyHead => format!(
+            "'{path}' is added with intent-to-add, and the tree of HEAD has it as an empty file"
+        ),
+        U::IntentToAddWithEmptyTarget => format!(
+            "'{path}' is added with intent-to-add, and the target tree has it as an empty file"
+        ),
+        U::Unmerged => format!("the unmerged path '{path}'"),
     }
 }
 
@@ -181,27 +465,14 @@ fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
     Ok(())
 }
 
-/// Refuse index states and entries the checkout does not handle. `what` names the index.
-fn check_index(index: &gix::index::State, what: &str) -> Result<(), Error> {
-    if index.is_sparse() {
-        return Err(Error::Unsupported(format!("a sparse {what}")));
-    }
+/// Refuse entries the checkout does not handle. `what` names the index.
+fn check_entries(index: &gix::index::State, what: &str) -> Result<(), Error> {
     for entry in index.entries() {
         let path = entry.path(index);
-        if entry.stage_raw() != 0 {
+        if entry.flags.contains(Flags::SKIP_WORKTREE) {
             return Err(Error::Unsupported(format!(
-                "the unmerged path '{path}' in the {what}"
+                "'{path}' is marked skip-worktree"
             )));
-        }
-        let refused = [
-            (Flags::INTENT_TO_ADD, "is added with intent-to-add"),
-            (Flags::ASSUME_VALID, "is marked assume-unchanged"),
-            (Flags::SKIP_WORKTREE, "is marked skip-worktree"),
-        ];
-        for (flag, reason) in refused {
-            if entry.flags.contains(flag) {
-                return Err(Error::Unsupported(format!("'{path}' {reason}")));
-            }
         }
         if entry.mode != EntryMode::FILE {
             return Err(Error::Unsupported(format!(
@@ -213,79 +484,59 @@ fn check_index(index: &gix::index::State, what: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Refuse an index that differs from `head`, as it has staged changes.
-fn check_matches_head(
-    index: &gix::index::State,
-    head: &gix::index::State,
-    mode: Mode,
+/// Refuse `paths` with two paths that the filesystem would treat as the same path (as `key`
+/// predicts it), or a file and a directory that it would treat as the same. `what` names the
+/// paths.
+fn check_same_names<'a>(
+    paths: impl Iterator<Item = &'a BStr>,
+    what: &str,
+    key: impl Fn(&BStr) -> BString,
 ) -> Result<(), Error> {
-    let entries = |state: &gix::index::State| -> BTreeSet<(BString, gix::ObjectId, u32)> {
-        state
-            .entries()
-            .iter()
-            .map(|entry| (entry.path(state).to_owned(), entry.id, entry.mode.bits()))
-            .collect()
-    };
-    let (index_entries, head_entries) = (entries(index), entries(head));
-    if let Some((path, _, _)) = index_entries.symmetric_difference(&head_entries).next() {
-        return Err(Error::Unsupported(local_changes(path.as_bstr(), mode)));
-    }
-    Ok(())
-}
-
-fn local_changes(path: &BStr, mode: Mode) -> String {
-    let action = match mode {
-        Mode::Safe => "keeping",
-        Mode::Force => "discarding",
-    };
-    format!("'{path}' has local changes; {action} local changes is not supported")
-}
-
-/// Refuse paths of `target` that change between a file and a directory, and paths of `target`
-/// that the filesystem would treat as the same path.
-fn check_paths(
-    index: &gix::index::State,
-    target: &gix::index::State,
-    ignore_case: bool,
-    precompose_unicode: bool,
-) -> Result<(), Error> {
-    let key = |path: &BStr| fs_key(path, ignore_case, precompose_unicode);
-
-    // Every file and directory of the target by the name the filesystem would see.
     let mut names: HashMap<BString, (&BStr, bool)> = HashMap::new();
-    for entry in target.entries() {
-        let path = entry.path(target);
+    for path in paths {
         for (name, is_dir) in path_and_parents(path) {
             match names.insert(key(name), (name, is_dir)) {
                 Some((other, other_is_dir)) if other != name || other_is_dir != is_dir => {
                     return Err(Error::Unsupported(format!(
-                        "the target tree has both '{other}' and '{name}', which are the same path in this worktree"
+                        "{what} has both '{other}' and '{name}', which are the same path in this worktree"
                     )));
                 }
                 _ => {}
             }
         }
     }
+    Ok(())
+}
 
-    // A file of the index where the target has a directory or the other way around, also when
-    // they differ in case only.
-    let mut index_files = HashSet::new();
-    let mut index_dirs = HashSet::new();
-    for entry in index.entries() {
-        for (name, is_dir) in path_and_parents(entry.path(index)) {
-            if is_dir {
-                index_dirs.insert(key(name));
-            } else {
-                index_files.insert(key(name));
+/// Refuse a path that is a file in one of `states` and a directory in another, also when they
+/// differ in a way the filesystem ignores. The name is reported as the first of `states` has it.
+fn check_file_directory_changes(
+    states: [&gix::index::State; 3],
+    key: impl Fn(&BStr) -> BString,
+) -> Result<(), Error> {
+    let mut files = HashSet::new();
+    let mut dirs = HashSet::new();
+    for state in states {
+        for path in entry_paths(state) {
+            for (name, is_dir) in path_and_parents(path) {
+                if is_dir {
+                    dirs.insert(key(name));
+                } else {
+                    files.insert(key(name));
+                }
             }
         }
     }
-    for (name_key, (name, is_dir)) in &names {
-        let other_kind = if *is_dir { &index_files } else { &index_dirs };
-        if other_kind.contains(name_key) {
-            return Err(Error::Unsupported(format!(
-                "'{name}' changes between a file and a directory"
-            )));
+    for state in states {
+        for path in entry_paths(state) {
+            for (name, is_dir) in path_and_parents(path) {
+                let other_kind = if is_dir { &files } else { &dirs };
+                if other_kind.contains(&key(name)) {
+                    return Err(Error::Unsupported(format!(
+                        "'{name}' changes between a file and a directory"
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -345,19 +596,40 @@ fn path_and_parents(path: &BStr) -> impl Iterator<Item = (&BStr, bool)> {
         .chain(std::iter::once((path, false)))
 }
 
-/// Refuse local changes in the worktree. Return the current file metadata of entries whose
-/// recorded metadata is outdated although their content is unchanged.
-fn check_worktree(
+/// What gix-status found for an entry of the index.
+enum Seen {
+    /// The file is unchanged, but its recorded metadata is outdated.
+    Fresh(Stat),
+    /// The file was changed. With `smudge`, the recorded metadata matches the file, and the
+    /// entry is racily clean.
+    Modified { smudge: bool },
+    /// The file is an intent-to-add file.
+    IntentToAdd,
+    /// gix-status reports the file as removed: it may be missing, or blocked by something else.
+    Removed,
+    /// Something other than a regular file is at the path, or the path is unmerged.
+    Other,
+}
+
+/// Compare the index with the worktree. Entries without changes are left out.
+///
+/// gix-status skips entries marked assume-unchanged, so it looks at a copy of the index without
+/// that mark.
+fn worktree_status(
     repo: &gix::Repository,
     index: &gix::index::State,
     should_interrupt: &AtomicBool,
-) -> Result<HashMap<BString, Stat>, Error> {
-    use gix::status::plumbing::index_as_worktree::{EntryStatus, traits::FastEq};
+) -> Result<HashMap<BString, Seen>, Error> {
+    use gix::status::plumbing::index_as_worktree::{Change, EntryStatus, traits::FastEq};
     use gix::status::plumbing::index_as_worktree_with_renames::{Entry, Recorder};
 
+    let mut examined = index.clone();
+    for entry in examined.entries_mut() {
+        entry.flags.remove(Flags::ASSUME_VALID);
+    }
     let mut recorder = Recorder::default();
     repo.index_worktree_status(
-        index,
+        &examined,
         std::iter::empty::<&BStr>(),
         &mut recorder,
         FastEq,
@@ -371,7 +643,7 @@ fn check_worktree(
         return Err(Error::Interrupted);
     }
 
-    let mut refreshed = HashMap::new();
+    let mut seen = HashMap::new();
     for record in recorder.records {
         let Entry::Modification {
             rela_path, status, ..
@@ -379,18 +651,22 @@ fn check_worktree(
         else {
             continue;
         };
-        match status {
-            EntryStatus::NeedsUpdate(stat) => {
-                refreshed.insert(rela_path.to_owned(), stat);
-            }
-            EntryStatus::Conflict { .. } | EntryStatus::Change(_) | EntryStatus::IntentToAdd => {
-                return Err(Error::Unsupported(format!(
-                    "'{rela_path}' was changed in the worktree; local changes are not supported"
-                )));
-            }
-        }
+        let state = match status {
+            EntryStatus::NeedsUpdate(stat) => Seen::Fresh(stat),
+            EntryStatus::Change(Change::Removed) => Seen::Removed,
+            EntryStatus::Change(Change::Modification {
+                set_entry_stat_size_zero,
+                ..
+            }) => Seen::Modified {
+                smudge: set_entry_stat_size_zero,
+            },
+            EntryStatus::IntentToAdd => Seen::IntentToAdd,
+            EntryStatus::Change(Change::Type { .. } | Change::SubmoduleModification(_))
+            | EntryStatus::Conflict { .. } => Seen::Other,
+        };
+        seen.insert(rela_path.to_owned(), state);
     }
-    Ok(refreshed)
+    Ok(seen)
 }
 
 /// Submodules are refused before the worktree is compared, so none is ever asked about.
@@ -409,68 +685,89 @@ impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for NoSub
     }
 }
 
-/// Refuse new paths that something in the worktree occupies, or whose parent directories are
-/// something else than directories.
-///
-/// With `ignore_case`, a new path may name the file of a removed path in the same directory that
-/// differs only in case: that file is removed before the new one is written. A directory of the
-/// new path must exist under the very same name, as git refuses to write into a directory whose
-/// name differs in case when something untracked keeps it from being removed.
-fn check_blocked_paths(
-    workdir: &Path,
-    plan: &Plan,
-    ignore_case: bool,
-    precompose_unicode: bool,
-) -> Result<(), Error> {
-    let mut checked_dirs = HashSet::new();
-    let removed_by_key: HashMap<BString, &BStr> = if ignore_case {
-        plan.removals
-            .iter()
-            .map(|path| (fs_key(path.as_bstr(), true, false), path.as_bstr()))
-            .collect()
-    } else {
-        HashMap::new()
-    };
+/// What `lstat` finds at a path and its parents.
+enum Probe {
+    /// Nothing is at the path; its parents are directories as far as they exist.
+    Missing,
+    /// A regular file is at the path, and its parents are directories.
+    File,
+    /// Something else is at the path, a non-directory at a parent, or `lstat` failed.
+    Other,
+}
 
-    'paths: for (path, _, existing) in &plan.writes {
-        if *existing {
-            continue;
-        }
-        for (name, is_dir) in path_and_parents(path.as_bstr()) {
-            if is_dir && !checked_dirs.insert(name) {
-                continue;
+/// Look at `path` and its parents with `lstat`, from the top, without following symbolic links.
+fn probe(workdir: &Path, path: &BStr) -> Result<Probe, Error> {
+    for (name, is_dir) in path_and_parents(path) {
+        let metadata = match std::fs::symlink_metadata(worktree_path(workdir, name)?) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Probe::Missing),
+            Err(_) => return Ok(Probe::Other),
+        };
+        if is_dir {
+            if !metadata.is_dir() {
+                return Ok(Probe::Other);
             }
-            let metadata = match std::fs::symlink_metadata(worktree_path(workdir, name)?) {
-                Ok(metadata) => metadata,
-                Err(err) if is_absent(&err) => continue 'paths,
-                Err(err) => return Err(Error::Worktree(err)),
-            };
-            if is_dir {
-                if metadata.is_dir() {
-                    if ignore_case && !has_exact_name(workdir, name, precompose_unicode)? {
-                        return Err(Error::Unsupported(format!(
-                            "the directory '{name}' of '{path}' exists in the worktree in another case"
-                        )));
-                    }
-                    continue;
-                }
-                return Err(Error::Unsupported(format!(
-                    "'{name}' in the worktree is not a directory, but the target tree has '{path}'"
-                )));
-            }
-            let renamed = removed_by_key
-                .get(&fs_key(name, true, false))
-                .map(|removed| same_file(workdir, removed, &metadata))
-                .transpose()?
-                .unwrap_or(false);
-            if !renamed {
-                return Err(Error::Unsupported(format!(
-                    "'{name}' exists in the worktree but is not tracked"
-                )));
-            }
+        } else if metadata.is_file() {
+            return Ok(Probe::File);
+        } else {
+            return Ok(Probe::Other);
         }
     }
-    Ok(())
+    Ok(Probe::Other)
+}
+
+/// The worktree state of a path that only the target tree has, and the path of the file or
+/// symbolic link in its way, if any.
+///
+/// With `ignore_case`, the path may name the file of a removed path that differs only in case:
+/// that file is removed before the new one is written. A directory of the new path must exist
+/// under the very same name, as git refuses to write into a directory whose name differs in case
+/// when something untracked keeps it from being removed.
+fn classify_new_path(
+    workdir: &Path,
+    path: &BStr,
+    removed_by_key: &HashMap<BString, &BStr>,
+    checked_dirs: &mut HashSet<BString>,
+    ignore_case: bool,
+    precompose_unicode: bool,
+) -> Result<(Worktree, Option<BString>), Error> {
+    for (name, is_dir) in path_and_parents(path) {
+        if is_dir && checked_dirs.contains(name) {
+            continue;
+        }
+        let metadata = match std::fs::symlink_metadata(worktree_path(workdir, name)?) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Worktree::Missing, None));
+            }
+            Err(err) => return Err(Error::Worktree(err)),
+        };
+        if is_dir {
+            if !metadata.is_dir() {
+                return Ok((Worktree::Untracked, Some(name.to_owned())));
+            }
+            if ignore_case && !has_exact_name(workdir, name, precompose_unicode)? {
+                return Err(Error::Unsupported(format!(
+                    "the directory '{name}' of '{path}' exists in the worktree in another case"
+                )));
+            }
+            checked_dirs.insert(name.to_owned());
+            continue;
+        }
+        if metadata.is_dir() {
+            return Ok((Worktree::Blocked, None));
+        }
+        let renamed = removed_by_key
+            .get(&fs_key(name, true, false))
+            .map(|removed| same_file(workdir, removed, &metadata))
+            .transpose()?
+            .unwrap_or(false);
+        if renamed {
+            return Ok((Worktree::Missing, None));
+        }
+        return Ok((Worktree::Untracked, Some(name.to_owned())));
+    }
+    Ok((Worktree::Missing, None))
 }
 
 /// Whether the parent directory of `name` has an entry of exactly that name, rather than one that
@@ -516,35 +813,27 @@ fn same_file(workdir: &Path, path: &BStr, metadata: &std::fs::Metadata) -> Resul
 
 /// Refuse writes that would convert the content of a file.
 ///
-/// Attributes come from the target tree, as git reads them from the index it checks out, and from
-/// `.gitattributes` files in the worktree where the target tree has none, as git also reads those.
-/// The worktree still has the `.gitattributes` files that the checkout removes, which git no
-/// longer sees when it writes, so removing one is refused.
-fn check_conversions(
-    repo: &gix::Repository,
-    target: &gix::index::State,
-    plan: &Plan,
-) -> Result<(), Error> {
+/// Attributes come from the index after the checkout, as git reads them from the index it checks
+/// out, and from `.gitattributes` files in the worktree where that index has none, as git also
+/// reads those. The worktree still has the `.gitattributes` files that the checkout removes,
+/// which git no longer sees when it writes, so removing one is refused.
+fn check_conversions(repo: &gix::Repository, plan: &Plan) -> Result<(), Error> {
     use gix::filter::plumbing::pipeline::convert::ToWorktreeOutcome;
     use gix::worktree::stack::state::attributes::Source;
 
     if plan.writes.is_empty() {
         return Ok(());
     }
+    let result = &plan.result;
     // A filesystem that ignores case reads a tracked `.GITATTRIBUTES` as `.gitattributes`, so
     // the worktree may give its content before the checkout; such names are refused, whatever
     // `core.ignoreCase` says.
     let file_name = |path: &BStr| path.rsplit_str("/").next().unwrap_or_default().to_owned();
-    if let Some(path) = target
-        .entries()
-        .iter()
-        .map(|entry| entry.path(target))
-        .chain(plan.removals.iter().map(|path| path.as_bstr()))
-        .find(|path| {
-            let name = file_name(path);
-            name != b".gitattributes".as_slice() && may_be_gitattributes(name.as_bstr())
-        })
-    {
+    let paths = || entry_paths(result).chain(plan.removals.iter().map(|path| path.as_bstr()));
+    if let Some(path) = paths().find(|path| {
+        let name = file_name(path);
+        name != b".gitattributes".as_slice() && may_be_gitattributes(name.as_bstr())
+    }) {
         return Err(Error::Unsupported(format!(
             "'{path}', which a filesystem may store as .gitattributes"
         )));
@@ -553,16 +842,12 @@ fn check_conversions(
     // as one that holds a tracked `.gitattributes` under another name, whatever `core.ignoreCase`
     // and `core.precomposeUnicode` say. Names with characters other than ASCII are assumed to
     // match, as filesystems fold their case and composition in different ways.
-    let attribute_dirs: Vec<&BStr> = target
-        .entries()
-        .iter()
-        .map(|entry| entry.path(target))
-        .chain(plan.removals.iter().map(|path| path.as_bstr()))
+    let attribute_dirs: Vec<&BStr> = paths()
         .filter(|path| file_name(path) == b".gitattributes".as_slice())
         .map(|path| path[..path.len() - b".gitattributes".len()].as_bstr())
         .map(|dir| dir.strip_suffix(b"/").unwrap_or(dir).as_bstr())
         .collect();
-    for (path, _, _) in &plan.writes {
+    for Write { path, .. } in &plan.writes {
         let dirs = path_and_parents(path.as_bstr())
             .filter(|(_, is_dir)| *is_dir)
             .map(|(dir, _)| dir);
@@ -588,19 +873,19 @@ fn check_conversions(
         )));
     }
     let mut attributes = repo
-        .attributes_only(target, Source::IdMappingThenWorktree)
+        .attributes_only(result, Source::IdMappingThenWorktree)
         .map_err(Error::boxed(Error::Attributes))?;
     let mut matches =
         attributes.selected_attribute_matches(["filter", "ident", "working-tree-encoding"]);
     let mut pipeline = gix::filter::Pipeline::new(
         repo,
-        repo.attributes_only(target, Source::IdMappingThenWorktree)
+        repo.attributes_only(result, Source::IdMappingThenWorktree)
             .map_err(Error::boxed(Error::Attributes))?
             .detach(),
     )
     .map_err(Error::boxed(Error::Attributes))?;
 
-    for (path, id, _) in &plan.writes {
+    for Write { path, id, .. } in &plan.writes {
         matches.reset();
         attributes
             .at_entry(path.as_bstr(), Some(EntryMode::FILE))
@@ -631,7 +916,7 @@ fn check_conversions(
     Ok(())
 }
 
-/// Remove the files the target does not have, then the directories that became empty.
+/// Remove the files of removed paths, then the directories that became empty.
 ///
 /// Failures are recorded in `outcome` and do not stop the checkout. Directories that cannot be
 /// removed, because something remains in them or for another reason, are left.
@@ -679,13 +964,13 @@ fn write_files(
 ) -> (HashMap<BString, Stat>, Vec<PathError>) {
     let mut written = HashMap::new();
     let mut failed = Vec::new();
-    for (path, id, existing) in &plan.writes {
-        match write_file(repo, workdir, path.as_bstr(), *id, *existing) {
+    for write in &plan.writes {
+        match write_file(repo, workdir, write) {
             Ok(stat) => {
-                written.insert(path.clone(), stat);
+                written.insert(write.path.clone(), stat);
             }
             Err(error) => failed.push(PathError {
-                path: path.clone(),
+                path: write.path.clone(),
                 error,
             }),
         }
@@ -694,22 +979,23 @@ fn write_files(
     (written, failed)
 }
 
-fn write_file(
-    repo: &gix::Repository,
-    workdir: &Path,
-    path: &BStr,
-    id: gix::ObjectId,
-    existing: bool,
-) -> std::io::Result<Stat> {
-    use std::io::Write;
+fn write_file(repo: &gix::Repository, workdir: &Path, write: &Write) -> std::io::Result<Stat> {
+    use std::io::Write as _;
 
-    let file_path = worktree_path(workdir, path)
-        .map_err(|_| std::io::Error::other("path is not valid on this platform"))?;
-    let blob = repo.find_blob(id).map_err(std::io::Error::other)?;
-    if existing {
-        // Like git, remove the file and create it again rather than writing into it.
-        std::fs::remove_file(&file_path)?;
-    } else if let Some(parent) = file_path.parent() {
+    let invalid = |_| std::io::Error::other("path is not valid on this platform");
+    let file_path = worktree_path(workdir, write.path.as_bstr()).map_err(invalid)?;
+    let blob = repo.find_blob(write.id).map_err(std::io::Error::other)?;
+    // A file or symbolic link in the way is removed itself; symbolic links are not followed.
+    // Several new paths may share it, so it may already have been replaced by the directory.
+    if let Some(clear) = &write.clear {
+        let clear = worktree_path(workdir, clear.as_bstr()).map_err(invalid)?;
+        if !std::fs::symlink_metadata(&clear).is_ok_and(|metadata| metadata.is_dir()) {
+            remove_if_present(&clear)?;
+        }
+    }
+    // Like git, remove an existing file and create it again rather than writing into it.
+    remove_if_present(&file_path)?;
+    if let Some(parent) = file_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let mut file = std::fs::OpenOptions::new()
@@ -722,26 +1008,25 @@ fn write_file(
     Stat::from_fs(&metadata).map_err(std::io::Error::other)
 }
 
-/// Write `target` as the new index into `lock`.
-///
-/// Entries of files that were not written keep the metadata of the current index (or the
-/// `refreshed` metadata, if the worktree comparison found it outdated); written files get the
-/// metadata read after writing them.
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if !is_absent(&err) => Err(err),
+        _ => Ok(()),
+    }
+}
+
+/// Write `result` as the new index into `lock`, with the metadata of the `written` files.
 fn write_index(
     repo: &gix::Repository,
     lock: gix::lock::File,
-    index: &gix::index::State,
-    mut target: gix::index::State,
+    mut result: gix::index::State,
     written: &HashMap<BString, Stat>,
-    refreshed: &HashMap<BString, Stat>,
 ) -> Result<(), Error> {
     use std::io::Write;
 
-    for (entry, path) in target.entries_mut_with_paths() {
+    for (entry, path) in result.entries_mut_with_paths() {
         if let Some(stat) = written.get(path) {
             entry.stat = *stat;
-        } else if let Some(current) = index.entry_by_path(path) {
-            entry.stat = refreshed.get(path).copied().unwrap_or(current.stat);
         }
     }
 
@@ -750,7 +1035,7 @@ fn write_index(
         .boolean("index.skipHash")
         .or_else(|| config.boolean("feature.manyFiles"))
         .unwrap_or(false);
-    let file = gix::index::File::from_state(target, repo.index_path());
+    let file = gix::index::File::from_state(result, repo.index_path());
     let mut out = std::io::BufWriter::new(lock);
     file.write_to(
         &mut out,
