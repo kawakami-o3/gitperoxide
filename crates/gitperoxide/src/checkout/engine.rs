@@ -1143,6 +1143,9 @@ fn check_path_lengths(repo: &gix::Repository, workdir: &Path, plan: &Plan) -> Re
     {
         return Ok(());
     }
+    // Git for Windows works with the long form of the current directory, while the worktree
+    // path may hold 8.3 short names; the longer of the two forms is counted.
+    let long_workdir = std::fs::canonicalize(workdir).map_err(Error::Worktree)?;
     let paths = plan
         .writes
         .iter()
@@ -1151,7 +1154,10 @@ fn check_path_lengths(repo: &gix::Repository, workdir: &Path, plan: &Plan) -> Re
     for path in paths {
         let absolute =
             std::path::absolute(worktree_path(workdir, path)?).map_err(Error::Worktree)?;
-        if too_long_without_long_paths(&absolute.to_string_lossy()) {
+        let long = worktree_path(&long_workdir, path)?;
+        if too_long_without_long_paths(&absolute.to_string_lossy())
+            || too_long_without_long_paths(&long.to_string_lossy())
+        {
             return Err(Error::Unsupported(format!(
                 "the path '{path}', too long for Windows without core.longPaths"
             )));

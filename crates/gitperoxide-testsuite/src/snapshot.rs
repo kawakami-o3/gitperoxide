@@ -147,7 +147,8 @@ fn relative(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// The identity of a file: its inode, device and modification time, in nanoseconds.
+/// The identity of a file: its inode, device and modification time, in nanoseconds. Off Unix
+/// the inode and device are 0, so the modification time alone tells files apart.
 pub type FileIdentity = (u64, u64, i128);
 
 /// The [`FileIdentity`] of every regular file below `root`, `.git` excluded, by path.
