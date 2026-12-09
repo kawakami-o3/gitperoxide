@@ -85,7 +85,7 @@ impl Fixture {
         let script = self.dir.path().join("helper.sh");
         let mut text = format!(
             "#!/bin/sh\necho \"$1\" >> '{}'\ncat > /dev/null\nif [ \"$1\" = get ]; then\n",
-            path(&self.helper_log())
+            git::shell_path(&self.helper_log())
         );
         for line in lines {
             text.push_str(&format!("  echo '{line}'\n"));
@@ -96,7 +96,11 @@ impl Fixture {
         make_executable(&script);
         git::run(
             &self.client,
-            &["config", "credential.helper", path(&script)],
+            &[
+                "config",
+                "credential.helper",
+                &git::credential_helper(&script),
+            ],
         );
     }
 

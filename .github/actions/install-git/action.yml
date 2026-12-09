@@ -1,0 +1,109 @@
+name: Install git
+description: >
+  Install the git release that the test suite compares against, and put it first on PATH.
+  The tests compare gitperoxide with this exact version, so the git of the runner image, whose
+  version changes with the image, is not used.
+
+inputs:
+  cache:
+    description: Restore and save the build from the cache (Linux and macOS).
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    # Linux and macOS: build the release from source, with curl for the HTTP(S) pushes of the
+    # tests. The build leaves out what the tests do not run (translations, Tcl/Tk, Perl and
+    # Python scripts).
+    #
+    # The image is part of the key: an image update may change the libraries git links to.
+    - name: Name the git build
+      if: runner.os != 'Windows'
+      id: key
+      shell: bash
+      run: echo "key=git-$GIT_VERSION-$RUNNER_OS-$RUNNER_ARCH-$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the git build
+      if: runner.os != 'Windows' && inputs.cache == 'true'
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/git-${{ env.GIT_VERSION }}
+        key: ${{ steps.key.outputs.key }}
+
+    - name: Build git
+      if: runner.os != 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" = Linux ]; then
+          sudo apt-get update -q
+          sudo apt-get install -q -y libcurl4-openssl-dev libexpat1-dev zlib1g-dev libssl-dev
+        fi
+        cd "$RUNNER_TEMP"
+        tarball="git-$GIT_VERSION.tar.xz"
+        curl -fsSL -o "$tarball" "https://mirrors.edge.kernel.org/pub/software/scm/git/$tarball"
+        if command -v sha256sum > /dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
+        echo "$GIT_SOURCE_SHA256  $tarball" | $sum -c -
+        tar -xJf "$tarball"
+        make -C "git-$GIT_VERSION" -j"$(getconf _NPROCESSORS_ONLN)" \
+          prefix="$HOME/git-$GIT_VERSION" \
+          NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 \
+          install
+
+    - name: Put git on PATH
+      if: runner.os != 'Windows'
+      shell: bash
+      run: echo "$HOME/git-$GIT_VERSION/bin" >> "$GITHUB_PATH"
+
+    # Windows: the portable release of Git for Windows. Only its `cmd` directory goes first on
+    # PATH; its `usr/bin` goes last, so that its Unix tools do not hide the runner's (such as
+    # `link.exe`) while credential helpers still find its `sh`. The image's own Git is taken
+    # off PATH, so that no `sh` of another version is found.
+    - name: Install Git for Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $archive = Join-Path $env:RUNNER_TEMP 'PortableGit.7z.exe'
+        $target = Join-Path $env:RUNNER_TEMP 'PortableGit'
+        Invoke-WebRequest -Uri $env:GIT_WINDOWS_URL -OutFile $archive
+        $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+        if ($hash -ne $env:GIT_WINDOWS_SHA256) { throw "unexpected SHA-256 $hash" }
+        & $archive -y "-o$target" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "extracting failed with $LASTEXITCODE" }
+        $rest = $env:PATH -split ';' | Where-Object { $_ -and -not $_.StartsWith('C:\Program Files\Git', 'OrdinalIgnoreCase') }
+        $path = @("$target\cmd") + $rest + @("$target\usr\bin")
+        "PATH=$($path -join ';')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+    - name: Check the git version
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        command -v git
+        version=$(git --version)
+        echo "$version"
+        if [ "$version" != "git version $GIT_VERSION" ]; then
+          echo "expected git $GIT_VERSION" >&2
+          exit 1
+        fi
+
+    # `shell: bash` is not used on Windows after this point: with the image's Git off PATH,
+    # `bash` may resolve to the Windows Subsystem for Linux.
+    - name: Check the git version
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        (Get-Command git).Source
+        $version = git --version
+        $version
+        if ($version -ne "git version $env:GIT_VERSION.windows.1") { throw "expected git $env:GIT_VERSION" }
+
+    # Recorded for reading the results: which `sh` a credential helper's command runs in.
+    - name: Show the shell that runs credential helpers
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        "TEMP=$env:TEMP"
+        & (Join-Path $env:RUNNER_TEMP 'PortableGit\bin\sh.exe') -c 'command -v sh'

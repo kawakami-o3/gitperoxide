@@ -27,6 +27,14 @@ To use another rustls crypto provider (such as ring), enable none of these. Inst
 reqwest 0.13 with its `rustls-no-provider` feature and install the provider with
 `install_default()` before pushing.
 
+## Configuration read on Windows
+
+Repositories opened with gix's default options read the system-wide git configuration. On
+Windows, gix finds it by asking the installed git, so on a machine with Git for Windows it reads
+that installation's `etc/gitconfig`, which may set `core.autocrlf=true`; on a machine without
+git it reads none. Checkout refuses with `Error::Unsupported` to write files that line-ending
+conversion would change, so with that setting many checkouts on Windows are refused.
+
 ## Acknowledgements
 
 gitperoxide depends on gitoxide for everything else: repository access, the object database, transports, fetch and more.

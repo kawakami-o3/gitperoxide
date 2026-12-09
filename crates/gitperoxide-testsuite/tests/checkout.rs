@@ -307,6 +307,22 @@ fn files_are_added_modified_and_removed() {
     });
 }
 
+/// A path longer than the 260 characters Windows allows without the long path prefix, which
+/// Git for Windows refuses to write unless `core.longpaths` is set.
+#[test]
+fn paths_longer_than_windows_allows() {
+    let long = [
+        "d".repeat(60),
+        "e".repeat(60),
+        "f".repeat(60),
+        "g".repeat(60),
+        "h".repeat(60),
+    ]
+    .join("/")
+        + "/file";
+    compare_success(|format| Repo::new(format, BASE, &[(File, &long, "long\n")]));
+}
+
 #[test]
 fn checking_out_the_current_tree_writes_nothing() {
     compare_success(|format| Repo::new(format, BASE, BASE));
@@ -1233,9 +1249,10 @@ fn both_refuse(kind: Refusal, path: &str) -> Expect {
 
 /// Tests for scenarios, by id, with the expectation for Safe and for Force.
 macro_rules! scenarios {
-    ($($name:ident: $id:literal => $safe:expr, $force:expr;)*) => {
+    ($($(#[$meta:meta])* $name:ident: $id:literal => $safe:expr, $force:expr;)*) => {
         $(
             #[test]
+            $(#[$meta])*
             fn $name() {
                 local($id, $safe, $force);
             }
@@ -1422,22 +1439,30 @@ scenarios! {
     // Intended differences: tracked paths behind a symbolic link to a directory outside the
     // worktree are not supported. git refuses some of them with Safe and handles them with
     // Force, without changing the directory outside.
+    #[cfg(unix)]
     symlink_parent_target_same: "symlink_parent_target_same" =>
         Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    #[cfg(unix)]
     symlink_parent_target_changes: "symlink_parent_target_changes" =>
         Differ(refusal(NotUpToDate, "d/f"), Unsupported), Differ(Seen::Ok, Unsupported);
+    #[cfg(unix)]
     symlink_parent_target_removes: "symlink_parent_target_removes" =>
         Differ(refusal(NotUpToDate, "d/f"), Unsupported), Differ(Seen::Ok, Unsupported);
+    #[cfg(unix)]
     staged_deletion_symlink_parent_target_removes:
         "staged_deletion_symlink_parent_target_removes" =>
         Differ(refusal(UntrackedWouldBeRemoved, "d"), Unsupported), Differ(Seen::Ok, Unsupported);
+    #[cfg(unix)]
     staged_deletion_symlink_parent_target_same: "staged_deletion_symlink_parent_target_same" =>
         Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    #[cfg(unix)]
     staged_deletion_symlink_parent_target_changes:
         "staged_deletion_symlink_parent_target_changes" =>
         Differ(refusal(WouldOverwrite, "d/f"), Unsupported), Differ(Seen::Ok, Unsupported);
+    #[cfg(unix)]
     unmerged_symlink_parent_target_changes: "unmerged_symlink_parent_target_changes" =>
         Both(Seen::Unmerged), Differ(Seen::Ok, Unsupported);
+    #[cfg(unix)]
     unmerged_symlink_parent_target_removes: "unmerged_symlink_parent_target_removes" =>
         Both(Seen::Unmerged), Differ(Seen::Ok, Unsupported);
 
@@ -1447,14 +1472,18 @@ scenarios! {
     untracked_file_at_parent_of_two_paths: "7h_two_paths" =>
         both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
     // Intended difference: a symbolic link at a tracked path is not supported (checkout 3).
+    #[cfg(unix)]
     symlink_at_tracked_path_target_same: "symlink_at_tracked_path_target_same" =>
         Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    #[cfg(unix)]
     symlink_at_tracked_path_target_changes: "symlink_at_tracked_path_target_changes" =>
         Differ(refusal(NotUpToDate, "f"), Unsupported), Differ(Seen::Ok, Unsupported);
     // An untracked symbolic link at the parent of a new path: Force removes the link itself,
     // and the directory it points to is unchanged.
+    #[cfg(unix)]
     symlink_at_new_parent: "symlink_at_new_parent" =>
         both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+    #[cfg(unix)]
     symlink_at_new_parent_with_file_outside: "symlink_at_new_parent_with_file_outside" =>
         both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
 }

@@ -1,0 +1,41 @@
+name: gix main
+
+# Build and test against the main branch of gitoxide once a week, to learn early about changes
+# that the next gix release will bring. A failure here does not block anything: the result is
+# an input for following that release.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  GIT_VERSION: 2.54.0
+  GIT_SOURCE_SHA256: f689162364c10de79ef89aa8dbf48731eb057e34edbbd20aca510ce0154681a3
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      # No cache: this job builds and runs code from another repository's main branch, which
+      # must not be able to change what the CI workflow restores.
+      - uses: ./.github/actions/install-git
+        with:
+          cache: "false"
+      # A `[patch]` would be ignored, as main carries the next version, which `0.91` does not
+      # accept; the dependencies themselves point to main instead.
+      - name: Depend on gitoxide's main branch
+        run: |
+          set -euo pipefail
+          source='git = "https://github.com/GitoxideLabs/gitoxide", branch = "main"'
+          sed -i \
+            -e "s|^gix = { version = \"[^\"]*\"|gix = { $source|" \
+            -e "s|^gix-pack = { version = \"[^\"]*\"|gix-pack = { $source|" \
+            Cargo.toml
+          grep -E '^gix(-pack)? = ' Cargo.toml
+      - run: cargo test --workspace
