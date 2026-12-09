@@ -38,4 +38,4 @@ jobs:
             -e "s|^gix-pack = { version = \"[^\"]*\"|gix-pack = { $source|" \
             Cargo.toml
           grep -E '^gix(-pack)? = ' Cargo.toml
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast

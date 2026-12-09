@@ -14,6 +14,9 @@ succeeded, `git ls-files -s` afterwards, and the files in the worktree. The test
 scenarios that differ are not exactly the ones below. Everything here was observed in those runs;
 nothing is taken from libgit2's documentation.
 
+The test runs on Linux, macOS and Windows. The tables under "Safe" and "Force" hold on all three,
+except as "Differences that depend on the platform" says.
+
 Scenario ids are the rows of the table the checkout is designed from (`1a` to `12a`) or the names
 in `local_changes.rs`. In every repository, `HEAD` has the file `keep`, which no scenario changes.
 "Target" is the tree checked out.
@@ -51,3 +54,25 @@ in `local_changes.rs`. In every repository, `HEAD` has the file `keep`, which no
 | `assume_unchanged_touched` | As `9b`, with the file only touched. | git refuses. gitperoxide succeeds, as git2 does. | Succeeds and writes the target's file. |
 | `file_at_parent_target_removes` | The directory of a tracked file replaced by an untracked file; the target removes the tracked file. | git succeeds and leaves the untracked file. gitperoxide refuses it as unsupported. | Succeeds and removes the untracked file. |
 | `dir_at_file_target_removes` | A tracked file replaced by a directory with a file in it; the target removes the path. | git succeeds, removes the entry and leaves the directory. gitperoxide refuses it as unsupported. | Succeeds, but leaves the index entry of the removed path. |
+
+## Differences that depend on the platform
+
+- **Filesystems that distinguish case** (Linux here): `git init` sets `core.ignorecase` to false,
+  and git2 differs from git in more scenarios with `force()`. The same differences show on macOS
+  when `core.ignorecase` is set to false, so they follow that setting rather than the platform.
+
+  | Scenario | Local state | git | git2 `force()` |
+  |---|---|---|---|
+  | `order` | An untracked file `n` where the target adds `n/y`, and a staged `n.txt` that the target changes. | Succeeds: the untracked file is replaced by the directory. | Fails: the untracked file `n` stays, and the index has neither `n.txt` nor `n/y`. |
+  | `symlink_parent_target_same`, `symlink_parent_target_changes`, `staged_deletion_symlink_parent_target_same`, `staged_deletion_symlink_parent_target_changes`, `unmerged_symlink_parent_target_changes` | The directory of a tracked file replaced by a symbolic link to a directory outside the worktree. | Succeeds: the link is replaced by a directory with the target's files. | Succeeds, but the link stays and the target's file is not in the worktree. |
+  | `symlink_at_tracked_path_target_same`, `symlink_at_tracked_path_target_changes` | A tracked file replaced by a symbolic link. | Succeeds: the link is replaced by the target's file. | Fails; the link stays. |
+  | `symlink_at_new_parent`, `symlink_at_new_parent_with_file_outside` | An untracked symbolic link where the target adds a file under it. | Succeeds: the link is replaced by a directory with the target's file. | Succeeds, but the link stays and the target's file is not in the worktree. |
+
+  The comparison looks at the worktree only, not at the directory outside it.
+
+- **Windows**: `6b` does not differ: git, too, succeeds and overwrites the edit, as git2 does.
+  The edit shows only in the status change time, which Git for Windows does not use to detect
+  it.
+
+- **Linux**: `staged_file_target_dir` with `safe()` gives git's result, for reasons not
+  established, so the test does not compare that scenario on Linux.

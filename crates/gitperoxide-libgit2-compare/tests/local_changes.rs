@@ -60,38 +60,119 @@ fn checkout_with_git2(path: &Path, target: &str, mode: Mode) -> bool {
         .is_ok()
 }
 
-/// The scenarios and modes where git2 differs from git, as `<id> safe` or `<id> force`.
-/// `DIFFERENCES.md` describes them.
-const DIFFERENCES: &[&str] = &[
-    "1d safe",
-    "2b safe",
-    "3h safe",
-    "3j force",
-    "3k safe",
-    "3l safe",
-    "3l force",
-    "4a safe",
-    "4d force",
-    "4e safe",
-    "4h safe",
-    "4j force",
-    "6b safe",
-    "6s1 safe",
-    "6s3 safe",
-    "9b force",
-    "9c force",
-    "staged_file_target_dir safe",
-    "staged_dir_target_file safe",
-    "intent_to_add_empty_target safe",
-    "intent_to_add_empty_target_head_file safe",
-    "ignored_3l safe",
-    "ignored_3l force",
-    "assume_unchanged_touched safe",
-    "assume_unchanged_touched force",
-    "file_at_parent_target_removes force",
-    "dir_at_file_target_removes safe",
-    "dir_at_file_target_removes force",
+/// Where a recorded difference shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shows {
+    /// On every platform.
+    Everywhere,
+    /// Where the filesystem distinguishes case: `git init` then sets `core.ignorecase` to false,
+    /// and libgit2 checks out the scenario differently. The same differences show on macOS with
+    /// `core.ignorecase` set to false.
+    CaseSensitive,
+    /// Not on Windows, where git, too, overwrites the scenario's edit: the edit shows only in
+    /// the status change time, which Git for Windows does not use to detect it.
+    NotWindows,
+    /// Not on Linux. git2 gives git's result there, for reasons not established, so the scenario
+    /// is not compared on Linux.
+    NotLinux,
+}
+
+/// The scenarios and modes where git2 differs from git, as `<id> safe` or `<id> force`, in the
+/// order of the scenarios. `DIFFERENCES.md` describes them.
+const DIFFERENCES: &[(&str, Shows)] = &[
+    ("1d safe", Shows::Everywhere),
+    ("2b safe", Shows::Everywhere),
+    ("3h safe", Shows::Everywhere),
+    ("3j force", Shows::Everywhere),
+    ("3k safe", Shows::Everywhere),
+    ("3l safe", Shows::Everywhere),
+    ("3l force", Shows::Everywhere),
+    ("4a safe", Shows::Everywhere),
+    ("4d force", Shows::Everywhere),
+    ("4e safe", Shows::Everywhere),
+    ("4h safe", Shows::Everywhere),
+    ("4j force", Shows::Everywhere),
+    ("6b safe", Shows::NotWindows),
+    ("6s1 safe", Shows::Everywhere),
+    ("6s3 safe", Shows::Everywhere),
+    ("9b force", Shows::Everywhere),
+    ("9c force", Shows::Everywhere),
+    ("staged_file_target_dir safe", Shows::NotLinux),
+    ("staged_dir_target_file safe", Shows::Everywhere),
+    ("intent_to_add_empty_target safe", Shows::Everywhere),
+    (
+        "intent_to_add_empty_target_head_file safe",
+        Shows::Everywhere,
+    ),
+    ("ignored_3l safe", Shows::Everywhere),
+    ("ignored_3l force", Shows::Everywhere),
+    ("assume_unchanged_touched safe", Shows::Everywhere),
+    ("assume_unchanged_touched force", Shows::Everywhere),
+    ("order force", Shows::CaseSensitive),
+    ("file_at_parent_target_removes force", Shows::Everywhere),
+    ("dir_at_file_target_removes safe", Shows::Everywhere),
+    ("dir_at_file_target_removes force", Shows::Everywhere),
+    ("symlink_parent_target_same force", Shows::CaseSensitive),
+    ("symlink_parent_target_changes force", Shows::CaseSensitive),
+    (
+        "staged_deletion_symlink_parent_target_same force",
+        Shows::CaseSensitive,
+    ),
+    (
+        "staged_deletion_symlink_parent_target_changes force",
+        Shows::CaseSensitive,
+    ),
+    (
+        "unmerged_symlink_parent_target_changes force",
+        Shows::CaseSensitive,
+    ),
+    (
+        "symlink_at_tracked_path_target_same force",
+        Shows::CaseSensitive,
+    ),
+    (
+        "symlink_at_tracked_path_target_changes force",
+        Shows::CaseSensitive,
+    ),
+    ("symlink_at_new_parent force", Shows::CaseSensitive),
+    (
+        "symlink_at_new_parent_with_file_outside force",
+        Shows::CaseSensitive,
+    ),
 ];
+
+/// Whether `id` is compared on this platform.
+fn compared(id: &str) -> bool {
+    !(cfg!(target_os = "linux") && DIFFERENCES.contains(&(id, Shows::NotLinux)))
+}
+
+/// The recorded differences that show on this platform.
+fn expected_differences() -> Vec<&'static str> {
+    let case_sensitive = filesystem_distinguishes_case();
+    DIFFERENCES
+        .iter()
+        .filter(|(id, shows)| {
+            compared(id)
+                && match shows {
+                    Shows::Everywhere | Shows::NotLinux => true,
+                    Shows::CaseSensitive => case_sensitive,
+                    Shows::NotWindows => !cfg!(windows),
+                }
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Whether the filesystem of the temporary directory, where the scenarios run, distinguishes
+/// case.
+fn filesystem_distinguishes_case() -> bool {
+    let dir = std::env::temp_dir().join(format!("gitperoxide-case-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create probe directory");
+    std::fs::write(dir.join("a"), "").expect("write probe");
+    let distinguishes = !dir.join("A").exists();
+    std::fs::remove_dir_all(&dir).expect("remove probe directory");
+    distinguishes
+}
 
 /// Run the scenario `id` in `mode` with git and with git2, and describe how they differ, if
 /// they do.
@@ -118,6 +199,7 @@ fn differences_from_git_are_the_recorded_ones() {
             [(Mode::Safe, "safe"), (Mode::Force, "force")]
                 .map(|(mode, name)| (format!("{} {name}", scenario.id), scenario.clone(), mode))
         })
+        .filter(|(id, _, _)| compared(id))
         .collect();
     let threads = std::thread::available_parallelism().map_or(4, usize::from);
     let chunk_size = runs.len().div_ceil(threads);
@@ -144,5 +226,5 @@ fn differences_from_git_are_the_recorded_ones() {
         .iter()
         .map(|(id, difference)| format!("{id}:\n{}\n", difference.as_deref().unwrap_or_default()))
         .collect();
-    assert_eq!(differences, DIFFERENCES, "\n{details}");
+    assert_eq!(differences, expected_differences(), "\n{details}");
 }

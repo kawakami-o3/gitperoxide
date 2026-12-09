@@ -71,7 +71,7 @@ jobs:
       # The lint job runs on Linux only; this covers the code for other platforms.
       - if: runner.os == 'Windows'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
 
   # macOS runners use the most of the account's Actions minutes. Pull requests are tested on
   # macOS locally before they are opened, so macOS runs here for main, on request, and for pull
@@ -86,4 +86,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: ./.github/actions/install-git
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
