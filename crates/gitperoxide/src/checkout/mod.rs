@@ -98,8 +98,9 @@
 //! directories that become empty, and new and changed files are written. Files that do not
 //! change are not touched. Finally the index is written: entries that are kept keep their file
 //! metadata and marks (refreshed where the file is unchanged), entries taken from the target
-//! tree get the metadata of the written file (of a symbolic link itself, not of its target). Kept entries keep their mode, also where the file's
-//! executable bit differs with `core.fileMode=false`.
+//! tree get the metadata of the written file (of a symbolic link itself, not of its target).
+//! Kept entries keep their mode, also where the file's executable bit differs with
+//! `core.fileMode=false`.
 //!
 //! The index is written in version 2 (or 3, if an entry needs it) and without extensions, which
 //! git recreates when it needs them.

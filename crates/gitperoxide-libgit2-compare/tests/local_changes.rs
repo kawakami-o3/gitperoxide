@@ -173,6 +173,16 @@ fn expected_differences() -> Vec<&'static str> {
         .iter()
         .map(|scenario| scenario.id)
         .collect();
+    // Every scenario is defined on Unix, so there a recorded difference whose scenario is
+    // missing is a misspelt or outdated record, not one of another platform.
+    #[cfg(unix)]
+    for (run, _) in DIFFERENCES {
+        let (id, _mode) = run.rsplit_once(' ').expect("an id and a mode");
+        assert!(
+            scenarios.contains(&id),
+            "the recorded difference '{run}' names no scenario"
+        );
+    }
     DIFFERENCES
         .iter()
         .filter(|(run, _)| {
