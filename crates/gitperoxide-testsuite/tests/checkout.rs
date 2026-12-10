@@ -811,53 +811,74 @@ fn executable_files_and_links_with_their_settings_on_are_not_supported() {
 }
 
 /// Off Unix, a real symbolic link at a tracked path or in the way of a new path is not
-/// supported, whatever the entry's mode, and the directory it points to is unchanged. Where
-/// symbolic links cannot be created, the scenario is skipped.
+/// supported, whatever the entry's mode, and the directory it points to is unchanged (for the
+/// new path, the regression of gix #2811 on Windows). Where symbolic links cannot be created,
+/// the scenario is skipped.
 #[cfg(windows)]
 #[test]
 fn real_links_in_the_worktree_are_not_supported_on_windows() {
     let config: &[(&str, &str)] = &[("core.symlinks", "false")];
-    let link = |repo: &Repo, path: &str| -> bool {
+    // Replace `path` by a link to the directory `outside` next to the worktree, which holds the
+    // file `f`, and return that directory, or `None` if the link cannot be created.
+    let link = |repo: &Repo, path: &str| -> Option<PathBuf> {
         let outside = repo.path.with_file_name("outside");
         std::fs::create_dir_all(&outside).expect("create the directory outside");
+        std::fs::write(outside.join("f"), "outside\n").expect("write outside");
         let target = repo.path.join(path);
         std::fs::remove_file(&target).ok();
-        std::os::windows::fs::symlink_dir(&outside, &target).is_ok()
+        std::os::windows::fs::symlink_dir(&outside, &target)
+            .ok()
+            .map(|()| outside)
     };
     let probe = Repo::configured(Format::Sha1, config, BASE, BASE);
-    if !link(&probe, "probe") {
+    if link(&probe, "probe").is_none() {
         eprintln!("skipped: symbolic links cannot be created here");
         return;
     }
-    for (head, target, path, reason) in [
+    let cases: [(&[Entry<'_>], &[Entry<'_>], &str, &str); 3] = [
         (
             BASE,
             &[
                 (File, "a", "a changed\n"),
                 (File, "dir/b", "b\n"),
                 (File, "dir/sub/c", "c\n"),
-            ][..],
+            ],
             "a",
             "blocked in the worktree",
         ),
         (
-            &[(File, "a", "a\n"), (Symlink, "l", "a")][..],
-            &[(File, "a", "a changed\n"), (Symlink, "l", "a")][..],
+            &[(File, "a", "a\n"), (Symlink, "l", "a")],
+            &[(File, "a", "a changed\n"), (Symlink, "l", "a")],
             "l",
             "blocked in the worktree",
         ),
         (
             BASE,
-            &[(File, "a", "a\n"), (File, "new", "new\n")][..],
+            &[(File, "a", "a\n"), (File, "new", "new\n")],
             "new",
             "the symbolic link 'new' in the way of 'new'",
         ),
-    ] {
-        unsupported(reason, |format| {
-            let repo = Repo::configured(format, config, head, target);
-            assert!(link(&repo, path), "create link");
-            repo
-        });
+    ];
+    for (head, target, path, reason) in cases {
+        for format in Format::ALL {
+            for mode in Mode::ALL {
+                let repo = Repo::configured(format, config, head, target);
+                let outside = link(&repo, path).expect("create link");
+                let outside_before = snapshot::worktree(&outside);
+                refused(
+                    &repo,
+                    &repo.target_commit,
+                    mode,
+                    false,
+                    |err| matches!(err, checkout::Error::Unsupported(message) if message.contains(reason)),
+                );
+                assert_eq!(
+                    snapshot::worktree(&outside),
+                    outside_before,
+                    "{path} {format:?} {mode:?}: the directory outside the worktree changed"
+                );
+            }
+        }
     }
 }
 
@@ -1791,6 +1812,18 @@ scenarios! {
     executable_bit_removed: "executable_bit_removed" => ok(), ok();
     #[cfg(unix)]
     executable_bit_removed_in_worktree: "executable_bit_removed_in_worktree" => both_refuse(NotUpToDate, "f"), ok();
+    #[cfg(unix)]
+    executable_bit_removed_content_changes: "executable_bit_removed_content_changes" =>
+        ok(), ok();
+    #[cfg(unix)]
+    executable_bit_removed_content_changes_in_worktree:
+        "executable_bit_removed_content_changes_in_worktree" =>
+        both_refuse(NotUpToDate, "f"), ok();
+    #[cfg(unix)]
+    file_to_link_content_changes: "file_to_link_content_changes" => ok(), ok();
+    #[cfg(unix)]
+    file_to_link_content_changes_modified: "file_to_link_content_changes_modified" =>
+        both_refuse(NotUpToDate, "f"), ok();
     #[cfg(unix)]
     executable_bit_added_head_same: "executable_bit_added_head_same" => ok(), ok();
     #[cfg(unix)]

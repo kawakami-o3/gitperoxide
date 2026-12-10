@@ -996,6 +996,15 @@ pub fn all() -> Vec<Scenario> {
         s("executable_bit_removed", &["f A* A A* A*"]),
         s("executable_bit_removed_in_worktree", &["f A* A A* A"]),
         s("executable_bit_added_head_same", &["f A A A A*"]),
+        // The executable bit is removed, or a file becomes a symbolic link, and the content
+        // changes too.
+        s("executable_bit_removed_content_changes", &["f A* C A* A*"]),
+        s(
+            "executable_bit_removed_content_changes_in_worktree",
+            &["f A* C A* A"],
+        ),
+        s("file_to_link_content_changes", &["f A C@ A A"]),
+        s("file_to_link_content_changes_modified", &["f A C@ A B"]),
         s("executable_bit_removed_head_same", &["f A* A* A* A"]),
         // Executable bits of the group and others only: the files are unchanged.
         s("executable_bits_of_others", &["f A C A A", "g A A A A"]).then(|repo| {

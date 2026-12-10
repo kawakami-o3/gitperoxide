@@ -688,7 +688,8 @@ mod tests {
         check(a(), index(a()), Unchanged, a(), Keep, Keep);
     }
 
-    // Changes of the mode only (checkout 3): entries are equal if their ids and modes are.
+    // Changes of the mode only (executable bit, file and symbolic link): entries are equal if
+    // their ids and modes are.
 
     fn with_mode(tree: Option<Tree>, mode: EntryMode) -> Option<Tree> {
         tree.map(|tree| Tree { mode, ..tree })

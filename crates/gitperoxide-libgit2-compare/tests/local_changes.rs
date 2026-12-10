@@ -162,10 +162,23 @@ const DIFFERENCES: &[(&str, Shows)] = &[
 ];
 
 /// The recorded differences that show on this platform.
+///
+/// Scenarios that need what a platform lacks (symbolic links, executable bits) are only defined
+/// where they can run, so differences of scenarios that `local_changes::all()` does not have
+/// here are left out: the scenario list already says where each scenario runs, which a
+/// platform condition here would repeat.
 fn expected_differences() -> Vec<&'static str> {
     let case_sensitive = filesystem_distinguishes_case();
+    let scenarios: Vec<&str> = local_changes::all()
+        .iter()
+        .map(|scenario| scenario.id)
+        .collect();
     DIFFERENCES
         .iter()
+        .filter(|(run, _)| {
+            let (id, _mode) = run.rsplit_once(' ').expect("an id and a mode");
+            scenarios.contains(&id)
+        })
         .filter(|(_, shows)| match shows {
             Shows::Everywhere => true,
             Shows::CaseSensitive => case_sensitive,
