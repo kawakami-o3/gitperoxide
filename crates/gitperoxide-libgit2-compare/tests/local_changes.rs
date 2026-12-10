@@ -139,6 +139,26 @@ const DIFFERENCES: &[(&str, Shows)] = &[
         "symlink_at_new_parent_with_file_outside force",
         Shows::CaseSensitive,
     ),
+    ("symlinks_off_target_changes safe", Shows::Everywhere),
+    ("symlinks_off_link_removed safe", Shows::Everywhere),
+    ("symlinks_off_converted safe", Shows::Everywhere),
+    ("executable_bits_of_others safe", Shows::CaseSensitive),
+    ("executable_bits_of_others force", Shows::CaseSensitive),
+    ("link_target_changes_in_worktree safe", Shows::Everywhere),
+    ("untracked_link_at_new_file force", Shows::CaseSensitive),
+    (
+        "staged_deletion_link_target_removes force",
+        Shows::Everywhere,
+    ),
+    (
+        "staged_deletion_link_target_same force",
+        Shows::CaseSensitive,
+    ),
+    (
+        "staged_deletion_link_target_changes force",
+        Shows::CaseSensitive,
+    ),
+    ("unmerged_link_target_changes force", Shows::CaseSensitive),
 ];
 
 /// The recorded differences that show on this platform.

@@ -32,8 +32,9 @@ pub struct LocalChange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LocalChangeKind {
-    /// The file was changed in the worktree, and the target tree changes or removes it. git:
-    /// "Entry 'P' not uptodate. Cannot merge."
+    /// The file was changed in the worktree (its content, its owner's executable bit, or whether
+    /// it is a symbolic link), and the target tree changes or removes it. git: "Entry 'P' not
+    /// uptodate. Cannot merge."
     NotUpToDate,
     /// The index differs from both `HEAD` and the target tree at the path, which the target tree
     /// changes: the entry was changed, added or removed (a staged deletion). git:
@@ -43,8 +44,9 @@ pub enum LocalChangeKind {
     /// or at a parent directory of such a path. git: "Untracked working tree file 'P' would be
     /// overwritten by merge."
     UntrackedWouldBeOverwritten,
-    /// A file that is not tracked, or ignored, is at a path whose deletion is staged and that the
-    /// target tree also removes. git: "Untracked working tree file 'P' would be removed by merge."
+    /// A file or symbolic link that is not tracked, or ignored, is at a path whose deletion is
+    /// staged and that the target tree also removes. git: "Untracked working tree file 'P' would
+    /// be removed by merge."
     UntrackedWouldBeRemoved,
 }
 
@@ -81,7 +83,8 @@ pub enum Error {
     /// The index is locked: `index.lock` exists, as another process may be updating the index.
     Locked,
     /// The target tree contains a path that must not be written to a worktree, such as `.git`,
-    /// `..`, or a name that a filesystem treats as `.git`.
+    /// `..`, a name that a filesystem treats as `.git`, or a symbolic link named `.gitmodules`
+    /// or a name that a filesystem treats as such.
     InvalidPath(BoxError),
     /// The given object is not a tree, nor a commit or a tag that leads to one.
     NotATree(gix::ObjectId),

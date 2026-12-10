@@ -38,18 +38,20 @@ impl Current {
 /// What is in the worktree at a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Worktree {
-    /// The file has the content of the index entry.
+    /// The file has the content of the index entry, and its kind (with `core.fileMode`, the
+    /// owner's executable bit; with `core.symlinks`, whether it is a symbolic link).
     Unchanged,
-    /// The file differs from the index entry. For an unmerged path: a file is there.
+    /// The file differs from the index entry in content or kind. For an unmerged path: a file
+    /// or, on Unix, a symbolic link is there.
     Modified,
     /// Nothing is at the path, and its parents are directories as far as they exist.
     Missing,
     /// For a path the index does not have: a file or symbolic link is at the path or at one of
     /// its parents.
     Untracked,
-    /// For a path of the index or of `HEAD`: something other than a file is at the path, or
-    /// something other than a directory at one of its parents. For a path of the target tree
-    /// only: a directory is at the path.
+    /// For a path of the index or of `HEAD`: something other than a file or, on Unix, a
+    /// symbolic link is at the path, or something other than a directory at one of its parents.
+    /// For a path of the target tree only: a directory is at the path.
     Blocked,
 }
 
@@ -684,6 +686,41 @@ mod tests {
         check(a(), index(b()), Unchanged, a(), Keep, Write);
         check(a(), index(a()), Unchanged, c(), Write, Write);
         check(a(), index(a()), Unchanged, a(), Keep, Keep);
+    }
+
+    // Changes of the mode only (checkout 3): entries are equal if their ids and modes are.
+
+    fn with_mode(tree: Option<Tree>, mode: EntryMode) -> Option<Tree> {
+        tree.map(|tree| Tree { mode, ..tree })
+    }
+
+    #[test]
+    fn mode_changes_are_changes() {
+        for mode in [EntryMode::FILE_EXECUTABLE, EntryMode::SYMLINK] {
+            let changed = with_mode(a(), mode);
+            check(a(), index(a()), Unchanged, changed, Write, Write);
+            check(
+                a(),
+                index(a()),
+                Modified,
+                changed,
+                Refuse(NotUpToDate),
+                Write,
+            );
+            check(changed, index(changed), Unchanged, a(), Write, Write);
+            // The index already has the target's mode: a staged change that is kept.
+            check(a(), index(changed), Unchanged, changed, Keep, Keep);
+            check(
+                a(),
+                index(changed),
+                Unchanged,
+                c(),
+                Refuse(WouldOverwrite),
+                Write,
+            );
+            // `HEAD` and the target agree: a change of the mode in the worktree is kept.
+            check(changed, index(changed), Modified, changed, Keep, Write);
+        }
     }
 
     // Paths that are blocked in the worktree.

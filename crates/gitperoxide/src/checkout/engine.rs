@@ -80,21 +80,23 @@ pub(crate) fn update(
     if mode == Mode::Safe && index.entries().iter().any(|entry| entry.stage_raw() != 0) {
         return Err(Error::Unmerged);
     }
+    // The same settings decide how gix-status looks at the worktree.
+    let fs = repo
+        .filesystem_options()
+        .map_err(Error::boxed(Error::Status))?;
+    // Unlike `fs`, which falls back to a default, whether `core.symlinks` is set at all.
+    let symlinks_setting = repo.config_snapshot().boolean("core.symlinks");
     for (state, what) in [
         (&index, "index"),
         (head, "tree of HEAD"),
         (&target, "target tree"),
     ] {
-        check_entries(state, what)?;
+        check_entries(state, what, fs.executable_bit, symlinks_setting)?;
     }
-
-    // The same settings decide how gix-status looks at the worktree.
-    let fs = repo
-        .filesystem_options()
-        .map_err(Error::boxed(Error::Status))?;
     let key = |path: &BStr| fs_key(path, fs.ignore_case, fs.precompose_unicode);
     check_same_names(entry_paths(&target), "the target tree", key)?;
     check_file_directory_changes([&target, &index, head], key)?;
+    check_attribute_files(workdir, [&target, &index, head])?;
 
     let status = worktree_status(repo, &index, should_interrupt)?;
     let plan = Plan::new(
@@ -110,7 +112,8 @@ pub(crate) fn update(
         "the index after the checkout",
         key,
     )?;
-    check_conversions(repo, &plan)?;
+    check_written_symlinks(&plan, fs.symlink)?;
+    check_conversions(repo, &plan, fs.symlink)?;
     check_path_lengths(repo, workdir, &plan)?;
 
     if should_interrupt.load(Ordering::Relaxed) {
@@ -125,7 +128,7 @@ pub(crate) fn update(
 
     let mut outcome = Outcome::default();
     remove_files(workdir, &plan, &mut outcome, &mut files);
-    let (written, failed) = write_files(repo, workdir, &plan, &mut files);
+    let (written, failed) = write_files(repo, workdir, &plan, fs.symlink, &mut files);
     outcome.files_written = written.len();
     if !failed.is_empty() {
         // Dropping the lock leaves the index as it was.
@@ -216,6 +219,8 @@ impl<'a> Paths<'a> {
 struct Write {
     path: BString,
     id: gix::ObjectId,
+    /// The mode of the entry, which decides what is created.
+    mode: EntryMode,
     /// A file or symbolic link that is in the way of a parent directory, to remove first.
     clear: Option<BString>,
 }
@@ -249,12 +254,19 @@ impl Plan {
         for &path in &paths.all {
             let current = paths.current(path);
             let head = paths.head.get(path).copied();
-            let worktree = match current {
-                Some(Current { entry: None, .. }) => match probe(workdir, path)? {
-                    Probe::Missing => Worktree::Missing,
-                    Probe::File => Worktree::Modified,
-                    _ => Worktree::Blocked,
-                },
+            // A symbolic link at the path itself counts as a file on Unix only. Elsewhere, it
+            // blocks the path whatever the entry's mode: Windows removes links to files and to
+            // directories in different ways.
+            let at_path = |probe: Probe, present: Worktree| match probe {
+                Probe::Missing => Worktree::Missing,
+                Probe::File => present,
+                Probe::Symlink if cfg!(unix) => present,
+                Probe::Symlink | Probe::Other => Worktree::Blocked,
+            };
+            let mut worktree = match current {
+                Some(Current { entry: None, .. }) => {
+                    at_path(probe(workdir, path)?, Worktree::Modified)
+                }
                 Some(_) => match status.get(path) {
                     None | Some(Seen::Fresh(_)) => Worktree::Unchanged,
                     Some(Seen::Modified { .. } | Seen::IntentToAdd) => Worktree::Modified,
@@ -262,18 +274,26 @@ impl Plan {
                         Probe::Missing => Worktree::Missing,
                         _ => Worktree::Blocked,
                     },
+                    // A file where a symbolic link is expected, or the other way round, is a
+                    // modification if the parents are directories.
+                    Some(Seen::TypeChanged) => match probe(workdir, path)? {
+                        Probe::Missing => Worktree::Blocked,
+                        found => at_path(found, Worktree::Modified),
+                    },
                     Some(Seen::Other) => Worktree::Blocked,
                 },
-                None if head.is_some() => match probe(workdir, path)? {
-                    Probe::Missing => Worktree::Missing,
-                    Probe::File => Worktree::Untracked,
-                    _ => Worktree::Blocked,
-                },
+                None if head.is_some() => at_path(probe(workdir, path)?, Worktree::Untracked),
                 None => {
                     new_paths.push(path);
                     continue;
                 }
             };
+            if !cfg!(unix)
+                && worktree != Worktree::Blocked
+                && matches!(probe(workdir, path)?, Probe::Symlink)
+            {
+                worktree = Worktree::Blocked;
+            }
             let decision = decision::decide(mode, head, current, worktree, paths.target(path));
             decisions.insert(path, (decision, None));
         }
@@ -292,10 +312,10 @@ impl Plan {
             let (worktree, blocker) = classify_new_path(
                 workdir,
                 path,
+                mode,
                 &removed_by_key,
                 &mut checked_dirs,
-                ignore_case,
-                precompose_unicode,
+                (ignore_case, precompose_unicode),
             )?;
             let decision = decision::decide(mode, None, None, worktree, paths.target(path));
             decisions.insert(path, (decision, blocker));
@@ -367,6 +387,7 @@ impl Plan {
                     writes.push(Write {
                         path: path.to_owned(),
                         id: target.id,
+                        mode: target.mode,
                         clear,
                     });
                 }
@@ -466,8 +487,20 @@ fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
     Ok(())
 }
 
-/// Refuse entries the checkout does not handle. `what` names the index.
-fn check_entries(index: &gix::index::State, what: &str) -> Result<(), Error> {
+/// Refuse entries the checkout does not handle. `what` names the index. `executable_bit` is
+/// `core.fileMode` (true if unset), `symlinks_setting` is `core.symlinks` if it is set.
+///
+/// Off Unix, gix reads every file as not executable, and creates a symbolic link in one of two
+/// ways depending on what its target is, so executable files and symbolic links are only
+/// handled where git does not create them either: with `core.fileMode` and `core.symlinks`
+/// false. Without a `core.symlinks` setting, gix takes it as false there, where Git for Windows
+/// may create symbolic links, depending on its environment.
+fn check_entries(
+    index: &gix::index::State,
+    what: &str,
+    executable_bit: bool,
+    symlinks_setting: Option<bool>,
+) -> Result<(), Error> {
     for entry in index.entries() {
         let path = entry.path(index);
         if entry.flags.contains(Flags::SKIP_WORKTREE) {
@@ -475,10 +508,127 @@ fn check_entries(index: &gix::index::State, what: &str) -> Result<(), Error> {
                 "'{path}' is marked skip-worktree"
             )));
         }
-        if entry.mode != EntryMode::FILE {
+        match entry.mode {
+            EntryMode::FILE => {}
+            EntryMode::FILE_EXECUTABLE => {
+                if !cfg!(unix) && executable_bit {
+                    return Err(Error::Unsupported(format!(
+                        "the executable file '{path}' in the {what} with core.fileMode true on \
+                         this platform"
+                    )));
+                }
+            }
+            EntryMode::SYMLINK => {
+                if !cfg!(unix) && symlinks_setting != Some(false) {
+                    let setting = match symlinks_setting {
+                        Some(_) => "with core.symlinks true",
+                        None => "without a core.symlinks setting",
+                    };
+                    return Err(Error::Unsupported(format!(
+                        "the symbolic link '{path}' in the {what} {setting} on this platform"
+                    )));
+                }
+                if !is_plain_link_name(path) {
+                    return Err(Error::Unsupported(format!(
+                        "the symbolic link '{path}' in the {what}, whose name starts with '.' \
+                         or has '~' or characters other than ASCII"
+                    )));
+                }
+            }
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "'{path}' in the {what} has mode {:o}; only regular files (100644), \
+                     executable files (100755) and symbolic links (120000) are supported",
+                    entry.mode.bits()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the last component of the symbolic link `path` is a name that no filesystem can take
+/// for one that git reads from the worktree, such as `.gitattributes`, `.gitignore` or
+/// `.mailmap`: git does not follow symbolic links of those names, and gix may.
+///
+/// Names that start with `.` or have `~` or characters other than ASCII are refused. That covers
+/// the names git checks for, and their variants in case, with the code points HFS+ ignores, and
+/// as NTFS short names, without reproducing git's checks.
+fn is_plain_link_name(path: &BStr) -> bool {
+    let (_, name) = split_parent(path);
+    !name.starts_with(b".") && !name.contains(&b'~') && name.is_ascii()
+}
+
+/// Refuse a `.gitattributes` in the worktree that is a symbolic link, in the root or in a parent
+/// directory of a path of `states`. gix reads attributes through it, git does not, so the two
+/// would differ on whether a file is converted or changed.
+fn check_attribute_files(workdir: &Path, states: [&gix::index::State; 3]) -> Result<(), Error> {
+    let mut dirs: BTreeSet<&BStr> = BTreeSet::new();
+    dirs.insert("".into());
+    for state in states {
+        for path in entry_paths(state) {
+            dirs.extend(
+                path_and_parents(path)
+                    .filter(|(_, is_dir)| *is_dir)
+                    .map(|(dir, _)| dir),
+            );
+        }
+    }
+    for dir in dirs {
+        let name = if dir.is_empty() {
+            BString::from(".gitattributes")
+        } else {
+            let mut name = BString::from(dir);
+            name.extend_from_slice(b"/.gitattributes");
+            name
+        };
+        match std::fs::symlink_metadata(worktree_path(workdir, name.as_bstr())?) {
+            Ok(metadata) if metadata.is_symlink() => {
+                return Err(Error::Unsupported(format!(
+                    "'{name}' in the worktree is a symbolic link, which gix follows to read \
+                     attributes and git does not"
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if is_absent(&err) => {}
+            Err(err) => return Err(Error::Worktree(err)),
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to create a symbolic link at a path that a filesystem may store as the same as a
+/// parent directory of another path of the checkout (as [`may_be_same_dir`] predicts it,
+/// whatever `core.ignoreCase` and `core.precomposeUnicode` say): writing that path would go
+/// through the link, possibly out of the worktree. `symlinks` is `core.symlinks`; without it,
+/// links are written as regular files.
+fn check_written_symlinks(plan: &Plan, symlinks: bool) -> Result<(), Error> {
+    if !symlinks {
+        return Ok(());
+    }
+    let links: Vec<&BStr> = plan
+        .writes
+        .iter()
+        .filter(|write| write.mode == EntryMode::SYMLINK)
+        .map(|write| write.path.as_bstr())
+        .collect();
+    if links.is_empty() {
+        return Ok(());
+    }
+    let dirs: BTreeSet<&BStr> = plan
+        .writes
+        .iter()
+        .map(|write| write.path.as_bstr())
+        .chain(entry_paths(&plan.result))
+        .flat_map(path_and_parents)
+        .filter(|(_, is_dir)| *is_dir)
+        .map(|(dir, _)| dir)
+        .collect();
+    for link in links {
+        if let Some(dir) = dirs.iter().find(|dir| may_be_same_dir(link, dir)) {
             return Err(Error::Unsupported(format!(
-                "'{path}' in the {what} has mode {:o}; only regular files (100644) are supported",
-                entry.mode.bits()
+                "the symbolic link '{link}' and the directory '{dir}', which a filesystem may \
+                 store as the same path"
             )));
         }
     }
@@ -608,7 +758,9 @@ enum Seen {
     IntentToAdd,
     /// gix-status reports the file as removed: it may be missing, or blocked by something else.
     Removed,
-    /// Something other than a regular file is at the path, or the path is unmerged.
+    /// A regular file is where the entry has a symbolic link, or the other way round.
+    TypeChanged,
+    /// The entry is a submodule, or the path is unmerged.
     Other,
 }
 
@@ -662,7 +814,8 @@ fn worktree_status(
                 smudge: set_entry_stat_size_zero,
             },
             EntryStatus::IntentToAdd => Seen::IntentToAdd,
-            EntryStatus::Change(Change::Type { .. } | Change::SubmoduleModification(_))
+            EntryStatus::Change(Change::Type { .. }) => Seen::TypeChanged,
+            EntryStatus::Change(Change::SubmoduleModification(_))
             | EntryStatus::Conflict { .. } => Seen::Other,
         };
         seen.insert(rela_path.to_owned(), state);
@@ -692,6 +845,8 @@ enum Probe {
     Missing,
     /// A regular file is at the path, and its parents are directories.
     File,
+    /// A symbolic link is at the path, and its parents are directories.
+    Symlink,
     /// Something else is at the path, a non-directory at a parent, or `lstat` failed.
     Other,
 }
@@ -710,6 +865,8 @@ fn probe(workdir: &Path, path: &BStr) -> Result<Probe, Error> {
             }
         } else if metadata.is_file() {
             return Ok(Probe::File);
+        } else if metadata.is_symlink() {
+            return Ok(Probe::Symlink);
         } else {
             return Ok(Probe::Other);
         }
@@ -724,13 +881,19 @@ fn probe(workdir: &Path, path: &BStr) -> Result<Probe, Error> {
 /// that file is removed before the new one is written. A directory of the new path must exist
 /// under the very same name, as git refuses to write into a directory whose name differs in case
 /// when something untracked keeps it from being removed.
+///
+/// A symbolic link at a parent that leads to a directory is refused with [`Mode::Force`], which
+/// would replace it by a directory: the attributes of the new path are determined before that,
+/// when gix reads them through the link, where git reads them once the link is gone. Off Unix,
+/// symbolic links at the path or a parent are refused, as Windows removes links to directories
+/// in another way than files.
 fn classify_new_path(
     workdir: &Path,
     path: &BStr,
+    mode: Mode,
     removed_by_key: &HashMap<BString, &BStr>,
     checked_dirs: &mut HashSet<BString>,
-    ignore_case: bool,
-    precompose_unicode: bool,
+    (ignore_case, precompose_unicode): (bool, bool),
 ) -> Result<(Worktree, Option<BString>), Error> {
     for (name, is_dir) in path_and_parents(path) {
         if is_dir && checked_dirs.contains(name) {
@@ -743,8 +906,21 @@ fn classify_new_path(
             }
             Err(err) => return Err(Error::Worktree(err)),
         };
+        if metadata.is_symlink() && !cfg!(unix) {
+            return Err(Error::Unsupported(format!(
+                "the symbolic link '{name}' in the way of '{path}' on this platform"
+            )));
+        }
         if is_dir {
             if !metadata.is_dir() {
+                let link_to_dir = metadata.is_symlink()
+                    && std::fs::metadata(worktree_path(workdir, name)?)
+                        .is_ok_and(|metadata| metadata.is_dir());
+                if mode == Mode::Force && link_to_dir {
+                    return Err(Error::Unsupported(format!(
+                        "the symbolic link '{name}' to a directory, in the way of '{path}'"
+                    )));
+                }
                 return Ok((Worktree::Untracked, Some(name.to_owned())));
             }
             if ignore_case && !has_exact_name(workdir, name, precompose_unicode)? {
@@ -884,14 +1060,35 @@ fn upper_key(name: &BStr, precompose_unicode: bool) -> BString {
 /// out, and from `.gitattributes` files in the worktree where that index has none, as git also
 /// reads those. The worktree still has the `.gitattributes` files that the checkout removes,
 /// which git no longer sees when it writes, so removing one is refused.
-fn check_conversions(repo: &gix::Repository, plan: &Plan) -> Result<(), Error> {
+///
+/// The regular and executable files written are checked. Symbolic links are never converted:
+/// with `symlinks` (`core.symlinks`), they are not checked. Without it, git writes them as
+/// regular files without conversion, but compares those files with the index after converting
+/// them, as gix-status does; every symbolic link of the index after the checkout is checked
+/// then, so that none of them is converted when compared.
+fn check_conversions(repo: &gix::Repository, plan: &Plan, symlinks: bool) -> Result<(), Error> {
     use gix::filter::plumbing::pipeline::convert::ToWorktreeOutcome;
     use gix::worktree::stack::state::attributes::Source;
 
-    if plan.writes.is_empty() {
+    let result = &plan.result;
+    let mut checked: Vec<(&BStr, gix::ObjectId, EntryMode)> = plan
+        .writes
+        .iter()
+        .filter(|write| write.mode != EntryMode::SYMLINK)
+        .map(|write| (write.path.as_bstr(), write.id, write.mode))
+        .collect();
+    if !symlinks {
+        checked.extend(
+            result
+                .entries()
+                .iter()
+                .filter(|entry| entry.mode == EntryMode::SYMLINK)
+                .map(|entry| (entry.path(result), entry.id, entry.mode)),
+        );
+    }
+    if checked.is_empty() {
         return Ok(());
     }
-    let result = &plan.result;
     // A filesystem that ignores case reads a tracked `.GITATTRIBUTES` as `.gitattributes`, so
     // the worktree may give its content before the checkout; such names are refused, whatever
     // `core.ignoreCase` says.
@@ -914,8 +1111,8 @@ fn check_conversions(repo: &gix::Repository, plan: &Plan) -> Result<(), Error> {
         .map(|path| path[..path.len() - b".gitattributes".len()].as_bstr())
         .map(|dir| dir.strip_suffix(b"/").unwrap_or(dir).as_bstr())
         .collect();
-    for Write { path, .. } in &plan.writes {
-        let dirs = path_and_parents(path.as_bstr())
+    for (path, ..) in &checked {
+        let dirs = path_and_parents(path)
             .filter(|(_, is_dir)| *is_dir)
             .map(|(dir, _)| dir);
         for dir in dirs {
@@ -952,10 +1149,10 @@ fn check_conversions(repo: &gix::Repository, plan: &Plan) -> Result<(), Error> {
     )
     .map_err(Error::boxed(Error::Attributes))?;
 
-    for Write { path, id, .. } in &plan.writes {
+    for (path, id, mode) in &checked {
         matches.reset();
         attributes
-            .at_entry(path.as_bstr(), Some(EntryMode::FILE))
+            .at_entry(*path, Some(*mode))
             .map_err(Error::boxed(Error::Attributes))?
             .matching_attributes(&mut matches);
         for found in matches.iter_selected() {
@@ -972,7 +1169,7 @@ fn check_conversions(repo: &gix::Repository, plan: &Plan) -> Result<(), Error> {
 
         let blob = repo.find_blob(*id).map_err(Error::boxed(Error::Objects))?;
         let converted = pipeline
-            .convert_to_worktree(&blob.data, path.as_bstr(), Default::default())
+            .convert_to_worktree(&blob.data, path, Default::default())
             .map_err(Error::boxed(Error::Attributes))?;
         if !matches!(converted, ToWorktreeOutcome::Unchanged(_)) {
             return Err(Error::Unsupported(format!(
@@ -1027,12 +1224,17 @@ fn write_files(
     repo: &gix::Repository,
     workdir: &Path,
     plan: &Plan,
+    symlinks: bool,
     progress: &mut impl gix::Count,
 ) -> (HashMap<BString, Stat>, Vec<PathError>) {
     let mut written = HashMap::new();
     let mut failed = Vec::new();
     for write in &plan.writes {
-        match write_file(repo, workdir, write) {
+        let result = repo
+            .find_blob(write.id)
+            .map_err(std::io::Error::other)
+            .and_then(|blob| write_file(workdir, write, &blob.data, symlinks));
+        match result {
             Ok(stat) => {
                 written.insert(write.path.clone(), stat);
             }
@@ -1046,12 +1248,20 @@ fn write_files(
     (written, failed)
 }
 
-fn write_file(repo: &gix::Repository, workdir: &Path, write: &Write) -> std::io::Result<Stat> {
+/// Write `data` as the file of `write`: a regular file, created with the permissions git gives
+/// it (`0777` for an executable file, `0666` otherwise, both reduced by the umask), or, for a
+/// symbolic link with `symlinks` (`core.symlinks`), a link to `data`. Without `symlinks`, a
+/// symbolic link is written as a regular file with `data`, as git does. Content is never
+/// converted here; conversions are refused before.
+///
+/// Like git, whatever is at the path is removed first, and the file is created anew rather than
+/// changed in place, also when only the mode changes: other hard links to the file keep their
+/// content and permissions. Return the metadata of the file, not following a link.
+fn write_file(workdir: &Path, write: &Write, data: &[u8], symlinks: bool) -> std::io::Result<Stat> {
     use std::io::Write as _;
 
     let invalid = |_| std::io::Error::other("path is not valid on this platform");
     let file_path = worktree_path(workdir, write.path.as_bstr()).map_err(invalid)?;
-    let blob = repo.find_blob(write.id).map_err(std::io::Error::other)?;
     // A file or symbolic link in the way is removed itself; symbolic links are not followed.
     // Several new paths may share it, so it may already have been replaced by the directory.
     if let Some(clear) = &write.clear {
@@ -1060,19 +1270,66 @@ fn write_file(repo: &gix::Repository, workdir: &Path, write: &Write) -> std::io:
             remove_if_present(&clear)?;
         }
     }
-    // Like git, remove an existing file and create it again rather than writing into it.
+    create_parents(workdir, write.path.as_bstr())?;
     remove_if_present(&file_path)?;
-    if let Some(parent) = file_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if write.mode == EntryMode::SYMLINK && symlinks {
+        create_symlink(data, &file_path)?;
+    } else {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(if write.mode == EntryMode::FILE_EXECUTABLE {
+                0o777
+            } else {
+                0o666
+            });
+        }
+        let mut file = options.open(&file_path)?;
+        file.write_all(data)?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&file_path)?;
-    file.write_all(&blob.data)?;
-    drop(file);
     let metadata = gix::index::fs::Metadata::from_path_no_follow(&file_path)?;
     Stat::from_fs(&metadata).map_err(std::io::Error::other)
+}
+
+/// Create the missing parent directories of `path`, one at a time from the top, and fail if one
+/// of them is something other than a directory. Symbolic links are not followed, so that nothing
+/// is written outside the worktree even if the worktree changed since it was checked, as git
+/// checks when it writes.
+fn create_parents(workdir: &Path, path: &BStr) -> std::io::Result<()> {
+    for (dir, _) in path_and_parents(path).filter(|(_, is_dir)| *is_dir) {
+        let dir_path = worktree_path(workdir, dir)
+            .map_err(|_| std::io::Error::other("path is not valid on this platform"))?;
+        match std::fs::symlink_metadata(&dir_path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!("'{dir}' is not a directory"),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&dir_path)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &[u8], link: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), link)
+}
+
+/// Symbolic links are refused before anything is written on this platform.
+#[cfg(not(unix))]
+fn create_symlink(_target: &[u8], _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "gitperoxide does not create symbolic links on this platform",
+    ))
 }
 
 fn remove_if_present(path: &Path) -> std::io::Result<()> {
@@ -1186,6 +1443,47 @@ fn is_absent(err: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A parent directory that was replaced by a symbolic link after the checks is not followed:
+    /// the file is not written, and the directory the link points to is unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn files_are_not_written_through_a_parent_replaced_by_a_symbolic_link() {
+        let root = std::env::temp_dir().join(format!(
+            "gitperoxide-engine-parent-link-{}",
+            std::process::id()
+        ));
+        let (workdir, outside) = (root.join("work"), root.join("outside"));
+        std::fs::create_dir_all(&workdir).expect("create worktree");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(outside.join("f"), "outside\n").expect("write outside");
+        std::os::unix::fs::symlink(&outside, workdir.join("d")).expect("create link");
+
+        for (path, mode) in [
+            ("d/f", EntryMode::FILE),
+            ("d/new/f", EntryMode::FILE_EXECUTABLE),
+            ("d/f", EntryMode::SYMLINK),
+        ] {
+            let write = Write {
+                path: path.into(),
+                id: gix::ObjectId::null(gix::hash::Kind::Sha1),
+                mode,
+                clear: None,
+            };
+            let err = write_file(&workdir, &write, b"inside\n", true).expect_err(path);
+            assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory, "{path}");
+        }
+        let names: Vec<_> = std::fs::read_dir(&outside)
+            .expect("readable")
+            .map(|entry| entry.expect("readable").file_name())
+            .collect();
+        assert_eq!(names, ["f"]);
+        assert_eq!(
+            std::fs::read_to_string(outside.join("f")).expect("readable"),
+            "outside\n"
+        );
+        std::fs::remove_dir_all(&root).expect("remove the temporary directory");
+    }
 
     #[test]
     fn paths_from_the_directory_limit_of_windows_are_too_long() {

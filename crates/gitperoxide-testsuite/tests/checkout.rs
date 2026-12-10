@@ -576,33 +576,287 @@ fn paths_of_the_target_that_the_filesystem_treats_as_one_are_not_supported() {
 }
 
 #[test]
-fn modes_other_than_regular_files_are_not_supported() {
+fn submodules_are_not_supported() {
     let submodule = |format| match format {
         Format::Sha1 => "1".repeat(40),
         Format::Sha256 => "1".repeat(64),
     };
-    for kind in [Executable, Symlink, Submodule] {
-        unsupported("has mode", |format| {
-            let content = match kind {
-                Submodule => submodule(format),
-                _ => "a\n".to_owned(),
-            };
-            Repo::new(
+    unsupported("has mode 160000", |format| {
+        Repo::new(
+            format,
+            BASE,
+            &[(File, "a", "a\n"), (Submodule, "other", &submodule(format))],
+        )
+    });
+    unsupported("has mode 160000", |format| {
+        Repo::new(
+            format,
+            &[(File, "a", "a\n"), (Submodule, "other", &submodule(format))],
+            BASE,
+        )
+    });
+}
+
+/// gix #1783: a delayed process filter lost the executable bit. Filters are not supported, so
+/// such a checkout changes nothing.
+#[cfg(unix)]
+#[test]
+fn executable_files_with_a_filter_are_not_supported() {
+    unsupported("the 'filter' attribute of 'new'", |format| {
+        Repo::new(
+            format,
+            BASE,
+            &[
+                (File, ".gitattributes", "new filter=anything\n"),
+                (File, "a", "a\n"),
+                (Executable, "new", "new\n"),
+            ],
+        )
+    });
+}
+
+/// git does not read these files through a symbolic link, and gix may.
+#[test]
+fn symbolic_links_named_like_files_git_reads_are_not_supported() {
+    for name in [
+        ".gitattributes",
+        ".gitignore",
+        ".mailmap",
+        "sub/.GITIGNORE",
+        "x~1",
+        "\u{e4}",
+    ] {
+        let config: &[(&str, &str)] = if cfg!(unix) {
+            &[]
+        } else {
+            &[("core.symlinks", "false")]
+        };
+        unsupported("whose name starts with '.' or has '~'", |format| {
+            Repo::configured(
                 format,
+                config,
                 BASE,
-                &[(File, "a", "a\n"), (kind, "other", &content)],
+                &[(File, "a", "a\n"), (Symlink, name, "a")],
             )
         });
-        unsupported("has mode", |format| {
-            let content = match kind {
-                Submodule => submodule(format),
-                _ => "a\n".to_owned(),
-            };
-            Repo::new(
+        unsupported("whose name starts with '.' or has '~'", |format| {
+            Repo::configured(
                 format,
-                &[(File, "a", "a\n"), (kind, "other", &content)],
+                config,
+                &[(File, "a", "a\n"), (Symlink, name, "a")],
                 BASE,
             )
+        });
+    }
+}
+
+/// A `.gitattributes` in the worktree that is a symbolic link, which gix would follow, also
+/// where nothing is written to its directory.
+#[cfg(unix)]
+#[test]
+fn gitattributes_links_in_the_worktree_are_not_supported() {
+    for (link, reason) in [
+        (
+            "dir/.gitattributes",
+            "'dir/.gitattributes' in the worktree is a symbolic link",
+        ),
+        (
+            ".gitattributes",
+            "'.gitattributes' in the worktree is a symbolic link",
+        ),
+    ] {
+        unsupported(reason, |format| {
+            let repo = Repo::new(
+                format,
+                BASE,
+                &[
+                    (File, "a", "a\n"),
+                    (File, "dir/b", "b changed\n"),
+                    (File, "dir/sub/c", "c\n"),
+                ],
+            );
+            std::os::unix::fs::symlink("b", repo.path.join(link)).expect("create link");
+            repo
+        });
+    }
+    // Nothing is written to `dir`, or nothing at all.
+    let a_changed: &[Entry<'_>] = &[
+        (File, "a", "a changed\n"),
+        (File, "dir/b", "b\n"),
+        (File, "dir/sub/c", "c\n"),
+    ];
+    for target in [a_changed, BASE] {
+        unsupported(
+            "'dir/.gitattributes' in the worktree is a symbolic link",
+            |format| {
+                let repo = Repo::new(format, BASE, target);
+                std::os::unix::fs::symlink("b", repo.path.join("dir/.gitattributes"))
+                    .expect("create link");
+                repo
+            },
+        );
+    }
+}
+
+/// The target tree has a symbolic link `A` out of the worktree and a file `a/x`. On a
+/// filesystem that ignores case, writing `a/x` after `A` would go through the link, even with
+/// `core.ignoreCase` false. git checks the parents of each file it writes.
+#[cfg(unix)]
+#[test]
+fn links_that_may_be_the_directory_of_another_path_are_not_supported() {
+    for format in Format::ALL {
+        for mode in Mode::ALL {
+            let repo = Repo::configured(
+                format,
+                &[("core.ignoreCase", "false")],
+                &[(File, "keep", "keep\n")],
+                &[
+                    (File, "keep", "keep\n"),
+                    (Symlink, "A", "../outside"),
+                    (File, "a/x", "x\n"),
+                ],
+            );
+            let outside = repo.path.with_file_name("outside");
+            std::fs::create_dir(&outside).expect("create the directory outside");
+            refused(&repo, &repo.target_commit, mode, false, |err| {
+                matches!(err, checkout::Error::Unsupported(message)
+                    if message.contains("the symbolic link 'A' and the directory 'a'"))
+            });
+            assert_eq!(snapshot::worktree(&outside), Vec::new());
+        }
+    }
+}
+
+/// git refuses symbolic links that a filesystem may take for `.gitmodules` ("invalid path")
+/// and writes nothing; so does gitperoxide.
+#[test]
+fn symbolic_links_named_gitmodules_are_refused() {
+    for format in Format::ALL {
+        for mode in Mode::ALL {
+            for (dir, name) in [
+                ("", ".gitmodules"),
+                ("", ".GITMODULES"),
+                ("sub", ".gitmodules"),
+            ] {
+                let setup = || {
+                    let repo = Repo::new(format, BASE, BASE);
+                    let hash = |content: &[u8]| {
+                        git::run_with(&repo.path, &["hash-object", "-w", "--stdin"], content, &[])
+                    };
+                    let mktree = |entries: String| {
+                        git::run_with(&repo.path, &["mktree"], entries.as_bytes(), &[])
+                    };
+                    let link = format!("120000 blob {}\t{name}\n", hash(b"target"));
+                    let a = format!("100644 blob {}\ta\n", hash(b"a\n"));
+                    let tree = if dir.is_empty() {
+                        mktree(format!("{a}{link}"))
+                    } else {
+                        let sub = mktree(link);
+                        mktree(format!("{a}040000 tree {sub}\t{dir}\n"))
+                    };
+                    (repo, tree)
+                };
+                let (repo, tree) = setup();
+                refused(&repo, &tree, mode, false, |err| {
+                    matches!(err, checkout::Error::InvalidPath(_))
+                });
+                let (repo, tree) = setup();
+                let before = Snapshot::take(&repo.path);
+                let result = GitCli.checkout_tree(&repo.path, &tree, mode);
+                assert!(
+                    matches!(&result, CheckoutResult::Error(message) if message.contains("invalid path")),
+                    "{name} {mode:?}: git {result:?}"
+                );
+                assert_eq!(Snapshot::take(&repo.path), before, "{name} {mode:?}: git");
+            }
+        }
+    }
+}
+
+/// Off Unix, executable files and symbolic links are supported only with `core.fileMode` and
+/// `core.symlinks` set to false.
+#[cfg(not(unix))]
+#[test]
+fn executable_files_and_links_with_their_settings_on_are_not_supported() {
+    let cases: [(&[(&str, &str)], EntryKind, &str); 3] = [
+        (
+            &[("core.fileMode", "true")],
+            Executable,
+            "with core.fileMode true",
+        ),
+        (
+            &[("core.symlinks", "true")],
+            Symlink,
+            "with core.symlinks true",
+        ),
+        (&[], Symlink, "without a core.symlinks setting"),
+    ];
+    for (config, kind, reason) in cases {
+        unsupported(reason, |format| {
+            let repo = Repo::configured(format, config, BASE, BASE);
+            if config.is_empty() {
+                // `git init` may have set it.
+                git::output(&repo.path, &["config", "--unset", "core.symlinks"]);
+            }
+            let tree = git::tree(&repo.path, &[(File, "a", "a\n"), (kind, "new", "a")]);
+            let head = repo.git(&["rev-parse", "HEAD"]);
+            let commit = git::commit_tree(&repo.path, &tree, &[&head], "target");
+            Repo {
+                target_commit: commit,
+                target_tree: tree,
+                ..repo
+            }
+        });
+    }
+}
+
+/// Off Unix, a real symbolic link at a tracked path or in the way of a new path is not
+/// supported, whatever the entry's mode, and the directory it points to is unchanged. Where
+/// symbolic links cannot be created, the scenario is skipped.
+#[cfg(windows)]
+#[test]
+fn real_links_in_the_worktree_are_not_supported_on_windows() {
+    let config: &[(&str, &str)] = &[("core.symlinks", "false")];
+    let link = |repo: &Repo, path: &str| -> bool {
+        let outside = repo.path.with_file_name("outside");
+        std::fs::create_dir_all(&outside).expect("create the directory outside");
+        let target = repo.path.join(path);
+        std::fs::remove_file(&target).ok();
+        std::os::windows::fs::symlink_dir(&outside, &target).is_ok()
+    };
+    let probe = Repo::configured(Format::Sha1, config, BASE, BASE);
+    if !link(&probe, "probe") {
+        eprintln!("skipped: symbolic links cannot be created here");
+        return;
+    }
+    for (head, target, path, reason) in [
+        (
+            BASE,
+            &[
+                (File, "a", "a changed\n"),
+                (File, "dir/b", "b\n"),
+                (File, "dir/sub/c", "c\n"),
+            ][..],
+            "a",
+            "blocked in the worktree",
+        ),
+        (
+            &[(File, "a", "a\n"), (Symlink, "l", "a")][..],
+            &[(File, "a", "a changed\n"), (Symlink, "l", "a")][..],
+            "l",
+            "blocked in the worktree",
+        ),
+        (
+            BASE,
+            &[(File, "a", "a\n"), (File, "new", "new\n")][..],
+            "new",
+            "the symbolic link 'new' in the way of 'new'",
+        ),
+    ] {
+        unsupported(reason, |format| {
+            let repo = Repo::configured(format, config, head, target);
+            assert!(link(&repo, path), "create link");
+            repo
         });
     }
 }
@@ -1494,21 +1748,124 @@ scenarios! {
     // Force removes the file once and writes both paths.
     untracked_file_at_parent_of_two_paths: "7h_two_paths" =>
         both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
-    // Intended difference: a symbolic link at a tracked path is not supported (checkout 3).
+    // A symbolic link at a tracked file's path is a modification. Force replaces the link
+    // itself; the directory it points to is unchanged.
     #[cfg(unix)]
-    symlink_at_tracked_path_target_same: "symlink_at_tracked_path_target_same" =>
-        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    symlink_at_tracked_path_target_same: "symlink_at_tracked_path_target_same" => ok(), ok();
     #[cfg(unix)]
     symlink_at_tracked_path_target_changes: "symlink_at_tracked_path_target_changes" =>
-        Differ(refusal(NotUpToDate, "f"), Unsupported), Differ(Seen::Ok, Unsupported);
-    // An untracked symbolic link at the parent of a new path: Force removes the link itself,
-    // and the directory it points to is unchanged.
+        both_refuse(NotUpToDate, "f"), ok();
+    // Intended difference: with Force, an untracked symbolic link to a directory at the parent
+    // of a new path is not supported, since gix would read the new path's attributes through
+    // it; git removes the link itself, and the directory it points to is unchanged.
     #[cfg(unix)]
     symlink_at_new_parent: "symlink_at_new_parent" =>
-        both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+        both_refuse(UntrackedWouldBeOverwritten, "n"), Differ(Seen::Ok, Unsupported);
     #[cfg(unix)]
     symlink_at_new_parent_with_file_outside: "symlink_at_new_parent_with_file_outside" =>
-        both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+        both_refuse(UntrackedWouldBeOverwritten, "n"), Differ(Seen::Ok, Unsupported);
+
+    // Executable files and symbolic links with `core.fileMode` and `core.symlinks` false.
+    filemode_off_new_executable: "filemode_off_new_executable" => ok(), ok();
+    filemode_off_executable_bit_added: "filemode_off_executable_bit_added" => ok(), ok();
+    filemode_off_executable_bit_in_worktree: "filemode_off_executable_bit_in_worktree" =>
+        ok(), ok();
+    filemode_off_kept_entry_keeps_its_mode: "filemode_off_kept_entry_keeps_its_mode" =>
+        ok(), ok();
+    symlinks_off_new_link: "symlinks_off_new_link" => ok(), ok();
+    symlinks_off_target_changes: "symlinks_off_target_changes" => ok(), ok();
+    symlinks_off_target_changes_modified: "symlinks_off_target_changes_modified" => both_refuse(NotUpToDate, "l"), ok();
+    symlinks_off_link_removed: "symlinks_off_link_removed" => ok(), ok();
+    symlinks_off_converted: "symlinks_off_converted" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    symlinks_off_converted_kept: "symlinks_off_converted_kept" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+
+    #[cfg(unix)]
+    new_executable_and_regular_files: "new_executable_and_regular_files" => ok(), ok();
+    #[cfg(unix)]
+    executable_bit_added: "executable_bit_added" => ok(), ok();
+    #[cfg(unix)]
+    executable_bit_added_modified: "executable_bit_added_modified" => both_refuse(NotUpToDate, "f"), ok();
+    #[cfg(unix)]
+    executable_bit_added_in_worktree: "executable_bit_added_in_worktree" => both_refuse(NotUpToDate, "f"), ok();
+    #[cfg(unix)]
+    executable_bit_removed: "executable_bit_removed" => ok(), ok();
+    #[cfg(unix)]
+    executable_bit_removed_in_worktree: "executable_bit_removed_in_worktree" => both_refuse(NotUpToDate, "f"), ok();
+    #[cfg(unix)]
+    executable_bit_added_head_same: "executable_bit_added_head_same" => ok(), ok();
+    #[cfg(unix)]
+    executable_bit_removed_head_same: "executable_bit_removed_head_same" => ok(), ok();
+    #[cfg(unix)]
+    executable_bits_of_others: "executable_bits_of_others" => ok(), ok();
+    #[cfg(unix)]
+    executable_bit_added_hard_link: "executable_bit_added_hard_link" => ok(), ok();
+    #[cfg(unix)]
+    link_added: "link_added" => ok(), ok();
+    #[cfg(unix)]
+    link_target_changes: "link_target_changes" => ok(), ok();
+    #[cfg(unix)]
+    link_target_changes_modified: "link_target_changes_modified" => both_refuse(NotUpToDate, "l"), ok();
+    #[cfg(unix)]
+    link_target_changes_in_worktree: "link_target_changes_in_worktree" => both_refuse(NotUpToDate, "l"), ok();
+    #[cfg(unix)]
+    link_to_file: "link_to_file" => ok(), ok();
+    #[cfg(unix)]
+    link_to_file_replaced_by_file: "link_to_file_replaced_by_file" => both_refuse(NotUpToDate, "l"), ok();
+    #[cfg(unix)]
+    file_to_link: "file_to_link" => ok(), ok();
+    #[cfg(unix)]
+    file_to_link_replaced_by_link: "file_to_link_replaced_by_link" => both_refuse(NotUpToDate, "f"), ok();
+    #[cfg(unix)]
+    link_removed: "link_removed" => ok(), ok();
+    #[cfg(unix)]
+    link_removed_replaced_by_file: "link_removed_replaced_by_file" => both_refuse(NotUpToDate, "l"), ok();
+    #[cfg(unix)]
+    link_head_same_retargeted: "link_head_same_retargeted" => ok(), ok();
+    #[cfg(unix)]
+    link_head_same_replaced_by_file: "link_head_same_replaced_by_file" => ok(), ok();
+    #[cfg(unix)]
+    untracked_link_at_new_link: "untracked_link_at_new_link" => both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+    #[cfg(unix)]
+    untracked_link_at_new_file: "untracked_link_at_new_file" => both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
+    #[cfg(unix)]
+    link_outside_removed: "link_outside_removed" => ok(), ok();
+    #[cfg(unix)]
+    link_outside_to_file: "link_outside_to_file" => ok(), ok();
+    #[cfg(unix)]
+    link_outside_target_changes: "link_outside_target_changes" => ok(), ok();
+    #[cfg(unix)]
+    link_to_outside_file_removed: "link_to_outside_file_removed" => ok(), ok();
+    #[cfg(unix)]
+    link_to_outside_file_to_file: "link_to_outside_file_to_file" => ok(), ok();
+    #[cfg(unix)]
+    link_to_outside_file_target_changes: "link_to_outside_file_target_changes" => ok(), ok();
+    #[cfg(unix)]
+    staged_deletion_link_target_removes: "staged_deletion_link_target_removes" => both_refuse(UntrackedWouldBeRemoved, "s"), ok();
+    #[cfg(unix)]
+    staged_deletion_link_target_same: "staged_deletion_link_target_same" => ok(), ok();
+    #[cfg(unix)]
+    staged_deletion_link_target_changes: "staged_deletion_link_target_changes" => both_refuse(WouldOverwrite, "s"), ok();
+    #[cfg(unix)]
+    unmerged_link_target_changes: "unmerged_link_target_changes" => Both(Seen::Unmerged), ok();
+    #[cfg(unix)]
+    unmerged_link_target_removes: "unmerged_link_target_removes" => Both(Seen::Unmerged), ok();
+    // Intended difference: where the filesystem ignores case, a symbolic link renamed to
+    // another case is not taken for the removed link, unlike a regular file, and Safe refuses
+    // it as in the way; git renames it.
+    #[cfg(unix)]
+    link_renamed_in_case: "link_renamed_in_case" =>
+        if filesystem_ignores_case() {
+            Differ(Seen::Ok, refusal(UntrackedWouldBeOverwritten, "l"))
+        } else {
+            ok()
+        },
+        ok();
+    #[cfg(unix)]
+    symlinks_off_real_link: "symlinks_off_real_link" => ok(), ok();
+    #[cfg(unix)]
+    symlinks_off_real_link_head_same: "symlinks_off_real_link_head_same" => ok(), ok();
+    #[cfg(unix)]
+    symlinks_off_real_link_modified: "symlinks_off_real_link_modified" => both_refuse(NotUpToDate, "l"), ok();
 }
 
 /// gitperoxide reports every path that would lose a local change, in the order git checks them,

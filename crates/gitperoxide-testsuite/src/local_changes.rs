@@ -1,12 +1,16 @@
 //! Checkout scenarios with local changes: the rows of the table of git 2.54's behaviour
 //! (`tasks/2026-12-06-design/twoway-table.md`, ids like `1a` or `6s2`) and further scenarios of
-//! blocked paths, unmerged paths, intent-to-add entries and assume-unchanged entries.
+//! blocked paths, unmerged paths, intent-to-add entries, assume-unchanged entries, executable
+//! files and symbolic links.
 //!
 //! Each scenario builds a repository whose `HEAD` is checked out and whose target commit, a child
 //! of `HEAD`, is on no branch. The index and the worktree then get the scenario's local changes.
-//! Building is deterministic, so that every implementation starts from the same state: after the
-//! local changes, the index is refreshed with `git update-index --refresh`, except in scenarios
-//! whose subject is the file metadata itself, which set modification times explicitly.
+//! Trees and index entries are made from blobs with the mode given, not from the worktree, so
+//! that executable files and symbolic links are recorded as such whatever `core.fileMode` and
+//! `core.symlinks` say. Building is deterministic, so that every implementation starts from the
+//! same state: after the local changes, the index is refreshed with
+//! `git update-index --refresh`, except in scenarios whose subject is the file metadata itself,
+//! which set modification times explicitly.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -29,6 +33,12 @@ pub enum Content {
     Bx,
     /// Empty.
     Empty,
+    /// `../outside\n`: as a symbolic link at the worktree root, it points to the directory
+    /// outside the worktree.
+    Outside,
+    /// `../outside/f\n`: as a symbolic link at the worktree root, it points to the file `f` in
+    /// the directory outside the worktree.
+    OutsideFile,
 }
 
 impl Content {
@@ -41,20 +51,83 @@ impl Content {
             Content::D => "dddd\n",
             Content::Bx => "b\n",
             Content::Empty => "",
+            Content::Outside => "../outside\n",
+            Content::OutsideFile => "../outside/f\n",
         }
     }
 
-    fn parse(token: &str) -> Option<Content> {
-        Some(match token {
-            "-" => return None,
+    fn parse(token: &str) -> Content {
+        match token {
             "A" => Content::A,
             "B" => Content::B,
             "C" => Content::C,
             "D" => Content::D,
             "Bx" => Content::Bx,
             "E" => Content::Empty,
+            "O" => Content::Outside,
+            "Of" => Content::OutsideFile,
             other => panic!("unknown content {other:?}"),
+        }
+    }
+}
+
+/// What kind of file an [`Item`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A regular file (`100644`) with the content.
+    File,
+    /// An executable file (`100755`) with the content.
+    Executable,
+    /// A symbolic link (`120000`) to the content without its trailing newline.
+    Symlink,
+    /// A regular file (`100644`) with the content without its trailing newline: what git writes
+    /// for a symbolic link of that content with `core.symlinks=false`.
+    LinkText,
+}
+
+/// A file of a tree, the index or the worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Item {
+    /// The content.
+    pub content: Content,
+    /// The kind of file.
+    pub kind: Kind,
+}
+
+impl Item {
+    /// Parse a content token with an optional suffix: `*` for an executable file, `@` for a
+    /// symbolic link, `%` for a regular file with the link's content.
+    fn parse(token: &str) -> Option<Item> {
+        if token == "-" {
+            return None;
+        }
+        let (content, kind) = match token.as_bytes().last() {
+            Some(b'*') => (&token[..token.len() - 1], Kind::Executable),
+            Some(b'@') => (&token[..token.len() - 1], Kind::Symlink),
+            Some(b'%') => (&token[..token.len() - 1], Kind::LinkText),
+            _ => (token, Kind::File),
+        };
+        Some(Item {
+            content: Content::parse(content),
+            kind,
         })
+    }
+
+    /// The bytes of the blob, or the target of the symbolic link.
+    pub fn bytes(self) -> &'static str {
+        match self.kind {
+            Kind::File | Kind::Executable => self.content.as_str(),
+            Kind::Symlink | Kind::LinkText => self.content.as_str().trim_end_matches('\n'),
+        }
+    }
+
+    /// The kind of tree entry that records the item.
+    pub fn entry_kind(self) -> EntryKind {
+        match self.kind {
+            Kind::File | Kind::LinkText => EntryKind::File,
+            Kind::Executable => EntryKind::Executable,
+            Kind::Symlink => EntryKind::Symlink,
+        }
     }
 }
 
@@ -62,7 +135,7 @@ impl Content {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Staged {
     Absent,
-    File(Content),
+    Item(Item),
     IntentToAdd,
 }
 
@@ -70,7 +143,7 @@ enum Staged {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Present {
     Absent,
-    File(Content),
+    Item(Item),
     /// A directory with the file `inner`.
     Directory,
 }
@@ -79,16 +152,19 @@ enum Present {
 #[derive(Debug, Clone)]
 struct PathSpec {
     path: &'static str,
-    head: Option<Content>,
-    target: Option<Content>,
+    head: Option<Item>,
+    target: Option<Item>,
     index: Staged,
     worktree: Present,
 }
 
 impl PathSpec {
-    /// Parse `"<path> <HEAD> <target> <index> <worktree>"`, where each state is a content
-    /// (`A`, `B`, `C`, `D`, `Bx`, `E` for empty) or `-` for absent; the index may also be
-    /// `ITA` (intent-to-add) and the worktree `DIR` (a directory).
+    /// Parse `"<path> <HEAD> <target> <index> <worktree>"`, where each state is an item or `-`
+    /// for absent. An item is a content (`A`, `B`, `C`, `D`, `Bx`, `E` for empty, `O` and `Of`
+    /// for paths outside the worktree), followed by `*` for an executable file, `@` for a
+    /// symbolic link to the content without its newline, or `%` for a regular file with that
+    /// link's content. The index may also be `ITA` (intent-to-add) and the worktree `DIR` (a
+    /// directory).
     fn parse(spec: &'static str) -> PathSpec {
         let tokens: Vec<&'static str> = spec.split(' ').collect();
         let [path, head, target, index, worktree] = tokens[..] else {
@@ -96,15 +172,15 @@ impl PathSpec {
         };
         PathSpec {
             path,
-            head: Content::parse(head),
-            target: Content::parse(target),
+            head: Item::parse(head),
+            target: Item::parse(target),
             index: match index {
                 "ITA" => Staged::IntentToAdd,
-                other => Content::parse(other).map_or(Staged::Absent, Staged::File),
+                other => Item::parse(other).map_or(Staged::Absent, Staged::Item),
             },
             worktree: match worktree {
                 "DIR" => Present::Directory,
-                other => Content::parse(other).map_or(Present::Absent, Present::File),
+                other => Item::parse(other).map_or(Present::Absent, Present::Item),
             },
         }
     }
@@ -115,7 +191,7 @@ pub type Hook = fn(&Repo);
 
 /// How a scenario is built.
 #[derive(Debug, Clone)]
-enum Kind {
+enum Build {
     /// `HEAD` has the file `keep` (A) and the paths' `HEAD` contents; the target has `keep` and
     /// the paths' target contents.
     Paths(Vec<PathSpec>),
@@ -134,7 +210,8 @@ enum Kind {
 pub struct Scenario {
     /// The id: the row of the table, or a name for the further scenarios.
     pub id: &'static str,
-    kind: Kind,
+    build: Build,
+    config: &'static [(&'static str, &'static str)],
     hook: Option<Hook>,
     refresh: bool,
 }
@@ -143,7 +220,8 @@ impl Scenario {
     fn paths(id: &'static str, paths: &[&'static str]) -> Scenario {
         Scenario {
             id,
-            kind: Kind::Paths(paths.iter().map(|spec| PathSpec::parse(spec)).collect()),
+            build: Build::Paths(paths.iter().map(|spec| PathSpec::parse(spec)).collect()),
+            config: &[],
             hook: None,
             refresh: true,
         }
@@ -157,11 +235,12 @@ impl Scenario {
     ) -> Scenario {
         Scenario {
             id,
-            kind: Kind::Conflict {
+            build: Build::Conflict {
                 path,
                 others,
                 target,
             },
+            config: &[],
             hook: None,
             refresh: true,
         }
@@ -169,6 +248,12 @@ impl Scenario {
 
     fn then(mut self, hook: Hook) -> Scenario {
         self.hook = Some(hook);
+        self
+    }
+
+    /// Set `config` (key and value pairs) in the repository before anything is checked out.
+    fn with_config(mut self, config: &'static [(&'static str, &'static str)]) -> Scenario {
+        self.config = config;
         self
     }
 
@@ -185,6 +270,9 @@ impl Scenario {
         let outside = dir.path().join("outside");
         std::fs::create_dir(&outside).expect("create the directory outside the worktree");
         git::init(&path, format, false);
+        for (key, value) in self.config {
+            git::run(&path, &["config", key, value]);
+        }
         let mut repo = Repo {
             _dir: dir,
             path,
@@ -192,9 +280,9 @@ impl Scenario {
             target_commit: String::new(),
             target_tree: String::new(),
         };
-        match &self.kind {
-            Kind::Paths(paths) => build_paths(&mut repo, paths),
-            Kind::Conflict {
+        match &self.build {
+            Build::Paths(paths) => build_paths(&mut repo, paths),
+            Build::Conflict {
                 path,
                 others,
                 target,
@@ -235,9 +323,37 @@ impl Repo {
         self.path.join(".git").join("index")
     }
 
-    /// Write `content` to `path` in the worktree, replacing files that are in the way of its
-    /// parent directories.
+    /// Write `content` to the regular file `path` in the worktree, replacing what is at the path
+    /// and files that are in the way of its parent directories. Symbolic links are replaced, not
+    /// followed.
     pub fn write(&self, path: &str, content: &str) {
+        let file = self.clear(path);
+        std::fs::write(file, content).expect("write file");
+    }
+
+    /// Write `item` to `path` in the worktree, like [`Repo::write`].
+    pub fn write_item(&self, path: &str, item: Item) {
+        let file = self.clear(path);
+        match item.kind {
+            Kind::File | Kind::LinkText => {
+                std::fs::write(file, item.bytes()).expect("write file");
+            }
+            Kind::Executable => {
+                std::fs::write(&file, item.bytes()).expect("write file");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                        .expect("make the file executable");
+                }
+            }
+            Kind::Symlink => symlink(item.bytes(), &file),
+        }
+    }
+
+    /// Remove what is at `path` (other than a directory) and files in the way of its parents,
+    /// create the parents, and return the absolute path.
+    fn clear(&self, path: &str) -> PathBuf {
         let file = self.path.join(path);
         let mut parent = PathBuf::new();
         for component in Path::new(path)
@@ -252,7 +368,37 @@ impl Repo {
             }
         }
         std::fs::create_dir_all(file.parent().expect("a parent")).expect("create directories");
-        std::fs::write(file, content).expect("write file");
+        self.remove_file(path);
+        file
+    }
+
+    /// Whether the worktree has exactly `item` at `path`: a symbolic link with its target, or a
+    /// regular file with its content and, on Unix, the owner's executable bit if it is an
+    /// executable file.
+    fn has(&self, path: &str, item: Item) -> bool {
+        let file = self.path.join(path);
+        let Ok(metadata) = std::fs::symlink_metadata(&file) else {
+            return false;
+        };
+        if item.kind == Kind::Symlink {
+            return metadata.is_symlink()
+                && std::fs::read_link(&file)
+                    .is_ok_and(|target| target.as_os_str() == item.bytes());
+        }
+        metadata.is_file()
+            && std::fs::read(&file).is_ok_and(|content| content == item.bytes().as_bytes())
+            && executable(&metadata) == (cfg!(unix) && item.kind == Kind::Executable)
+    }
+
+    /// Whether the parent directory of `path` lists exactly its name.
+    fn has_name(&self, path: &str) -> bool {
+        let path = Path::new(path);
+        let parent = self.path.join(path.parent().expect("a relative path"));
+        std::fs::read_dir(parent).is_ok_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .any(|entry| Some(entry.file_name().as_os_str()) == path.file_name())
+        })
     }
 
     /// Remove the file or symbolic link at `path` in the worktree, if there is one.
@@ -294,64 +440,127 @@ impl Repo {
     }
 }
 
+#[cfg(unix)]
+fn symlink(target: &str, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("create symbolic link");
+}
+
+#[cfg(not(unix))]
+fn symlink(target: &str, link: &Path) {
+    std::os::windows::fs::symlink_file(target, link).expect("create symbolic link");
+}
+
+/// Whether the owner's executable bit is set. Off Unix, files have none.
+fn executable(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o100 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
 fn build_paths(repo: &mut Repo, paths: &[PathSpec]) {
     let keep = PathSpec::parse("keep A A A A");
     let paths: Vec<&PathSpec> = std::iter::once(&keep).chain(paths).collect();
-    for spec in &paths {
-        if let Some(content) = spec.head {
-            repo.write(spec.path, content.as_str());
-        }
-    }
-    repo.git(&["add", "-A"]);
-    repo.git(&["commit", "--quiet", "-m", "head"]);
-    commit_target(
-        repo,
-        paths
-            .iter()
-            .filter_map(|spec| spec.target.map(|content| (spec.path, content)))
-            .collect(),
+    let entries =
+        |items: Vec<(&'static str, Item)>| -> Vec<(EntryKind, &'static str, &'static str)> {
+            items
+                .into_iter()
+                .map(|(path, item)| (item.entry_kind(), path, item.bytes()))
+                .collect()
+        };
+    // HEAD, checked out by git with the scenario's configuration.
+    let head_tree = git::tree(
+        &repo.path,
+        &entries(
+            paths
+                .iter()
+                .filter_map(|spec| spec.head.map(|item| (spec.path, item)))
+                .collect(),
+        ),
     );
+    let head = git::commit_tree(&repo.path, &head_tree, &[], "head");
+    repo.git(&["reset", "--quiet", "--hard", &head]);
+    repo.target_tree = git::tree(
+        &repo.path,
+        &entries(
+            paths
+                .iter()
+                .filter_map(|spec| spec.target.map(|item| (spec.path, item)))
+                .collect(),
+        ),
+    );
+    repo.target_commit = git::commit_tree(&repo.path, &repo.target_tree, &[&head], "target");
 
-    // The index, changing only the paths whose entry differs from HEAD.
+    // The index, changing only the paths whose entry differs from HEAD. A staged entry's file
+    // is written and the index refreshed, so that the entry records the metadata of a file
+    // with its content, as `git add` would.
     for spec in &paths {
         let staged = match (spec.index, spec.head) {
             (Staged::Absent, None) => continue,
-            (Staged::File(content), Some(head)) if content == head => continue,
+            (Staged::Item(item), Some(head)) if item == head => continue,
             (staged, _) => staged,
         };
         match staged {
             Staged::Absent => {
                 repo.git(&["rm", "--cached", "--quiet", "--", spec.path]);
             }
-            Staged::File(content) => {
-                repo.write(spec.path, content.as_str());
-                repo.git(&["add", "--", spec.path]);
+            Staged::Item(item) => {
+                repo.write_item(spec.path, item);
+                let id = git::run_with(
+                    &repo.path,
+                    &["hash-object", "-w", "--no-filters", "--stdin"],
+                    item.bytes().as_bytes(),
+                    &[],
+                );
+                let mode = match item.entry_kind() {
+                    EntryKind::File => "100644",
+                    EntryKind::Executable => "100755",
+                    _ => "120000",
+                };
+                repo.git(&[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("{mode},{id},{}", spec.path),
+                ]);
             }
             Staged::IntentToAdd => {
                 if spec.head.is_some() {
                     repo.git(&["rm", "--cached", "--quiet", "--", spec.path]);
                 }
-                let Present::File(content) = spec.worktree else {
+                let Present::Item(item) = spec.worktree else {
                     panic!("an intent-to-add entry needs a file in the worktree");
                 };
-                repo.write(spec.path, content.as_str());
+                repo.write_item(spec.path, item);
                 repo.git(&["add", "--intent-to-add", "--", spec.path]);
             }
         }
     }
-    // The worktree, writing only the files whose content differs, so that the others keep their
-    // file metadata.
+    refresh(repo);
+    // The worktree, writing only the files that differ, so that the others keep their file
+    // metadata.
     for spec in &paths {
         match spec.worktree {
-            Present::Absent => repo.remove_file(spec.path),
+            // Under its exact name only: a filesystem that ignores case would find another
+            // path of the scenario for it.
+            Present::Absent => {
+                if repo.has_name(spec.path) {
+                    repo.remove_file(spec.path);
+                }
+            }
             Present::Directory => {
                 repo.remove_file(spec.path);
                 repo.write(&format!("{}/inner", spec.path), Content::D.as_str());
             }
-            Present::File(content) => {
-                let current = std::fs::read(repo.path.join(spec.path)).ok();
-                if current.as_deref() != Some(content.as_str().as_bytes()) {
-                    repo.write(spec.path, content.as_str());
+            Present::Item(item) => {
+                if !repo.has(spec.path, item) {
+                    repo.write_item(spec.path, item);
                 }
             }
         }
@@ -381,12 +590,6 @@ fn build_conflict(
     assert!(!merge.status.success(), "the merge conflicts");
     let mut files: Vec<(&str, Content)> = unchanged.map(|file| (file, Content::A)).collect();
     files.extend(target.map(|content| (path, content)));
-    commit_target(repo, files);
-}
-
-/// Commit the target files as a child of `HEAD`, without changing the index, the worktree or any
-/// ref.
-fn commit_target(repo: &mut Repo, files: Vec<(&str, Content)>) {
     let entries: Vec<(EntryKind, &str, &str)> = files
         .iter()
         .map(|(path, content)| (EntryKind::File, *path, content.as_str()))
@@ -752,7 +955,118 @@ pub fn all() -> Vec<Scenario> {
             repo.link_outside("n");
         }),
     ]);
+    // Executable files and symbolic links where `core.fileMode` and `core.symlinks` are false,
+    // as Git for Windows sets them.
+    scenarios.extend([
+        s("filemode_off_new_executable", &["n - A* - -"]).with_config(FILEMODE_OFF),
+        s("filemode_off_executable_bit_added", &["f A A* A A"]).with_config(FILEMODE_OFF),
+        s("filemode_off_executable_bit_in_worktree", &["f A C A A*"]).with_config(FILEMODE_OFF),
+        s(
+            "filemode_off_kept_entry_keeps_its_mode",
+            &["f A* A* A* A", "g A C A A"],
+        )
+        .with_config(FILEMODE_OFF),
+        s("symlinks_off_new_link", &["l - A@ - -"]).with_config(SYMLINKS_OFF),
+        s("symlinks_off_target_changes", &["l A@ B@ A@ A%"]).with_config(SYMLINKS_OFF),
+        s("symlinks_off_target_changes_modified", &["l A@ B@ A@ C%"]).with_config(SYMLINKS_OFF),
+        s("symlinks_off_link_removed", &["l A@ - A@ A%"]).with_config(SYMLINKS_OFF),
+        s("symlinks_off_converted", &["l A@ B@ A@ A%"])
+            .with_config(SYMLINKS_OFF)
+            .then(|repo| repo.write(".gitattributes", "l ident\n")),
+        s(
+            "symlinks_off_converted_kept",
+            &["l A@ A@ A@ A%", "g A C A A"],
+        )
+        .with_config(SYMLINKS_OFF)
+        .then(|repo| repo.write(".gitattributes", "l ident\n")),
+    ]);
+    #[cfg(unix)]
+    scenarios.extend([
+        // New files, also run under a umask of 077 by the test binary `checkout_umask`.
+        s(
+            "new_executable_and_regular_files",
+            &["x - A* - -", "y - B - -"],
+        ),
+        // Changes of the executable bit only, with the same blob.
+        s("executable_bit_added", &["f A A* A A"]),
+        s("executable_bit_added_modified", &["f A A* A B"]),
+        // The worktree file already has the target's mode.
+        s("executable_bit_added_in_worktree", &["f A A* A A*"]),
+        // gix #1784: the bit is removed from an executable file.
+        s("executable_bit_removed", &["f A* A A* A*"]),
+        s("executable_bit_removed_in_worktree", &["f A* A A* A"]),
+        s("executable_bit_added_head_same", &["f A A A A*"]),
+        s("executable_bit_removed_head_same", &["f A* A* A* A"]),
+        // Executable bits of the group and others only: the files are unchanged.
+        s("executable_bits_of_others", &["f A C A A", "g A A A A"]).then(|repo| {
+            use std::os::unix::fs::PermissionsExt;
+            for path in ["f", "g"] {
+                std::fs::set_permissions(
+                    repo.path.join(path),
+                    std::fs::Permissions::from_mode(0o654),
+                )
+                .expect("change the permissions");
+            }
+        }),
+        // A hard link outside the worktree keeps its content and mode.
+        s("executable_bit_added_hard_link", &["f A A* A A"]).then(|repo| {
+            std::fs::hard_link(repo.path.join("f"), repo.outside.join("h"))
+                .expect("create hard link");
+        }),
+        // Symbolic links.
+        s("link_added", &["l - A@ - -"]),
+        s("link_target_changes", &["l A@ B@ A@ A@"]),
+        s("link_target_changes_modified", &["l A@ B@ A@ C@"]),
+        s("link_target_changes_in_worktree", &["l A@ B@ A@ B@"]),
+        s("link_to_file", &["l A@ A A@ A@"]),
+        s("link_to_file_replaced_by_file", &["l A@ A A@ A%"]),
+        s("file_to_link", &["f A A@ A A"]),
+        s("file_to_link_replaced_by_link", &["f A A@ A A@"]),
+        s("link_removed", &["l A@ - A@ A@"]),
+        s("link_removed_replaced_by_file", &["l A@ - A@ A%"]),
+        s("link_head_same_retargeted", &["l A@ A@ A@ B@"]),
+        s("link_head_same_replaced_by_file", &["l A@ A@ A@ A%"]),
+        // Untracked symbolic links at new paths, the second pointing out of the worktree
+        // (gix #2811: the link itself is replaced, its target is unchanged).
+        s("untracked_link_at_new_link", &["n - A@ - A@"]),
+        s("untracked_link_at_new_file", &["n - B - Of@"]).then(file_outside),
+        // Tracked symbolic links out of the worktree, removed, replaced or changed.
+        s("link_outside_removed", &["o O@ - O@ O@"]),
+        s("link_outside_to_file", &["o O@ A O@ O@"]),
+        s("link_outside_target_changes", &["o O@ B@ O@ O@"]),
+        s("link_to_outside_file_removed", &["o Of@ - Of@ Of@"]).then(file_outside),
+        s("link_to_outside_file_to_file", &["o Of@ A Of@ Of@"]).then(file_outside),
+        s("link_to_outside_file_target_changes", &["o Of@ B@ Of@ Of@"]).then(file_outside),
+        // A symbolic link at a path whose deletion is staged.
+        s("staged_deletion_link_target_removes", &["s A - - O@"]),
+        s("staged_deletion_link_target_same", &["s A A - O@"]),
+        s("staged_deletion_link_target_changes", &["s A C - O@"]),
+        // A symbolic link at an unmerged path.
+        Scenario::conflict("unmerged_link_target_changes", "f", &[], Some(Content::D))
+            .then(|repo| repo.link_outside("f")),
+        Scenario::conflict("unmerged_link_target_removes", "f", &[], None)
+            .then(|repo| repo.link_outside("f")),
+        // A symbolic link renamed to a name that differs in case only.
+        s("link_renamed_in_case", &["L A@ - A@ A@", "l - A@ - -"]),
+        // With `core.symlinks=false`, a real symbolic link to the target is unchanged.
+        s("symlinks_off_real_link", &["l A@ B@ A@ A@"]).with_config(SYMLINKS_OFF),
+        s(
+            "symlinks_off_real_link_head_same",
+            &["l A@ A@ A@ A@", "g A C A A"],
+        )
+        .with_config(SYMLINKS_OFF),
+        s("symlinks_off_real_link_modified", &["l A@ B@ A@ C@"]).with_config(SYMLINKS_OFF),
+    ]);
     scenarios
+}
+
+const FILEMODE_OFF: &[(&str, &str)] = &[("core.fileMode", "false")];
+const SYMLINKS_OFF: &[(&str, &str)] = &[("core.symlinks", "false")];
+
+/// Put the file `f` into the directory outside the worktree.
+#[cfg(unix)]
+fn file_outside(repo: &Repo) {
+    std::fs::write(repo.outside.join("f"), "outside\n").expect("write outside");
 }
 
 fn assume_unchanged_f(repo: &Repo) {

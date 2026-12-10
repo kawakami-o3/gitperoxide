@@ -151,11 +151,12 @@ fn relative(root: &Path, path: &Path) -> String {
 /// the inode and device are 0, so the modification time alone tells files apart.
 pub type FileIdentity = (u64, u64, i128);
 
-/// The [`FileIdentity`] of every regular file below `root`, `.git` excluded, by path.
+/// The [`FileIdentity`] of every regular file and symbolic link below `root`, `.git` excluded,
+/// by path. Symbolic links are not followed.
 pub fn file_identities(root: &Path) -> BTreeMap<String, FileIdentity> {
     worktree(root)
         .into_iter()
-        .filter(|item| matches!(item.kind, ItemKind::File { .. }))
+        .filter(|item| matches!(item.kind, ItemKind::File { .. } | ItemKind::Symlink(_)))
         .map(|item| {
             let metadata =
                 std::fs::symlink_metadata(root.join(&item.path)).expect("readable metadata");
@@ -238,14 +239,22 @@ fn read_index(dir: &Path) -> Option<gix::index::File> {
 }
 
 /// Like [`stat_mismatches`], leaving out the entries that need not match their file after a
-/// checkout that keeps local changes: entries whose file is missing or has other content, and
-/// entries added with intent-to-add or marked assume-unchanged.
+/// checkout that keeps local changes: entries whose file is missing or has other content or
+/// another kind (a symbolic link for a file, or a file whose owner's executable bit differs
+/// from the entry's mode), and entries added with intent-to-add or marked assume-unchanged. With
+/// `core.symlinks=false`, a regular file has the content of a symbolic link's entry when it
+/// holds the link's target, as git writes it then.
 pub fn stat_mismatches_of_unchanged_files(dir: &Path) -> Vec<String> {
-    use gix::index::entry::Flags;
+    use gix::index::entry::{Flags, Mode};
 
     let Some(index) = read_index(dir) else {
         return Vec::new();
     };
+    let repo = gix::open_opts(dir, gix::open::Options::isolated()).expect("open repository");
+    let symlinks = repo
+        .filesystem_options()
+        .expect("readable configuration")
+        .symlink;
     let mut mismatches = Vec::new();
     for entry in index.entries() {
         if entry
@@ -256,8 +265,34 @@ pub fn stat_mismatches_of_unchanged_files(dir: &Path) -> Vec<String> {
         }
         let path = entry.path(&index).to_string();
         let file = dir.join(&path);
-        let Ok(content) = std::fs::read(&file) else {
+        let Ok(metadata) = std::fs::symlink_metadata(&file) else {
             continue;
+        };
+        let content = if metadata.is_symlink() {
+            if entry.mode != Mode::SYMLINK {
+                continue;
+            }
+            match std::fs::read_link(&file) {
+                Ok(target) => match gix::path::os_str_into_bstr(target.as_os_str()) {
+                    Ok(target) => target.to_vec(),
+                    Err(_) => continue,
+                },
+                Err(_) => continue,
+            }
+        } else {
+            let kind_differs = match entry.mode {
+                Mode::FILE => owner_executable(&metadata),
+                Mode::FILE_EXECUTABLE => cfg!(unix) && !owner_executable(&metadata),
+                Mode::SYMLINK => symlinks,
+                _ => false,
+            };
+            if !metadata.is_file() || kind_differs {
+                continue;
+            }
+            let Ok(content) = std::fs::read(&file) else {
+                continue;
+            };
+            content
         };
         let id = gix::objs::compute_hash(entry.id.kind(), gix::objs::Kind::Blob, &content)
             .expect("hashing works");
@@ -280,6 +315,20 @@ pub fn stat_mismatches_of_unchanged_files(dir: &Path) -> Vec<String> {
         }
     }
     mismatches
+}
+
+/// Whether the owner's executable bit of the file is set. Off Unix, files have none.
+fn owner_executable(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o100 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
 }
 
 /// The paths of index entries whose recorded size is zero although their blob is not empty: git
