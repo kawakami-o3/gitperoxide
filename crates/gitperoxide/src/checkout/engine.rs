@@ -111,6 +111,7 @@ pub(crate) fn update(
         key,
     )?;
     check_conversions(repo, &plan)?;
+    check_path_lengths(repo, workdir, &plan)?;
 
     if should_interrupt.load(Ordering::Relaxed) {
         return Err(Error::Interrupted);
@@ -759,7 +760,7 @@ fn classify_new_path(
         }
         let renamed = removed_by_key
             .get(&fs_key(name, true, false))
-            .map(|removed| same_file(workdir, removed, &metadata))
+            .map(|removed| same_file(workdir, name, removed, &metadata, precompose_unicode))
             .transpose()?
             .unwrap_or(false);
         if renamed {
@@ -773,26 +774,46 @@ fn classify_new_path(
 /// Whether the parent directory of `name` has an entry of exactly that name, rather than one that
 /// a filesystem ignoring case finds for it.
 fn has_exact_name(workdir: &Path, name: &BStr, precompose_unicode: bool) -> Result<bool, Error> {
-    let (parent, file_name) = match name.rfind_byte(b'/') {
-        Some(end) => (name[..end].as_bstr(), name[end + 1..].as_bstr()),
-        None => ("".into(), name),
-    };
+    let (parent, file_name) = split_parent(name);
     let wanted = fs_key(file_name, false, precompose_unicode);
-    for entry in std::fs::read_dir(worktree_path(workdir, parent)?).map_err(Error::Worktree)? {
-        let entry = entry.map_err(Error::Worktree)?;
-        let entry_name = gix::path::os_str_into_bstr(&entry.file_name())
-            .map(|entry_name| fs_key(entry_name, false, precompose_unicode))
-            .unwrap_or_default();
-        if entry_name == wanted {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(entry_names(workdir, parent)?
+        .iter()
+        .any(|entry_name| fs_key(entry_name.as_bstr(), false, precompose_unicode) == wanted))
 }
 
-/// Whether `metadata` is of the same regular file as the one at `path`.
-fn same_file(workdir: &Path, path: &BStr, metadata: &std::fs::Metadata) -> Result<bool, Error> {
-    let other = match std::fs::symlink_metadata(worktree_path(workdir, path)?) {
+/// The parent directory of `name` and its last component.
+fn split_parent(name: &BStr) -> (&BStr, &BStr) {
+    match name.rfind_byte(b'/') {
+        Some(end) => (name[..end].as_bstr(), name[end + 1..].as_bstr()),
+        None => ("".into(), name),
+    }
+}
+
+/// The names of the entries of the directory `dir` of the worktree. A name that is not valid
+/// Unicode on Windows is left empty, so that it matches nothing.
+fn entry_names(workdir: &Path, dir: &BStr) -> Result<Vec<BString>, Error> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(worktree_path(workdir, dir)?).map_err(Error::Worktree)? {
+        let entry = entry.map_err(Error::Worktree)?;
+        names.push(
+            gix::path::os_str_into_bstr(&entry.file_name())
+                .map(ToOwned::to_owned)
+                .unwrap_or_default(),
+        );
+    }
+    Ok(names)
+}
+
+/// Whether `metadata`, found at the new path `name`, is of the same regular file as the one at
+/// the removed path `removed`, whose name differs only in case.
+fn same_file(
+    workdir: &Path,
+    name: &BStr,
+    removed: &BStr,
+    metadata: &std::fs::Metadata,
+    precompose_unicode: bool,
+) -> Result<bool, Error> {
+    let other = match std::fs::symlink_metadata(worktree_path(workdir, removed)?) {
         Ok(other) => other,
         Err(err) if is_absent(&err) => return Ok(false),
         Err(err) => return Err(Error::Worktree(err)),
@@ -803,11 +824,57 @@ fn same_file(workdir: &Path, path: &BStr, metadata: &std::fs::Metadata) -> Resul
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = (name, precompose_unicode);
         Ok(metadata.dev() == other.dev() && metadata.ino() == other.ino())
     }
+    // The standard library offers no file identity here, so the directory listing decides.
     #[cfg(not(unix))]
     {
-        Ok(true)
+        let (parent, file_name) = split_parent(name);
+        let (removed_parent, removed_file_name) = split_parent(removed);
+        if parent != removed_parent {
+            return Ok(false);
+        }
+        Ok(only_entry_is(
+            &entry_names(workdir, parent)?,
+            file_name,
+            removed_file_name,
+            precompose_unicode,
+        ))
+    }
+}
+
+/// Whether, of the directory entries `entries`, exactly one may be what the filesystem finds
+/// for `name` when it ignores case, and that entry is `removed`.
+///
+/// An entry may be found for `name` when the two are equal under Unicode's lowercase or its
+/// uppercase mapping. The filesystem's folding may differ from both (NTFS compares uppercase
+/// with its own table): taking more names as possibly the same makes the entries count more
+/// than one, and the file is taken as another one, which refuses rather than overwrites. A
+/// directory that distinguishes case lists `name` itself as well, with the same result.
+#[cfg(any(not(unix), test))]
+fn only_entry_is(
+    entries: &[BString],
+    name: &BStr,
+    removed: &BStr,
+    precompose_unicode: bool,
+) -> bool {
+    let key = fs_key(name, true, precompose_unicode);
+    let upper = upper_key(name, precompose_unicode);
+    let mut matching = entries.iter().filter(|entry| {
+        fs_key(entry.as_bstr(), true, precompose_unicode) == key
+            || upper_key(entry.as_bstr(), precompose_unicode) == upper
+    });
+    matches!((matching.next(), matching.next()), (Some(only), None) if only.as_bstr() == removed)
+}
+
+/// `name` under Unicode's uppercase mapping, after precomposing it if `precompose_unicode`.
+#[cfg(any(not(unix), test))]
+fn upper_key(name: &BStr, precompose_unicode: bool) -> BString {
+    let name = fs_key(name, false, precompose_unicode);
+    match name.to_str() {
+        Ok(text) => text.to_uppercase().into(),
+        Err(_) => name.to_ascii_uppercase().into(),
     }
 }
 
@@ -1060,6 +1127,54 @@ fn worktree_path(workdir: &Path, path: &BStr) -> Result<PathBuf, Error> {
     Ok(workdir.join(relative))
 }
 
+/// Refuse to write or remove files whose paths Git for Windows cannot use.
+///
+/// Without `core.longPaths`, git refuses paths of `MAX_PATH` (260) characters or more, and
+/// directories of 248 or more, as Windows APIs without the long path prefix do. The standard
+/// library adds that prefix, so gitperoxide could write and remove such files where git fails.
+/// Paths of 248 characters or more are refused, which covers the directories they need; it
+/// refuses some files of 248 to 259 characters that git writes.
+fn check_path_lengths(repo: &gix::Repository, workdir: &Path, plan: &Plan) -> Result<(), Error> {
+    if !cfg!(windows)
+        || repo
+            .config_snapshot()
+            .boolean("core.longPaths")
+            .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    // Git for Windows works with the long form of the current directory, while the worktree
+    // path may hold 8.3 short names; the longer of the two forms is counted.
+    let long_workdir = std::fs::canonicalize(workdir).map_err(Error::Worktree)?;
+    let paths = plan
+        .writes
+        .iter()
+        .map(|write| write.path.as_bstr())
+        .chain(plan.removals.iter().map(|path| path.as_bstr()));
+    for path in paths {
+        let absolute =
+            std::path::absolute(worktree_path(workdir, path)?).map_err(Error::Worktree)?;
+        let long = worktree_path(&long_workdir, path)?;
+        if too_long_without_long_paths(&absolute.to_string_lossy())
+            || too_long_without_long_paths(&long.to_string_lossy())
+        {
+            return Err(Error::Unsupported(format!(
+                "the path '{path}', too long for Windows without core.longPaths"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the absolute Windows path `path` reaches the length from which Git for Windows
+/// refuses to create a directory without `core.longPaths`. The length counts UTF-16 units
+/// without the long path prefix.
+fn too_long_without_long_paths(path: &str) -> bool {
+    const MAX_DIRECTORY_PATH: usize = 260 - 12;
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    path.encode_utf16().count() >= MAX_DIRECTORY_PATH
+}
+
 /// Whether `err` means that nothing exists at the path, including because a parent is a file.
 fn is_absent(err: &std::io::Error) -> bool {
     matches!(
@@ -1071,6 +1186,84 @@ fn is_absent(err: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_from_the_directory_limit_of_windows_are_too_long() {
+        let path = |len: usize| format!(r"C:\{}", "a".repeat(len - 3));
+        assert!(!too_long_without_long_paths(&path(247)));
+        assert!(too_long_without_long_paths(&path(248)));
+        assert!(!too_long_without_long_paths(&format!(r"\\?\{}", path(247))));
+        // Characters outside the basic multilingual plane count twice.
+        assert!(too_long_without_long_paths(&format!(
+            "{}{}",
+            path(246),
+            '\u{1F600}'
+        )));
+    }
+
+    fn names(entries: &[&str]) -> Vec<BString> {
+        entries.iter().map(|entry| BString::from(*entry)).collect()
+    }
+
+    #[test]
+    fn a_file_found_only_under_the_removed_name_is_the_removed_file() {
+        assert!(only_entry_is(
+            &names(&["F", "g"]),
+            "f".into(),
+            "F".into(),
+            false
+        ));
+    }
+
+    #[test]
+    fn a_directory_that_distinguishes_case_lists_the_new_name_too() {
+        assert!(!only_entry_is(
+            &names(&["F", "f"]),
+            "f".into(),
+            "F".into(),
+            false
+        ));
+    }
+
+    #[test]
+    fn a_file_stored_under_another_case_than_the_removed_name_is_another_file() {
+        assert!(!only_entry_is(
+            &names(&["fILE"]),
+            "file".into(),
+            "FILE".into(),
+            false
+        ));
+    }
+
+    /// Unicode's lowercase mapping folds the Kelvin sign into `k`, where NTFS keeps it apart:
+    /// the untracked `K` is not taken for the removed file.
+    #[test]
+    fn names_that_only_unicode_folds_together_count_as_several() {
+        assert!(!only_entry_is(
+            &names(&["K", "\u{212A}"]),
+            "k".into(),
+            "\u{212A}".into(),
+            false
+        ));
+        assert!(!only_entry_is(
+            &names(&["\u{e5}", "\u{212B}"]),
+            "\u{c5}".into(),
+            "\u{212B}".into(),
+            false
+        ));
+    }
+
+    /// The final and medial sigma lowercase differently and uppercase alike, as NTFS compares
+    /// them: the untracked `kς` is not taken for the removed `\u{212A}σ`.
+    #[test]
+    fn names_that_only_the_uppercase_mapping_folds_together_count_as_several() {
+        assert!(!only_entry_is(
+            &names(&["k\u{3C2}", "\u{212A}\u{3C3}"]),
+            "k\u{3C3}".into(),
+            "\u{212A}\u{3C3}".into(),
+            false
+        ));
+    }
 
     #[test]
     fn names_that_a_filesystem_may_store_as_gitattributes() {

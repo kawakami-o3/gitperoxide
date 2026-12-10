@@ -686,6 +686,15 @@ pub fn all() -> Vec<Scenario> {
         Scenario::conflict("unmerged_dir_target_removes", "d/f", &["f", "g"], None)
             .then(dir_at_d_f),
     ];
+    scenarios.extend([
+        // A racily changed file whose entry is kept and marked assume-unchanged.
+        s("6h_assume_unchanged", &["f A A A A"])
+            .then(|repo| edit_keeping_stat_with(repo, false, true, assume_unchanged_f))
+            .without_refresh(),
+        // One untracked file at the parent of two new paths.
+        s("7h_two_paths", &["n/y - B - -", "n/z - C - -"])
+            .then(|repo| repo.write("n", Content::C.as_str())),
+    ]);
     #[cfg(unix)]
     scenarios.extend([
         // Paths blocked by a symbolic link to a directory outside the worktree.
@@ -729,13 +738,6 @@ pub fn all() -> Vec<Scenario> {
             None,
         )
         .then(link_d_outside_with_f),
-        // A racily changed file whose entry is kept and marked assume-unchanged.
-        s("6h_assume_unchanged", &["f A A A A"])
-            .then(|repo| edit_keeping_stat_with(repo, false, true, assume_unchanged_f))
-            .without_refresh(),
-        // One untracked file at the parent of two new paths.
-        s("7h_two_paths", &["n/y - B - -", "n/z - C - -"])
-            .then(|repo| repo.write("n", Content::C.as_str())),
         // A tracked file replaced by a symbolic link.
         #[cfg(unix)]
         s("symlink_at_tracked_path_target_same", &["f A A A A"])

@@ -247,3 +247,22 @@ pub fn commit_tree(dir: &Path, tree: &str, parents: &[&str], message: &str) -> S
 pub fn empty_tree(dir: &Path) -> String {
     run_with(dir, &["hash-object", "-t", "tree", "--stdin"], b"", &[])
 }
+
+/// `path` as a shell script sees it: with `/` as the separator, which the shell that comes with
+/// Git for Windows accepts, where it would take `\` as an escape.
+pub fn shell_path(path: &Path) -> String {
+    path.to_str()
+        .expect("temporary paths are UTF-8")
+        .replace('\\', "/")
+}
+
+/// A `credential.helper` value that runs the shell script at `script`.
+///
+/// The value is a shell command, so that git and gix start the script the same way on every
+/// platform: both run it through the shell, and gix passes the action as `$1` because the
+/// command already refers to `"$@"`. A plain path would be started by gix either directly,
+/// through the `#!/bin/sh` line that Windows cannot follow, or through the shell without
+/// quoting, depending on the characters in the path.
+pub fn credential_helper(script: &Path) -> String {
+    format!("!sh '{}' \"$@\"", shell_path(script))
+}

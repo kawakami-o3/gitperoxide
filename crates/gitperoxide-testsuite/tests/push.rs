@@ -1188,13 +1188,22 @@ fn null_hex(format: Format) -> String {
 
 /// Install `script` as the server's hook `name`.
 fn set_server_hook(f: &Fixture, name: &str, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let hook = f.srv.join("hooks").join(name);
     std::fs::create_dir_all(hook.parent().expect("has parent")).expect("create hooks directory");
     std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).expect("write hook");
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+    make_executable(&hook);
+}
+
+#[cfg(unix)]
+fn make_executable(script: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755))
         .expect("make executable");
 }
+
+/// Git for Windows runs hooks without an executable bit.
+#[cfg(not(unix))]
+fn make_executable(_script: &Path) {}
 
 /// Let the server's `main` diverge from the client's: it moves to a sibling of `c2`, which the
 /// client fetches. Returns the sibling.
@@ -2108,12 +2117,15 @@ fn unsupported_atomic_pushes_and_push_options_are_errors() {
 #[test]
 fn push_options_reach_the_remote() {
     for format in Format::ALL {
-        let long = "y".repeat(65516);
-        let cases: [(&str, Vec<String>); 3] = [
+        let mut cases: Vec<(&str, Vec<String>)> = vec![
             ("none", vec![]),
             ("several", vec!["a".into(), "b c".into(), String::new()]),
-            ("longest", vec![long.clone()]),
         ];
+        // The git CLI takes push options as arguments, and Windows limits a command line to
+        // 32767 characters.
+        if !cfg!(windows) {
+            cases.push(("longest", vec!["y".repeat(65516)]));
+        }
         for (name, options) in cases {
             let [(results, state), _] = compare_push(format, Fixture::new, &[], |f| {
                 run_ok(&f.srv, &["config", "receive.advertisePushOptions", "true"]);

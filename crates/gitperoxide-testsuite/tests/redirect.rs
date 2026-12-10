@@ -141,7 +141,7 @@ impl Fixture {
         let script = self.dir.path().join("helper.sh");
         let mut text = format!(
             "#!/bin/sh\nhost=$(sed -n 's/^host=//p')\necho \"$1 $host\" >> '{}'\nif [ \"$1\" = get ]; then\n",
-            p(&self.helper_log())
+            git::shell_path(&self.helper_log())
         );
         for line in lines {
             text.push_str(&format!("  echo '{line}'\n"));
@@ -149,7 +149,7 @@ impl Fixture {
         text.push_str("  :\nfi\n");
         std::fs::write(&script, text).expect("write helper");
         make_executable(&script);
-        self.config("credential.helper", p(&script));
+        self.config("credential.helper", &git::credential_helper(&script));
     }
 
     fn request(&self) -> PushRequest {
