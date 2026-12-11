@@ -75,6 +75,13 @@ enum Shows {
     /// Where the filesystem ignores case: with `core.ignorecase` false, git refuses the scenario
     /// as git2 does.
     CaseInsensitive,
+    /// Depending on the order in which the filesystem lists a directory: git removes a
+    /// directory's entries in that order and stops at the first one it cannot remove, and git2
+    /// removes none of them. On ext4 the order follows a hash seeded per filesystem, so whether
+    /// git removes some entries before it stops can change from one machine to the next. These
+    /// runs are left out of the comparison; the testsuite checks that gitperoxide removes only
+    /// what git removes, whatever the order.
+    ListingOrder,
 }
 
 /// The scenarios and modes where git2 differs from git, as `<id> safe` or `<id> force`, in the
@@ -243,7 +250,9 @@ const DIFFERENCES: &[(&str, Shows)] = &[
     ("df_fail_one safe", Shows::Everywhere),
     ("df_fail_first_of_two safe", Shows::Everywhere),
     ("df_fail_second_of_two safe", Shows::Everywhere),
-    ("df_fail_second_of_two force", Shows::CaseSensitive),
+    ("df_fail_one force", Shows::ListingOrder),
+    ("df_fail_first_of_two force", Shows::ListingOrder),
+    ("df_fail_second_of_two force", Shows::ListingOrder),
     ("df_fail_ignored safe", Shows::Everywhere),
     ("df_fail_ignored force", Shows::Everywhere),
     ("fold_long_s_to_dir safe", Shows::CaseInsensitive),
@@ -310,6 +319,7 @@ fn expected_differences() -> Vec<&'static str> {
             Shows::CaseSensitive => case_sensitive,
             Shows::CaseInsensitive => !case_sensitive,
             Shows::NotWindows => !cfg!(windows),
+            Shows::ListingOrder => false,
         })
         .map(|(id, _)| *id)
         .collect()
@@ -371,7 +381,12 @@ fn differences_from_git_are_the_recorded_ones() {
             .flat_map(|handle| handle.join().expect("comparison thread"))
             .collect()
     });
-    results.retain(|(_, difference)| difference.is_some());
+    results.retain(|(id, difference)| {
+        difference.is_some()
+            && !DIFFERENCES
+                .iter()
+                .any(|(run, shows)| *run == id.as_str() && *shows == Shows::ListingOrder)
+    });
     let differences: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
     let details: String = results
         .iter()

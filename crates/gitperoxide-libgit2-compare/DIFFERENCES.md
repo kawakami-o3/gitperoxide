@@ -106,7 +106,14 @@ in `local_changes.rs`. In every repository, `HEAD` has the file `keep`, which no
   |---|---|---|---|
   | `df_dir_to_file_ignored`, `df_dir_to_file_ignored_directory`, `df_dir_to_file_empty_dir` (both modes) | The directory `d` of a tracked `d/x` holds an ignored file, an ignored directory or an empty directory; the target replaces `d` by a file. | Succeeds: the directory is replaced by the file. gitperoxide refuses the ignored ones with Safe, as untracked files that would be lost. | Fails. |
   | `df_staged_addition_dir_to_file` (`safe()`) | Staged addition of `d/y` next to a tracked `d/x`; the target replaces `d` by a file. | Succeeds and drops the staged addition. gitperoxide refuses: the staged entry would be overwritten. | Fails. |
-  | `df_dir_to_file_untracked`, `df_dir_to_file_untracked_nested`, `df_dir_to_file_ignored_and_untracked`, `df_dir_to_file_nested_repo`, `df_dir_to_file_untracked_link`, `df_tracked_dir_below_new_file`, `df_order_changed_and_untracked`, `df_order_untracked_dot`, `df_order_untracked_dash`, `df_order_untracked_zero`, `df_order_new_file_dir_dot`, `df_fail_second_of_two` (`force()`) | A directory in the way of a file of the target holds untracked or ignored files, a repository, a symbolic link, or a directory that cannot be written. | Succeeds and replaces the directory with the file, or stops at the directory that cannot be written. gitperoxide refuses the repository as unsupported. | Fails, or stops before removing the directory. |
+  | `df_dir_to_file_untracked`, `df_dir_to_file_untracked_nested`, `df_dir_to_file_ignored_and_untracked`, `df_dir_to_file_nested_repo`, `df_dir_to_file_untracked_link`, `df_tracked_dir_below_new_file`, `df_order_changed_and_untracked`, `df_order_untracked_dot`, `df_order_untracked_dash`, `df_order_untracked_zero`, `df_order_new_file_dir_dot` (`force()`) | A directory in the way of a file of the target holds untracked or ignored files, a repository or a symbolic link. | Succeeds and replaces the directory with the file, or stops at the directory that cannot be written. gitperoxide refuses the repository as unsupported. | Fails, or stops before removing the directory. |
+
+- **Depending on the order in which the filesystem lists a directory**: `df_fail_one`,
+  `df_fail_first_of_two` and `df_fail_second_of_two` with `force()`. git removes the entries of
+  the directory in the way in listing order and stops at the directory that cannot be written;
+  git2 removes none of them. Whether git removes some entries first depends on that order, which
+  on ext4 follows a hash seeded per filesystem, so the test leaves these runs out. The testsuite
+  checks that gitperoxide removes only what git removes, whatever the order.
 
 - **Filesystems that ignore case** (macOS here), with names that APFS takes for the same and that
   differ in more than case: `ſ` (long s) and `s`, `ß` (sharp s) and `ss`. The
