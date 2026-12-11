@@ -1524,7 +1524,7 @@ enum Expect {
     /// Both have this outcome, and leave the same state behind.
     Both(Seen),
     /// An intended difference: git has the first outcome, gitperoxide the second. gitperoxide
-    /// refuses more than git, or loses nothing where git refuses.
+    /// refuses more than git, loses nothing where git refuses, or removes less than git.
     Differ(Seen, Seen),
     /// Both stop at an entry of a directory in the way of a file that cannot be removed. git has
     /// written the files before that directory in the order of the index; gitperoxide writes
@@ -2253,9 +2253,12 @@ scenarios! {
     df_new_file_dir_nested_repo: "df_new_file_dir_nested_repo" =>
         both_refuse(WouldLoseUntrackedFiles, "n"), Differ(Seen::Ok, Unsupported);
 
-    // A directory at a tracked file's path that the target removes: Force leaves it.
+    // A directory at a tracked file's path that the target removes: Force leaves it. Git for
+    // Windows removes it when it is empty; gitperoxide leaves it there as well, and reports the
+    // path as not removed.
     df_tracked_dir_target_removes_empty: "df_tracked_dir_target_removes_empty" =>
-        both_refuse(NotUpToDate, "g"), ok();
+        both_refuse(NotUpToDate, "g"),
+        if cfg!(windows) { Differ(Seen::Ok, Seen::Ok) } else { ok() };
     // Intended differences in the kind only: git says the path is not up to date.
     df_tracked_dir_target_removes_ignored: "df_tracked_dir_target_removes_ignored" =>
         Differ(refusal(NotUpToDate, "g"), refusal(WouldLoseUntrackedFiles, "g")), ok();

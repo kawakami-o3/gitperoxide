@@ -137,6 +137,10 @@ in `local_changes.rs`. In every repository, `HEAD` has the file `keep`, which no
   `symlinks_off_target_changes`, `symlinks_off_link_removed` and `symlinks_off_converted` do not
   differ either: on Windows, git2 succeeds as git does (seen on the Windows runner of the CI).
 
+  `df_tracked_dir_target_removes_empty` with `force()` does not differ either: Git for Windows
+  removes the empty directory at the removed path, as git2 does (seen on the Windows runner of
+  the CI). gitperoxide leaves it there and reports the path in `Outcome::not_removed`.
+
 - **Filesystems that distinguish case**, again: `staged_file_target_dir` does not differ with
   `safe()`. With `core.ignorecase` false, git refuses it too ("Untracked working tree file 's'
   would be overwritten"), and git2 fails as in the table. gitperoxide refuses it either way.
