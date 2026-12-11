@@ -11,9 +11,9 @@ local changes of `gitperoxide-testsuite` (`src/local_changes.rs`) in a SHA-1 rep
 git 2.54 and once with git2 0.20.4 (libgit2 1.9.7, `Repository::checkout_tree` with the target
 commit, which writes the index and leaves `HEAD` alone). It compares whether the checkout
 succeeded, `git ls-files -s` afterwards, and the files in the worktree, where the `.git` of a
-nested repository (a submodule's) is compared by whether it is a file or a directory only. The test fails if the
-scenarios that differ are not exactly the ones below. Everything here was observed in those runs;
-nothing is taken from libgit2's documentation.
+nested repository (a submodule's) is compared by whether it is a file or a directory only. The
+test fails if the scenarios that differ are not exactly the ones below. Everything here was
+observed in those runs; nothing is taken from libgit2's documentation.
 
 The test runs on Linux, macOS and Windows. The tables under "Safe" and "Force" hold on all three,
 except as "Differences that depend on the platform" says.
@@ -86,12 +86,19 @@ a checked-out submodule with its own `.git` directory, a "gitfile clone" one who
 file pointing into `.git/modules`. git (and gitperoxide) change the gitlink's index entry only:
 nothing in a submodule's directory is read, written or removed, the directory is created where
 it is missing and removed where it is empty. gitperoxide refuses where git writes into a
-submodule or removes it with its content, and where the rows say so.
+submodule or removes it with its content, where a new gitlink's path has a directory with
+anything in it (git updates the submodule there with `submodule.recurse` set in a configuration
+that gitperoxide may not see), and where the rows say so.
 
 | Scenario | Mode | Local state | git (and gitperoxide) | git2 |
 |---|---|---|---|---|
-| `add_plaindir`, `add_clone_same`, `add_clone_other` | `safe()` | The target adds the gitlink `sub`; the worktree has a directory there with an untracked file, or a clone (at the gitlink's commit or another, with changes). | Succeeds: the index has the gitlink, the directory is left as it is. | Fails; nothing changes. |
-| `add_plaindir`, `add_clone_same`, `add_clone_other` | `force()` | As above. | As above. | Succeeds, but removes the content of the directory, the clone's repository included. |
+| `add_plaindir`, `add_plaindir_deep`, `add_clone_same`, `add_clone_same_untr`, `add_clone_other`, `add_gitfile`, `add_gitfile_untr`, `add_bare_git` | `safe()` | The target adds the gitlink `sub`; the worktree has a directory there with an untracked file (`add_plaindir_deep`: in a subdirectory), a clone or gitfile clone (at the gitlink's commit or another, with changes or an untracked file), or an empty `.git` directory. | git succeeds: the index has the gitlink, the directory is left as it is. gitperoxide refuses it as unsupported. | Fails; nothing changes. |
+| `add_plaindir`, `add_plaindir_deep`, `add_clone_same`, `add_clone_same_untr`, `add_clone_other`, `add_gitfile`, `add_gitfile_untr`, `add_bare_git` | `force()` | As above. | As above. | Succeeds, but removes the content of the directory, the clone's repository included. |
+| `add_emptydir_nested` | `safe()` | The target adds the gitlink `sub`; the worktree has a directory there with empty directories only. | Succeeds: the index has the gitlink, the directories are left as they are. | Fails; nothing changes. |
+| `add_emptydir_nested` | `force()` | As above. | As above. | Succeeds and removes the empty directories in `sub`. |
+| `rec_add_plain` | `force()` | With `submodule.recurse` and `.gitmodules`, the target adds the gitlink `sub`; the worktree has a directory there with an untracked file. | git fails: the submodule cannot check out its commit; nothing changes. gitperoxide refuses it as unsupported. | Succeeds: the index has the gitlink, the untracked file is removed. |
+| `rec_add_clone` | `safe()` | With `submodule.recurse` and `.gitmodules`, the target adds the gitlink `sub`; the worktree has a clone at its commit. | git succeeds and moves the clone's repository into `.git/modules`. gitperoxide refuses it as unsupported. | Fails; nothing changes. |
+| `rec_add_clone` | `force()` | As above. | As above. | Succeeds, but removes the clone's repository and files. |
 | `chg_absent` | `safe()` | The target changes the gitlink; its directory is missing. | Succeeds and creates the empty directory. | Fails; nothing changes. |
 | `chg_file`, `au_chg_file` | `safe()` | The target changes the gitlink; a file is at its path (in `au_chg_file`, the entry is marked assume-unchanged). | git succeeds: the file is replaced by an empty directory. gitperoxide refuses: the path is not up to date. | Fails; nothing changes. |
 | `rm_clone`, `rm_clone_other`, `rm_gitfile`, `rm_clone_nested`, `rm_plaindir` | both | The target removes the gitlink; its directory holds a clone (`rm_clone_other`: with changes; `rm_gitfile`: a gitfile clone; `rm_clone_nested`: at `p/sub`) or an untracked file. | Succeeds: the entry is removed, the directory stays ("unable to rmdir"). | Succeeds and removes the directory with its content, the clone's repository or `.git` file included. With `safe()`, `rm_clone_other` fails instead; nothing changes. |
@@ -106,9 +113,9 @@ submodule or removes it with its content, and where the rows say so.
 | `st_rmcached_Mchg` | `force()` | As above. | The index has the target's gitlink. | The index has no entry for the path. |
 | `st_rmcached_file` | `force()` | A staged deletion of a gitlink, a file at its path; the target removes it. | The file stays. | The file is removed. |
 | `t_file2g_dirat`, `t_file2g_dirat_plain` | `safe()` | A tracked file replaced by a clone, or by a directory with an untracked file; the target makes the path a gitlink. | Refuses: the file is not up to date. | Succeeds, removing what is in the directory. |
-| `t_file2g_dirat`, `t_file2g_dirat_plain` | `force()` | As above. | The index has the gitlink, the directory is left as it is. | The index has the gitlink, what is in the directory is removed. |
+| `t_file2g_dirat`, `t_file2g_dirat_plain` | `force()` | As above. | git: the index has the gitlink, the directory is left as it is. gitperoxide refuses it as unsupported. | The index has the gitlink, what is in the directory is removed. |
 | `t_g2file_absent` | both | The directory of a gitlink is missing; the target replaces the gitlink by a file. | Succeeds and writes the file. | Succeeds, but the index keeps the gitlink and the file is not written. |
-| `t_dir2g_nested` | both | The directory of a tracked `sub/x` holds a repository of its own; the target replaces `sub` by a gitlink. | Succeeds: `sub/x` is removed, the index has the gitlink, the repository stays. | Fails; the index keeps `sub/x`. |
+| `t_dir2g_nested` | both | The directory of a tracked `sub/x` holds a repository of its own; the target replaces `sub` by a gitlink. | git succeeds: `sub/x` is removed, the index has the gitlink, the repository stays. gitperoxide refuses it as unsupported. | Fails; the index keeps `sub/x`. |
 | `t_g2dir_absent` | both | The directory of a gitlink is missing; the target replaces the gitlink by `sub/x`. | Succeeds and writes `sub/x`. | Fails; nothing changes. |
 | `t_g2dir_clone` | both | A clone at a gitlink that the target replaces by `sub/x`. | git succeeds and writes `sub/x` into the clone. gitperoxide refuses it as unsupported. | Succeeds, removing the clone's repository and files. |
 | `t_g2dir_clone_collide` | `safe()` | As `t_g2dir_clone`, the target writing `sub/f`, which the clone tracks. | git refuses: the untracked `sub/f` would be overwritten. gitperoxide refuses it as unsupported. | Succeeds: `sub/f` is overwritten and the clone's repository removed. |
@@ -116,7 +123,7 @@ submodule or removes it with its content, and where the rows say so.
 | `st_g_M_dir`, `st_g_M_dir_empty` | `safe()` | A staged addition of a gitlink with a clone or an empty directory; the target adds `sub/x`. | git succeeds: the staged gitlink is dropped and `sub/x` written into the directory. gitperoxide refuses it as unsupported. | Fails; nothing changes. |
 | `st_dir_M_g` | `safe()` | A staged addition of `sub/x`; the target adds the gitlink `sub`. | git succeeds, keeps `sub/x` and drops the target's gitlink. gitperoxide refuses: the staged entry would be overwritten. | Fails; nothing changes. |
 | `st_del_new_g` | `safe()` | A staged deletion of `sub/x`, the file left; the target adds the gitlink `sub`. | Refuses: the untracked `sub/x` would be removed. | Succeeds and removes `sub/x`. |
-| `st_del_new_g` | `force()` | As above. | The index has the gitlink; `sub/x` stays in its directory. | `sub/x` is removed. |
+| `st_del_new_g` | `force()` | As above. | git: the index has the gitlink; `sub/x` stays in its directory. gitperoxide refuses it as unsupported. | `sub/x` is removed. |
 | `rec_chg` | both | With `submodule.recurse` and `.gitmodules`, the target changes the gitlink of a clone. | git checks out the target's commit in the submodule and moves its repository into `.git/modules`. gitperoxide refuses it as unsupported. | Changes the index only. |
 | `chg_symlink`, `g_to_file_link` | `safe()` | A symbolic link out of the worktree at a gitlink's path; the target changes the gitlink, or replaces it by a file. | git succeeds and replaces the link by the directory or the file. gitperoxide refuses: the path is not up to date. | Fails; nothing changes. |
 | `rm_symlink` | `safe()` | A symbolic link at a gitlink's path; the target removes the gitlink. | git succeeds and leaves the link. gitperoxide refuses: the path is not up to date. | Fails; nothing changes. |

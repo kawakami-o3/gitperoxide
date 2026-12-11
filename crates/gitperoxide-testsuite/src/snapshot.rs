@@ -254,6 +254,11 @@ pub fn inodes(root: &Path) -> BTreeMap<String, u64> {
         .collect()
 }
 
+/// The inode of `metadata`. Off Unix it is 0.
+pub fn inode(metadata: &std::fs::Metadata) -> u64 {
+    identity(metadata).0
+}
+
 #[cfg(unix)]
 fn identity(metadata: &std::fs::Metadata) -> FileIdentity {
     use std::os::unix::fs::MetadataExt;

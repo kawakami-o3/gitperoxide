@@ -1622,6 +1622,32 @@ pub fn all() -> Vec<Scenario> {
         s("add_other_case", &["sub - G1 - -"])
             .with_config(IGNORE_CASE)
             .then(|repo| repo.mkdir("SUB")),
+        // A new gitlink over a directory with something in it is refused whatever git does, as
+        // git updates the submodule with `submodule.recurse` set where gitperoxide cannot see
+        // it. Directories that hold only directories, or only files that the checkout removes,
+        // are not.
+        s("add_emptydir_nested", &["sub - G1 - EMPTY"]).then(|repo| repo.mkdir("sub/e/f")),
+        s("add_plaindir_deep", &["sub - G1 - EMPTY"]).then(|repo| {
+            repo.mkdir("sub/d");
+            repo.write("sub/d/u", Content::C.as_str());
+        }),
+        s("add_clone_same_untr", &["sub - G1 - SUB1"]).then(untracked_sub_u),
+        s("add_gitfile", &["sub - G1 - GF1"]),
+        s("add_gitfile_untr", &["sub - G1 - GF1"]).then(untracked_sub_u),
+        s("add_bare_git", &["sub - G1 - EMPTY"]).then(|repo| repo.mkdir("sub/.git")),
+        s(
+            "rec_add_plain",
+            &[".gitmodules GM GM GM GM", "sub - G1 - EMPTY"],
+        )
+        .then(|repo| {
+            untracked_sub_u(repo);
+            recurse_into_sub(repo);
+        }),
+        s(
+            "rec_add_clone",
+            &[".gitmodules GM GM GM GM", "sub - G1 - SUB1"],
+        )
+        .then(recurse_into_sub),
         // The target changes a gitlink.
         s("chg_clone_old", &["sub G1 G2 G1 SUB1"]),
         s("chg_clone_new", &["sub G1 G2 G1 SUB2"]),

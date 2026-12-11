@@ -459,6 +459,7 @@ impl Plan {
         if mode == Mode::Safe {
             refuse_files_over_kept_paths(paths, &mut decisions);
         }
+        check_new_gitlinks(workdir, paths, &decisions, precompose_unicode)?;
 
         // Directories in the way of files to write are replaced. With Safe, they hold no files
         // by now; the check is repeated so that no file is ever lost to a replacement. The
@@ -595,6 +596,98 @@ impl Plan {
 /// Whether `entry` is a submodule (gitlink).
 fn is_gitlink(entry: Option<Tree>) -> bool {
     entry.is_some_and(|entry| entry.mode == EntryMode::COMMIT)
+}
+
+/// Refuse to write submodules (gitlinks) that neither `HEAD` nor the index has where the
+/// worktree has a directory at their path holding anything that the checkout does not remove:
+/// a file, a symbolic link or a `.git`, at any depth, that is not the file of an index entry
+/// that the checkout removes. git without `submodule.recurse` leaves such a directory as it is,
+/// and what is in it is no longer shown as untracked. With `submodule.recurse` set in a
+/// configuration that `repo` does not read (`git -c`, or a file the repository was opened
+/// without), git updates the submodule instead, and refuses a directory without a repository of
+/// its own, which keeps the untracked files visible. Whether a repository in the directory is at
+/// the submodule's commit is not known without reading it, so every such directory is refused.
+/// Off Unix, such a directory that is a reparse point is refused too. A checkout that is refused
+/// for local changes anyway is left to that refusal, which changes nothing. Nothing in a `.git`
+/// is read.
+fn check_new_gitlinks(
+    workdir: &Path,
+    paths: &Paths<'_>,
+    decisions: &Decisions<'_>,
+    precompose_unicode: bool,
+) -> Result<(), Error> {
+    if decisions
+        .values()
+        .any(|(decision, _)| matches!(decision, Decision::Refuse(_)))
+    {
+        return Ok(());
+    }
+    for &path in decisions.keys() {
+        let new_gitlink = is_gitlink(paths.target(path))
+            && !is_gitlink(paths.head.get(path).copied())
+            && !paths
+                .index
+                .get(path)
+                .copied()
+                .flatten()
+                .is_some_and(|entry| entry.mode == EntryMode::COMMIT);
+        if !new_gitlink {
+            continue;
+        }
+        if !is_directory(workdir, path)? || !has_exact_name(workdir, path, precompose_unicode)? {
+            continue;
+        }
+        if !cfg!(unix)
+            && is_reparse_point(
+                &std::fs::symlink_metadata(worktree_path(workdir, path)?)
+                    .map_err(Error::Worktree)?,
+            )
+        {
+            return Err(Error::Unsupported(format!(
+                "the directory at the path of the new submodule '{path}' is a reparse point"
+            )));
+        }
+        if holds_what_stays(workdir, path, paths, decisions)? {
+            return Err(Error::Unsupported(format!(
+                "the new submodule '{path}' where the worktree has a directory with files that \
+                 the checkout does not remove, as git updates the submodule if \
+                 submodule.recurse is set in a configuration that is not visible here"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the directory `dir` holds, at any depth, something that the checkout leaves in it:
+/// a `.git` of any kind, which is not entered, a reparse point, or a file or symbolic link
+/// that is not the file of an index entry that the checkout removes.
+fn holds_what_stays(
+    workdir: &Path,
+    dir: &BStr,
+    paths: &Paths<'_>,
+    decisions: &Decisions<'_>,
+) -> Result<bool, Error> {
+    for name in read_names(&worktree_path(workdir, dir)?).map_err(Error::Worktree)? {
+        if is_git_dir_name(name.as_bstr()) {
+            return Ok(true);
+        }
+        let path = join(dir, name.as_bstr());
+        let metadata = std::fs::symlink_metadata(worktree_path(workdir, path.as_bstr())?)
+            .map_err(Error::Worktree)?;
+        if is_reparse_point(&metadata) {
+            return Ok(true);
+        }
+        let stays = if metadata.is_dir() {
+            holds_what_stays(workdir, path.as_bstr(), paths, decisions)?
+        } else {
+            !paths.is_staged(path.as_bstr())
+                || !matches!(decisions.get(path.as_bstr()), Some((Decision::Remove, _)))
+        };
+        if stays {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Refuse to remove submodules (gitlinks) that gitperoxide does not handle: where the target
@@ -1437,7 +1530,9 @@ fn classify_new_path(
             if !metadata.is_dir() {
                 if paths.is_staged(name) {
                     let refused = matches!(decisions.get(name), Some((Decision::Refuse(_), _)));
-                    // A file at a submodule's path is refused by `check_removed_gitlinks`.
+                    // A file at the path of a submodule that the checkout removes is refused
+                    // by `check_removed_gitlinks`; at one that it keeps, with Safe, by
+                    // `refuse_files_over_kept_paths`.
                     if metadata.is_file() || (mode == Mode::Safe && refused) {
                         return Ok(NewPath::State(Worktree::Missing, None));
                     }
@@ -1466,10 +1561,24 @@ fn classify_new_path(
                     .flatten()
                     .is_some_and(|entry| entry.mode == EntryMode::COMMIT);
             if tracked_file && !paths.index_has_paths_below(name) && !removed_gitlink {
-                return Err(Error::Unsupported(format!(
-                    "'{name}' is a file of HEAD or the index and a directory in the worktree, \
-                     where the target tree adds '{path}'"
-                )));
+                let gitlink = is_gitlink(paths.head.get(name).copied())
+                    || paths
+                        .index
+                        .get(name)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|entry| entry.mode == EntryMode::COMMIT);
+                return Err(Error::Unsupported(if gitlink {
+                    format!(
+                        "the submodule '{name}' of HEAD or the index, whose directory the \
+                         target tree writes '{path}' into"
+                    )
+                } else {
+                    format!(
+                        "'{name}' is a file of HEAD or the index and a directory in the \
+                         worktree, where the target tree adds '{path}'"
+                    )
+                }));
             }
             if ignore_case && !has_exact_name(workdir, name, precompose_unicode)? {
                 return Err(Error::Unsupported(format!(
