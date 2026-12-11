@@ -778,7 +778,9 @@ fn symbolic_links_named_gitmodules_are_refused() {
 #[cfg(not(unix))]
 #[test]
 fn executable_files_and_links_with_their_settings_on_are_not_supported() {
-    let cases: [(&[(&str, &str)], EntryKind, &str); 3] = [
+    /// Configuration to set, the kind of entry it refuses, and the reason in the error.
+    type Case<'a> = (&'a [(&'a str, &'a str)], EntryKind, &'a str);
+    let cases: [Case; 3] = [
         (
             &[("core.fileMode", "true")],
             Executable,
