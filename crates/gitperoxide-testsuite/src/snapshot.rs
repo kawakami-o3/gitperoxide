@@ -165,6 +165,19 @@ pub fn file_identities(root: &Path) -> BTreeMap<String, FileIdentity> {
         .collect()
 }
 
+/// The inode of every directory, file and symbolic link below `root`, by path, not following
+/// symbolic links. Off Unix every value is 0.
+pub fn inodes(root: &Path) -> BTreeMap<String, u64> {
+    worktree(root)
+        .into_iter()
+        .map(|item| {
+            let metadata =
+                std::fs::symlink_metadata(root.join(&item.path)).expect("readable metadata");
+            (item.path, identity(&metadata).0)
+        })
+        .collect()
+}
+
 #[cfg(unix)]
 fn identity(metadata: &std::fs::Metadata) -> FileIdentity {
     use std::os::unix::fs::MetadataExt;

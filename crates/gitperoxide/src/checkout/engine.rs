@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,7 +15,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::index::entry::{Flags, Mode as EntryMode, Stat};
 
 use super::decision::{self, Current, Decision, Tree, Worktree};
-use super::{Error, LocalChange, Mode, Outcome, PathError};
+use super::{Error, LocalChange, LocalChangeKind, Mode, Outcome, PathError};
 
 /// How local changes are treated.
 pub(crate) enum Rule {
@@ -95,7 +96,7 @@ pub(crate) fn update(
     }
     let key = |path: &BStr| fs_key(path, fs.ignore_case, fs.precompose_unicode);
     check_same_names(entry_paths(&target), "the target tree", key)?;
-    check_file_directory_changes([&target, &index, head], key)?;
+    check_file_directory_changes([&target, &index, head])?;
     check_attribute_files(workdir, [&target, &index, head])?;
 
     let status = worktree_status(repo, &index, should_interrupt)?;
@@ -128,6 +129,17 @@ pub(crate) fn update(
 
     let mut outcome = Outcome::default();
     remove_files(workdir, &plan, &mut outcome, &mut files);
+    // A directory that cannot be emptied stops the checkout before any file is written, as git
+    // stops there; nothing after it is removed.
+    for listing in &plan.replacements {
+        if let Err(err) = empty_directory(workdir, listing) {
+            drop(lock);
+            return Err(Error::Write {
+                failed: vec![err],
+                not_removed: outcome.not_removed,
+            });
+        }
+    }
     let (written, failed) = write_files(repo, workdir, &plan, fs.symlink, &mut files);
     outcome.files_written = written.len();
     if !failed.is_empty() {
@@ -153,6 +165,8 @@ struct Paths<'a> {
     /// The stage 0 entry of each path, or `None` if the path is unmerged.
     index: HashMap<&'a BStr, Option<&'a gix::index::Entry>>,
     target: HashMap<&'a BStr, &'a gix::index::Entry>,
+    /// The paths of the index, in order.
+    index_paths: BTreeSet<&'a BStr>,
     /// All paths, in the order of the index.
     all: BTreeSet<&'a BStr>,
 }
@@ -190,6 +204,7 @@ impl<'a> Paths<'a> {
             .collect();
         Paths {
             head,
+            index_paths: current.keys().copied().collect(),
             index: current,
             target,
             all,
@@ -213,6 +228,21 @@ impl<'a> Paths<'a> {
             assume_unchanged: entry.is_some_and(|entry| entry.flags.contains(Flags::ASSUME_VALID)),
         })
     }
+
+    /// Whether the index has a stage 0 entry at `path`.
+    fn is_staged(&self, path: &BStr) -> bool {
+        matches!(self.index.get(path), Some(Some(_)))
+    }
+
+    /// Whether the index has an entry below the directory `path`.
+    fn index_has_paths_below(&self, path: &BStr) -> bool {
+        let mut prefix = BString::from(path);
+        prefix.push(b'/');
+        self.index_paths
+            .range::<BStr, _>((Bound::Included(prefix.as_bstr()), Bound::Unbounded))
+            .next()
+            .is_some_and(|below| below.starts_with(&prefix))
+    }
 }
 
 /// A file to write.
@@ -229,12 +259,24 @@ struct Write {
 struct Plan {
     /// Paths whose file is removed.
     removals: Vec<BString>,
+    /// Directories in the way of files to write, emptied and removed in this order after the
+    /// removals, before any file is written.
+    replacements: Vec<Listing>,
     /// Files to write.
     writes: Vec<Write>,
     /// The index after the checkout. Entries of written files get their file metadata once they
     /// are written.
     result: gix::index::State,
 }
+
+/// What a path of the index or of `HEAD` was found to be in the worktree: a [`Worktree`] state,
+/// or a directory, whose content decides the state only where it matters.
+enum Found {
+    State(Worktree),
+    Directory,
+}
+
+type Decisions<'a> = BTreeMap<&'a BStr, (Decision, Option<BString>)>;
 
 impl Plan {
     /// Decide what happens to each path, and refuse with [`Error::Unsupported`] or
@@ -248,12 +290,17 @@ impl Plan {
         (ignore_case, precompose_unicode): (bool, bool),
     ) -> Result<Plan, Error> {
         // Paths of HEAD and the index first, since a new path may take the place of a removed
-        // file whose name differs in case only.
-        let mut decisions: BTreeMap<&BStr, (Decision, Option<BString>)> = BTreeMap::new();
+        // file whose name differs in case only, and the content of a directory at a new path
+        // is judged by the decisions for the paths in it.
+        let mut decisions: Decisions<'_> = BTreeMap::new();
+        // Paths with a directory in the worktree, and the listings made of them.
+        let mut directories: BTreeSet<&BStr> = BTreeSet::new();
+        let mut listings: HashMap<&BStr, Listing> = HashMap::new();
         let mut new_paths = Vec::new();
         for &path in &paths.all {
             let current = paths.current(path);
             let head = paths.head.get(path).copied();
+            let target = paths.target(path);
             // A symbolic link at the path itself counts as a file on Unix only. Elsewhere, it
             // blocks the path whatever the entry's mode: Windows removes links to files and to
             // directories in different ways.
@@ -261,40 +308,79 @@ impl Plan {
                 Probe::Missing => Worktree::Missing,
                 Probe::File => present,
                 Probe::Symlink if cfg!(unix) => present,
-                Probe::Symlink | Probe::Other => Worktree::Blocked,
+                _ => Worktree::Blocked,
             };
-            let mut worktree = match current {
+            let found = match current {
                 Some(Current { entry: None, .. }) => {
-                    at_path(probe(workdir, path)?, Worktree::Modified)
+                    Found::State(at_path(probe(workdir, path)?, Worktree::Modified))
                 }
                 Some(_) => match status.get(path) {
-                    None | Some(Seen::Fresh(_)) => Worktree::Unchanged,
-                    Some(Seen::Modified { .. } | Seen::IntentToAdd) => Worktree::Modified,
+                    None | Some(Seen::Fresh(_)) => Found::State(Worktree::Unchanged),
+                    Some(Seen::Modified { .. } | Seen::IntentToAdd) => {
+                        Found::State(Worktree::Modified)
+                    }
                     Some(Seen::Removed) => match probe(workdir, path)? {
-                        Probe::Missing => Worktree::Missing,
-                        _ => Worktree::Blocked,
+                        Probe::Missing => Found::State(Worktree::Missing),
+                        Probe::Directory => Found::Directory,
+                        _ => Found::State(Worktree::Blocked),
                     },
                     // A file where a symbolic link is expected, or the other way round, is a
                     // modification if the parents are directories.
                     Some(Seen::TypeChanged) => match probe(workdir, path)? {
-                        Probe::Missing => Worktree::Blocked,
-                        found => at_path(found, Worktree::Modified),
+                        Probe::Missing => Found::State(Worktree::Blocked),
+                        Probe::Directory => Found::Directory,
+                        found => Found::State(at_path(found, Worktree::Modified)),
                     },
-                    Some(Seen::Other) => Worktree::Blocked,
+                    Some(Seen::Other) => Found::State(Worktree::Blocked),
                 },
-                None if head.is_some() => at_path(probe(workdir, path)?, Worktree::Untracked),
+                // A staged deletion. What the index has in its place explains what is found:
+                // its files below a directory at the path, or its file at a parent, are not in
+                // the way, as when the index already has the target's form.
+                None if head.is_some() => match probe(workdir, path)? {
+                    Probe::Directory if paths.index_has_paths_below(path) => {
+                        Found::State(Worktree::Missing)
+                    }
+                    Probe::Directory => Found::Directory,
+                    Probe::FileAtParent(parent) if paths.is_staged(parent.as_bstr()) => {
+                        Found::State(Worktree::Missing)
+                    }
+                    found => Found::State(at_path(found, Worktree::Untracked)),
+                },
                 None => {
                     new_paths.push(path);
                     continue;
                 }
             };
-            if !cfg!(unix)
-                && worktree != Worktree::Blocked
-                && matches!(probe(workdir, path)?, Probe::Symlink)
-            {
-                worktree = Worktree::Blocked;
-            }
-            let decision = decision::decide(mode, head, current, worktree, paths.target(path));
+            let decision = match found {
+                Found::State(mut worktree) => {
+                    if !cfg!(unix)
+                        && worktree != Worktree::Blocked
+                        && matches!(probe(workdir, path)?, Probe::Symlink)
+                    {
+                        worktree = Worktree::Blocked;
+                    }
+                    decision::decide(mode, head, current, worktree, target)
+                }
+                Found::Directory => {
+                    directories.insert(path);
+                    let decide = |has_files| {
+                        let worktree = Worktree::Directory { has_files };
+                        decision::decide(mode, head, current, worktree, target)
+                    };
+                    // The directory is only listed where its content matters.
+                    if decide(false) == decide(true) {
+                        decide(false)
+                    } else {
+                        let listing = list_directory(workdir, path)?;
+                        let has_files = listing
+                            .items
+                            .iter()
+                            .any(|item| item.kind != ListedKind::Directory);
+                        listings.insert(path, listing);
+                        decide(has_files)
+                    }
+                }
+            };
             decisions.insert(path, (decision, None));
         }
 
@@ -309,16 +395,69 @@ impl Plan {
         };
         let mut checked_dirs = HashSet::new();
         for path in new_paths {
-            let (worktree, blocker) = classify_new_path(
+            let found = classify_new_path(
                 workdir,
                 path,
                 mode,
+                paths,
+                &decisions,
                 &removed_by_key,
                 &mut checked_dirs,
                 (ignore_case, precompose_unicode),
             )?;
+            let (worktree, blocker) = match found {
+                NewPath::State(worktree, blocker) => (worktree, blocker),
+                NewPath::Directory => {
+                    directories.insert(path);
+                    let listing = list_directory(workdir, path)?;
+                    // Before Safe refuses, as an entry that is not one may look like a
+                    // directory, and the directory like an empty one.
+                    check_listed_kinds(&listing)?;
+                    let has_files = listing.items.iter().any(|item| untracked(item, paths));
+                    listings.insert(path, listing);
+                    if mode == Mode::Safe {
+                        keep_staged_deletions_below(path, paths, &mut decisions);
+                    }
+                    (Worktree::Directory { has_files }, None)
+                }
+            };
             let decision = decision::decide(mode, None, None, worktree, paths.target(path));
             decisions.insert(path, (decision, blocker));
+        }
+
+        if mode == Mode::Safe {
+            refuse_files_over_kept_paths(paths, &mut decisions);
+        }
+
+        // Directories in the way of files to write are replaced. With Safe, they hold no files
+        // by now; the check is repeated so that no file is ever lost to a replacement.
+        let mut replacements = Vec::new();
+        let written: Vec<&BStr> = decisions
+            .iter()
+            .filter(|(_, (decision, _))| *decision == Decision::Write)
+            .map(|(path, _)| *path)
+            .collect();
+        for path in written {
+            let listing = match listings.remove(path) {
+                Some(listing) => listing,
+                None if is_directory(workdir, path)? => list_directory(workdir, path)?,
+                None => continue,
+            };
+            directories.insert(path);
+            check_replacement(&listing, mode)?;
+            if mode == Mode::Safe
+                && listing
+                    .items
+                    .iter()
+                    .any(|item| loses(item, paths, &decisions))
+            {
+                decisions.insert(
+                    path,
+                    (Decision::Refuse(LocalChangeKind::WouldLoseUntracked), None),
+                );
+                continue;
+            }
+            replacements.push(listing);
         }
 
         for (path, (decision, _)) in &decisions {
@@ -326,20 +465,29 @@ impl Plan {
                 return Err(Error::Unsupported(unsupported_reason(path, *reason)));
             }
         }
-        let mut refused: Vec<LocalChange> = Vec::new();
+        let order = RefusalOrder::new(paths, &directories);
+        let mut refused: Vec<((BString, bool, BString), LocalChange)> = Vec::new();
         for (path, (decision, blocker)) in &decisions {
             if let Decision::Refuse(kind) = decision {
-                let change = LocalChange {
-                    path: blocker.clone().unwrap_or_else(|| (*path).to_owned()),
-                    kind: *kind,
-                };
-                if !refused.contains(&change) {
-                    refused.push(change);
-                }
+                refused.push((
+                    order.key(path, blocker.as_ref().map(|blocker| blocker.as_bstr())),
+                    LocalChange {
+                        path: blocker.clone().unwrap_or_else(|| (*path).to_owned()),
+                        kind: *kind,
+                    },
+                ));
             }
         }
-        if !refused.is_empty() {
-            return Err(Error::LocalChanges(refused));
+        // Stable, so that refusals of one path keep the order of the paths they come from.
+        refused.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut changes: Vec<LocalChange> = Vec::new();
+        for (_, change) in refused {
+            if !changes.contains(&change) {
+                changes.push(change);
+            }
+        }
+        if !changes.is_empty() {
+            return Err(Error::LocalChanges(changes));
         }
 
         let mut result = gix::index::State::new(index.object_hash());
@@ -400,9 +548,149 @@ impl Plan {
         result.sort_entries();
         Ok(Plan {
             removals,
+            replacements,
             writes,
             result,
         })
+    }
+}
+
+/// Whether the listed `item` in a directory at a new file's path is something that removing the
+/// directory would lose and that git reports as such: anything but a directory and the file of
+/// a staged entry that is not intent-to-add. Staged entries there are refused by
+/// [`refuse_files_over_kept_paths`] for themselves, and [`loses`] checks again what is removed.
+fn untracked(item: &Listed, paths: &Paths<'_>) -> bool {
+    match item.kind {
+        ListedKind::Directory => is_git_dir_name(split_parent(item.path.as_bstr()).1),
+        _ => {
+            let path = item.path.as_bstr();
+            !paths.is_staged(path)
+                || paths
+                    .current(path)
+                    .is_some_and(|current| current.intent_to_add)
+        }
+    }
+}
+
+/// Whether removing the listed `item` with its directory would lose something: anything but a
+/// directory and the file of an index entry that the checkout removes, or refuses to change for
+/// a reason of its own. Ignored files count, as gitperoxide does not tell them apart, and so do
+/// directories named `.git`, which may be repositories.
+fn loses(item: &Listed, paths: &Paths<'_>, decisions: &Decisions<'_>) -> bool {
+    match item.kind {
+        ListedKind::Directory => is_git_dir_name(split_parent(item.path.as_bstr()).1),
+        _ => {
+            !paths.is_staged(item.path.as_bstr())
+                || !matches!(
+                    decisions.get(item.path.as_bstr()),
+                    Some((Decision::Remove | Decision::Refuse(_), _))
+                )
+        }
+    }
+}
+
+/// With Safe, a staged deletion below the directory `dir`, which the target tree replaces by a
+/// file, is not refused for the file left in the worktree: git reports that file as one the
+/// directory would lose, and so does the decision for `dir`.
+fn keep_staged_deletions_below(dir: &BStr, paths: &Paths<'_>, decisions: &mut Decisions<'_>) {
+    for (path, (decision, _)) in decisions.iter_mut() {
+        let below =
+            path.len() > dir.len() && path.starts_with(dir.as_bytes()) && path[dir.len()] == b'/';
+        if below
+            && paths.head.contains_key(*path)
+            && !paths.index.contains_key(*path)
+            && matches!(decision, Decision::Refuse(_))
+        {
+            *decision = Decision::Keep;
+        }
+    }
+}
+
+/// With Safe, refuse kept index entries that would be a file and a directory at once with the
+/// other paths of the index after the checkout (kept entries, and the target's entries of paths
+/// not kept): the file `P` and a path below `P/`.
+///
+/// git drops such staged entries, and their files: a staged `s` where the target adds `s/x`,
+/// or a staged `s/x`, or `d/y` where the target replaces `d/x` by the file `d`. They are refused
+/// as git refuses a staged change it would overwrite, or as not up to date for an intent-to-add
+/// entry, as git says for that.
+fn refuse_files_over_kept_paths(paths: &Paths<'_>, decisions: &mut Decisions<'_>) {
+    let result: BTreeSet<&BStr> = decisions
+        .iter()
+        .filter(|(path, (decision, _))| match decision {
+            Decision::Keep => paths.is_staged(path),
+            Decision::Write => true,
+            // The target's entry, once the refusal is resolved.
+            Decision::Refuse(_) => paths.target.contains_key(*path),
+            _ => false,
+        })
+        .map(|(path, _)| *path)
+        .collect();
+    let has_below = |path: &BStr| {
+        let mut prefix = BString::from(path);
+        prefix.push(b'/');
+        result
+            .range::<BStr, _>((Bound::Included(prefix.as_bstr()), Bound::Unbounded))
+            .next()
+            .is_some_and(|below| below.starts_with(&prefix))
+    };
+    let conflicting: Vec<&BStr> = result
+        .iter()
+        .copied()
+        .filter(|path| matches!(decisions[path].0, Decision::Keep))
+        .filter(|path| {
+            has_below(path)
+                || path_and_parents(path).any(|(name, is_dir)| is_dir && result.contains(name))
+        })
+        .collect();
+    for path in conflicting {
+        let kind = match paths.current(path) {
+            Some(current) if current.intent_to_add => LocalChangeKind::NotUpToDate,
+            _ => LocalChangeKind::WouldOverwrite,
+        };
+        decisions.insert(path, (Decision::Refuse(kind), None));
+    }
+}
+
+/// The order of refused paths, as git checks them: the order of the index, except that where a
+/// name `P` is a file in `HEAD` or the target tree and a directory in `HEAD`, the index, the
+/// target tree or the worktree, the paths below `P/` come at the place of `P`, before `P`
+/// itself. (`P.txt` sorts before `P/x` by bytes, but git reports `P/x` first.)
+struct RefusalOrder<'a> {
+    groups: HashSet<&'a BStr>,
+}
+
+impl<'a> RefusalOrder<'a> {
+    fn new(paths: &Paths<'a>, directories: &BTreeSet<&'a BStr>) -> RefusalOrder<'a> {
+        let dirs: HashSet<&BStr> = paths
+            .all
+            .iter()
+            .flat_map(|path| path_and_parents(path))
+            .filter(|(_, is_dir)| *is_dir)
+            .map(|(dir, _)| dir)
+            .chain(directories.iter().copied())
+            .collect();
+        let groups = paths
+            .head
+            .keys()
+            .chain(paths.target.keys())
+            .copied()
+            .filter(|path| dirs.contains(path))
+            .collect();
+        RefusalOrder { groups }
+    }
+
+    /// The key to sort the refusal of `path` by. A `blocker` in the way of `path` that is such a
+    /// name `P` comes where `P` does, as git reports it when it checks `P`.
+    fn key(&self, path: &BStr, blocker: Option<&BStr>) -> (BString, bool, BString) {
+        let path = match blocker {
+            Some(blocker) if self.groups.contains(blocker) => blocker,
+            _ => path,
+        };
+        match path_and_parents(path).find(|(name, _)| self.groups.contains(name)) {
+            Some((group, _)) => (group.to_owned(), group == path, path.to_owned()),
+            None => (path.to_owned(), true, path.to_owned()),
+        }
     }
 }
 
@@ -430,9 +718,6 @@ fn unsupported_reason(path: &BStr, reason: decision::Unsupported) -> String {
             "'{path}' is blocked in the worktree: something other than a file is at it, or \
              something other than a directory at one of its parents"
         ),
-        U::UntrackedDirectory => {
-            format!("'{path}' is a directory in the worktree, where the target tree has a file")
-        }
         U::IntentToAddWithEmptyHead => format!(
             "'{path}' is added with intent-to-add, and the tree of HEAD has it as an empty file"
         ),
@@ -659,22 +944,28 @@ fn check_same_names<'a>(
     Ok(())
 }
 
-/// Refuse a path that is a file in one of `states` and a directory in another, also when they
-/// differ in a way the filesystem ignores. The name is reported as the first of `states` has it.
-fn check_file_directory_changes(
-    states: [&gix::index::State; 3],
-    key: impl Fn(&BStr) -> BString,
-) -> Result<(), Error> {
-    let mut files = HashSet::new();
-    let mut dirs = HashSet::new();
+/// Refuse changes between a file and a directory that gitperoxide does not handle, among
+/// `states` (the target tree, the index with all its stages, and `HEAD`):
+///
+/// - a file and a directory whose names differ in bytes but are the same once lowercased and
+///   precomposed (`Foo` and `foo/bar`), whatever `core.ignoreCase` and
+///   `core.precomposeUnicode` say: git's result depends on `core.ignoreCase`, while the
+///   filesystem may fold case either way, and the content of the directory would be matched with
+///   the index by bytes. Names that a filesystem folds in other ways (`ſ` and `s`) are taken as
+///   different names, which is what git does on such filesystems, whatever `core.ignoreCase` says.
+/// - a name that is a file in one and a directory in another, where the index has unmerged
+///   entries at that name or below it.
+///
+/// The name is reported as the first of `states` has it.
+fn check_file_directory_changes(states: [&gix::index::State; 3]) -> Result<(), Error> {
+    let key = |name: &BStr| fs_key(name, true, true);
+    let mut files: HashMap<BString, HashSet<&BStr>> = HashMap::new();
+    let mut dirs: HashMap<BString, HashSet<&BStr>> = HashMap::new();
     for state in states {
         for path in entry_paths(state) {
             for (name, is_dir) in path_and_parents(path) {
-                if is_dir {
-                    dirs.insert(key(name));
-                } else {
-                    files.insert(key(name));
-                }
+                let names = if is_dir { &mut dirs } else { &mut files };
+                names.entry(key(name)).or_default().insert(name);
             }
         }
     }
@@ -682,11 +973,33 @@ fn check_file_directory_changes(
         for path in entry_paths(state) {
             for (name, is_dir) in path_and_parents(path) {
                 let other_kind = if is_dir { &files } else { &dirs };
-                if other_kind.contains(&key(name)) {
+                let others = other_kind.get(&key(name));
+                if others.is_some_and(|others| others.iter().any(|other| *other != name)) {
                     return Err(Error::Unsupported(format!(
-                        "'{name}' changes between a file and a directory"
+                        "'{name}' changes between a file and a directory of another name that \
+                         a filesystem may take for it"
                     )));
                 }
+            }
+        }
+    }
+    let [_, index, _] = states;
+    let unmerged: Vec<&BStr> = index
+        .entries()
+        .iter()
+        .filter(|entry| entry.stage_raw() != 0)
+        .map(|entry| entry.path(index))
+        .collect();
+    for path in unmerged {
+        for (name, _) in path_and_parents(path) {
+            let key = key(name);
+            let changes = files.get(&key).is_some_and(|names| names.contains(name))
+                && dirs.get(&key).is_some_and(|names| names.contains(name));
+            if changes {
+                return Err(Error::Unsupported(format!(
+                    "'{name}' changes between a file and a directory, and the index has \
+                     unmerged entries there"
+                )));
             }
         }
     }
@@ -847,6 +1160,10 @@ enum Probe {
     File,
     /// A symbolic link is at the path, and its parents are directories.
     Symlink,
+    /// A directory (not a symbolic link) is at the path, and its parents are directories.
+    Directory,
+    /// A regular file is at this parent, and the parents above it are directories.
+    FileAtParent(BString),
     /// Something else is at the path, a non-directory at a parent, or `lstat` failed.
     Other,
 }
@@ -860,6 +1177,9 @@ fn probe(workdir: &Path, path: &BStr) -> Result<Probe, Error> {
             Err(_) => return Ok(Probe::Other),
         };
         if is_dir {
+            if metadata.is_file() {
+                return Ok(Probe::FileAtParent(name.to_owned()));
+            }
             if !metadata.is_dir() {
                 return Ok(Probe::Other);
             }
@@ -867,11 +1187,21 @@ fn probe(workdir: &Path, path: &BStr) -> Result<Probe, Error> {
             return Ok(Probe::File);
         } else if metadata.is_symlink() {
             return Ok(Probe::Symlink);
+        } else if metadata.is_dir() {
+            return Ok(Probe::Directory);
         } else {
             return Ok(Probe::Other);
         }
     }
     Ok(Probe::Other)
+}
+
+/// What is in the worktree at a path that only the target tree has.
+enum NewPath {
+    /// The state, and the path of the file or symbolic link in the way, if any.
+    State(Worktree, Option<BString>),
+    /// A directory (not a symbolic link) is at the path, and its parents are directories.
+    Directory,
 }
 
 /// The worktree state of a path that only the target tree has, and the path of the file or
@@ -882,19 +1212,28 @@ fn probe(workdir: &Path, path: &BStr) -> Result<Probe, Error> {
 /// under the very same name, as git refuses to write into a directory whose name differs in case
 /// when something untracked keeps it from being removed.
 ///
+/// A file of the index at a parent is not in the way: its own decision removes it first, or
+/// refuses the checkout. A symbolic link of the index there is refused as unsupported, unless
+/// Safe already refuses it, as gix would read the new path's attributes through it. A directory
+/// at a parent that is a file of `HEAD` or the index, without index entries below it, is refused
+/// as unsupported too: git writes into it, keeping the files it does not overwrite.
+///
 /// A symbolic link at a parent that leads to a directory is refused with [`Mode::Force`], which
 /// would replace it by a directory: the attributes of the new path are determined before that,
 /// when gix reads them through the link, where git reads them once the link is gone. Off Unix,
 /// symbolic links at the path or a parent are refused, as Windows removes links to directories
 /// in another way than files.
+#[allow(clippy::too_many_arguments)]
 fn classify_new_path(
     workdir: &Path,
     path: &BStr,
     mode: Mode,
+    paths: &Paths<'_>,
+    decisions: &Decisions<'_>,
     removed_by_key: &HashMap<BString, &BStr>,
     checked_dirs: &mut HashSet<BString>,
     (ignore_case, precompose_unicode): (bool, bool),
-) -> Result<(Worktree, Option<BString>), Error> {
+) -> Result<NewPath, Error> {
     for (name, is_dir) in path_and_parents(path) {
         if is_dir && checked_dirs.contains(name) {
             continue;
@@ -902,7 +1241,7 @@ fn classify_new_path(
         let metadata = match std::fs::symlink_metadata(worktree_path(workdir, name)?) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((Worktree::Missing, None));
+                return Ok(NewPath::State(Worktree::Missing, None));
             }
             Err(err) => return Err(Error::Worktree(err)),
         };
@@ -913,6 +1252,16 @@ fn classify_new_path(
         }
         if is_dir {
             if !metadata.is_dir() {
+                if paths.is_staged(name) {
+                    let refused = matches!(decisions.get(name), Some((Decision::Refuse(_), _)));
+                    if metadata.is_file() || (mode == Mode::Safe && refused) {
+                        return Ok(NewPath::State(Worktree::Missing, None));
+                    }
+                    return Err(Error::Unsupported(format!(
+                        "'{name}' of the index, in the way of '{path}', is not a regular file in \
+                         the worktree"
+                    )));
+                }
                 let link_to_dir = metadata.is_symlink()
                     && std::fs::metadata(worktree_path(workdir, name)?)
                         .is_ok_and(|metadata| metadata.is_dir());
@@ -921,7 +1270,14 @@ fn classify_new_path(
                         "the symbolic link '{name}' to a directory, in the way of '{path}'"
                     )));
                 }
-                return Ok((Worktree::Untracked, Some(name.to_owned())));
+                return Ok(NewPath::State(Worktree::Untracked, Some(name.to_owned())));
+            }
+            let tracked_file = paths.head.contains_key(name) || paths.index.contains_key(name);
+            if tracked_file && !paths.index_has_paths_below(name) {
+                return Err(Error::Unsupported(format!(
+                    "'{name}' is a file of HEAD or the index and a directory in the worktree, \
+                     where the target tree adds '{path}'"
+                )));
             }
             if ignore_case && !has_exact_name(workdir, name, precompose_unicode)? {
                 return Err(Error::Unsupported(format!(
@@ -932,7 +1288,7 @@ fn classify_new_path(
             continue;
         }
         if metadata.is_dir() {
-            return Ok((Worktree::Blocked, None));
+            return Ok(NewPath::Directory);
         }
         let renamed = removed_by_key
             .get(&fs_key(name, true, false))
@@ -940,11 +1296,11 @@ fn classify_new_path(
             .transpose()?
             .unwrap_or(false);
         if renamed {
-            return Ok((Worktree::Missing, None));
+            return Ok(NewPath::State(Worktree::Missing, None));
         }
-        return Ok((Worktree::Untracked, Some(name.to_owned())));
+        return Ok(NewPath::State(Worktree::Untracked, Some(name.to_owned())));
     }
-    Ok((Worktree::Missing, None))
+    Ok(NewPath::State(Worktree::Missing, None))
 }
 
 /// Whether the parent directory of `name` has an entry of exactly that name, rather than one that
@@ -1378,6 +1734,301 @@ fn write_index(
     Ok(())
 }
 
+/// The content of a directory in the way of a file to write, as found while checking: every
+/// entry below it, depth-first in the order `read_dir` returns them, a directory before its
+/// content. This is the order in which git's `remove_subtree` removes them.
+struct Listing {
+    /// The directory, relative to the worktree root.
+    path: BString,
+    items: Vec<Listed>,
+}
+
+/// An entry of a [`Listing`].
+struct Listed {
+    /// The path relative to the worktree root.
+    path: BString,
+    kind: ListedKind,
+}
+
+/// What `lstat` found for a [`Listed`] entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListedKind {
+    Directory,
+    File,
+    /// A symbolic link, which is never followed.
+    Symlink,
+    /// On Windows, a reparse point that is not a symbolic link or junction, such as a
+    /// placeholder of a file synchronization service. The standard library takes it for a
+    /// directory or a file.
+    ReparsePoint,
+    /// Something else, such as a FIFO, a socket or a device.
+    Other,
+}
+
+fn listed_kind(metadata: &std::fs::Metadata) -> ListedKind {
+    if metadata.is_symlink() {
+        ListedKind::Symlink
+    } else if is_reparse_point(metadata) {
+        ListedKind::ReparsePoint
+    } else if metadata.is_dir() {
+        ListedKind::Directory
+    } else if metadata.is_file() {
+        ListedKind::File
+    } else {
+        ListedKind::Other
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Whether `name` may be the directory of a repository: `.git` in any ASCII case, and off Unix
+/// its NTFS short name.
+fn is_git_dir_name(name: &BStr) -> bool {
+    name.eq_ignore_ascii_case(b".git") || (!cfg!(unix) && name.eq_ignore_ascii_case(b"git~1"))
+}
+
+/// Whether a directory (not a symbolic link) is at `path`, with directories at its parents.
+fn is_directory(workdir: &Path, path: &BStr) -> Result<bool, Error> {
+    for (name, _) in path_and_parents(path) {
+        match std::fs::symlink_metadata(worktree_path(workdir, name)?) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(err) if is_absent(&err) => return Ok(false),
+            Err(err) => return Err(Error::Worktree(err)),
+        }
+    }
+    Ok(true)
+}
+
+/// List the directory `path` of the worktree, checking with `lstat` from the root that it and
+/// its parents are directories. Symbolic links are listed themselves, never followed.
+///
+/// A directory that cannot be read, or an entry that disappears while it is listed, fails with
+/// [`Error::Worktree`]: taking the directory for empty would let a checkout go ahead that then
+/// stops when it cannot remove the directory.
+fn list_directory(workdir: &Path, path: &BStr) -> Result<Listing, Error> {
+    for (name, _) in path_and_parents(path) {
+        let metadata =
+            std::fs::symlink_metadata(worktree_path(workdir, name)?).map_err(Error::Worktree)?;
+        if !metadata.is_dir() {
+            return Err(Error::Worktree(std::io::Error::other(format!(
+                "'{name}' is no longer a directory"
+            ))));
+        }
+        if is_reparse_point(&metadata) {
+            return Err(Error::Unsupported(format!(
+                "'{name}', in the way of a file of the target tree, is a reparse point"
+            )));
+        }
+    }
+    let mut items = Vec::new();
+    list_into(workdir, path, &mut items)?;
+    Ok(Listing {
+        path: path.to_owned(),
+        items,
+    })
+}
+
+fn list_into(workdir: &Path, dir: &BStr, items: &mut Vec<Listed>) -> Result<(), Error> {
+    for name in read_names(&worktree_path(workdir, dir)?).map_err(Error::Worktree)? {
+        let path = join(dir, name.as_bstr());
+        let metadata = std::fs::symlink_metadata(worktree_path(workdir, path.as_bstr())?)
+            .map_err(Error::Worktree)?;
+        let kind = listed_kind(&metadata);
+        items.push(Listed {
+            path: path.clone(),
+            kind,
+        });
+        if kind == ListedKind::Directory {
+            list_into(workdir, path.as_bstr(), items)?;
+        }
+    }
+    Ok(())
+}
+
+/// The names of the entries of the directory `dir`, in the order `read_dir` returns them.
+fn read_names(dir: &Path) -> std::io::Result<Vec<BString>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let name = gix::path::os_str_into_bstr(&name)
+            .map_err(|_| std::io::Error::other("a name that is not valid Unicode"))?;
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
+fn join(dir: &BStr, name: &BStr) -> BString {
+    let mut path = BString::from(dir);
+    path.push(b'/');
+    path.extend_from_slice(name);
+    path
+}
+
+/// Refuse a replacement that gitperoxide does not handle: what [`check_listed_kinds`] refuses,
+/// and with [`Mode::Force`], a repository (`.git`), which git removes with all its history.
+/// Safe refuses the last as a loss before.
+fn check_replacement(listing: &Listing, mode: Mode) -> Result<(), Error> {
+    check_listed_kinds(listing)?;
+    let dir = &listing.path;
+    for item in &listing.items {
+        let path = &item.path;
+        if mode == Mode::Force && is_git_dir_name(split_parent(path.as_bstr()).1) {
+            return Err(Error::Unsupported(format!(
+                "the repository '{path}' in the directory '{dir}', in the way of a file of the \
+                 target tree"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a listed directory with entries that are neither files, directories nor symbolic
+/// links, and off Unix, with symbolic links and reparse points, which Windows removes in other
+/// ways.
+fn check_listed_kinds(listing: &Listing) -> Result<(), Error> {
+    let dir = &listing.path;
+    for item in &listing.items {
+        let path = &item.path;
+        match item.kind {
+            ListedKind::Other => {
+                return Err(Error::Unsupported(format!(
+                    "'{path}' in the directory '{dir}', in the way of a file of the target tree, \
+                     is neither a file, a directory nor a symbolic link"
+                )));
+            }
+            ListedKind::ReparsePoint => {
+                return Err(Error::Unsupported(format!(
+                    "'{path}' in the directory '{dir}', in the way of a file of the target tree, \
+                     is a reparse point"
+                )));
+            }
+            ListedKind::Symlink if !cfg!(unix) => {
+                return Err(Error::Unsupported(format!(
+                    "the symbolic link '{path}' in the directory '{dir}', in the way of a file of \
+                     the target tree, on this platform"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Empty and remove the directory of `listing`, removing only what was listed, in the order it
+/// was listed, and stop at the first entry that cannot be removed.
+///
+/// The worktree may have changed since it was listed, so the parents are checked again with
+/// `lstat` from the root, and each directory is read again before anything in it is removed: its
+/// names must be the listed ones in the listed order, leaving out those that are gone (files of
+/// removed paths, and directories that became empty and were removed with them). Otherwise
+/// nothing in that directory is removed. Each entry must still be of the listed kind right
+/// before it is removed or entered. Gone directories are not entered. If the directory itself or
+/// one of its parents is gone, there is nothing to do; a parent that is not a directory stops.
+///
+/// git removes the same entries in the order it reads them when it writes the file, and stops at
+/// the first it cannot remove. Reading again and comparing makes this stop where git stops, or
+/// before: what is removed is never more than git removes.
+fn empty_directory(workdir: &Path, listing: &Listing) -> Result<(), PathError> {
+    let dir = listing.path.as_bstr();
+    for (name, _) in path_and_parents(dir) {
+        match std::fs::symlink_metadata(absolute(workdir, name)?) {
+            Ok(metadata) if metadata.is_dir() => {}
+            // Gone with the directories that the removal of files left empty, or never there:
+            // writing the file creates its parents again.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(_) => return Err(changed(name)),
+            Err(error) => {
+                return Err(PathError {
+                    path: name.to_owned(),
+                    error,
+                });
+            }
+        }
+    }
+    let mut children: HashMap<&BStr, Vec<&Listed>> = HashMap::new();
+    for item in &listing.items {
+        let (parent, _) = split_parent(item.path.as_bstr());
+        children.entry(parent).or_default().push(item);
+    }
+    remove_listed(workdir, dir, &children)?;
+    std::fs::remove_dir(absolute(workdir, dir)?).map_err(|error| PathError {
+        path: dir.to_owned(),
+        error,
+    })
+}
+
+/// Remove the listed entries of `dir`, as [`empty_directory`] describes.
+fn remove_listed(
+    workdir: &Path,
+    dir: &BStr,
+    children: &HashMap<&BStr, Vec<&Listed>>,
+) -> Result<(), PathError> {
+    let names = read_names(&absolute(workdir, dir)?).map_err(|error| PathError {
+        path: dir.to_owned(),
+        error,
+    })?;
+    let name_of = |item: &Listed| split_parent(item.path.as_bstr()).1.to_owned();
+    let present: Vec<&Listed> = children
+        .get(dir)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|item| names.contains(&name_of(item)))
+        .collect();
+    if present
+        .iter()
+        .map(|item| name_of(item))
+        .ne(names.iter().cloned())
+    {
+        return Err(changed(dir));
+    }
+    for item in present {
+        let path = item.path.as_bstr();
+        // Right before the entry is removed or entered, as git checks it.
+        let same_kind = std::fs::symlink_metadata(absolute(workdir, path)?)
+            .is_ok_and(|metadata| listed_kind(&metadata) == item.kind);
+        if !same_kind {
+            return Err(changed(path));
+        }
+        let result = if item.kind == ListedKind::Directory {
+            remove_listed(workdir, path, children)?;
+            std::fs::remove_dir(absolute(workdir, path)?)
+        } else {
+            std::fs::remove_file(absolute(workdir, path)?)
+        };
+        result.map_err(|error| PathError {
+            path: path.to_owned(),
+            error,
+        })?;
+    }
+    Ok(())
+}
+
+fn changed(path: &BStr) -> PathError {
+    PathError {
+        path: path.to_owned(),
+        error: std::io::Error::other("changed since the worktree was checked"),
+    }
+}
+
+fn absolute(workdir: &Path, path: &BStr) -> Result<PathBuf, PathError> {
+    worktree_path(workdir, path).map_err(|_| PathError {
+        path: path.to_owned(),
+        error: std::io::Error::other("path is not valid on this platform"),
+    })
+}
+
 fn worktree_path(workdir: &Path, path: &BStr) -> Result<PathBuf, Error> {
     let relative =
         gix::path::from_bstr(path).map_err(|err| Error::Worktree(std::io::Error::other(err)))?;
@@ -1407,7 +2058,11 @@ fn check_path_lengths(repo: &gix::Repository, workdir: &Path, plan: &Plan) -> Re
         .writes
         .iter()
         .map(|write| write.path.as_bstr())
-        .chain(plan.removals.iter().map(|path| path.as_bstr()));
+        .chain(plan.removals.iter().map(|path| path.as_bstr()))
+        .chain(plan.replacements.iter().flat_map(|listing| {
+            std::iter::once(listing.path.as_bstr())
+                .chain(listing.items.iter().map(|item| item.path.as_bstr()))
+        }));
     for path in paths {
         let absolute =
             std::path::absolute(worktree_path(workdir, path)?).map_err(Error::Worktree)?;
@@ -1482,6 +2137,114 @@ mod tests {
             std::fs::read_to_string(outside.join("f")).expect("readable"),
             "outside\n"
         );
+        std::fs::remove_dir_all(&root).expect("remove the temporary directory");
+    }
+
+    /// A worktree `work` with the directory `d` (`d/f`, `d/e/g`), next to a directory `outside`
+    /// with the same content, under a new temporary directory named after `name`.
+    #[cfg(unix)]
+    fn worktree_and_outside(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("gitperoxide-engine-{name}-{}", std::process::id()));
+        let (workdir, outside) = (root.join("work"), root.join("outside"));
+        for base in [&workdir, &outside] {
+            std::fs::create_dir_all(base.join("d/e")).expect("create directories");
+            std::fs::write(base.join("d/f"), "f\n").expect("write file");
+            std::fs::write(base.join("d/e/g"), "g\n").expect("write file");
+        }
+        (root, workdir, outside)
+    }
+
+    #[cfg(unix)]
+    fn names_below(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("readable") {
+            let entry = entry.expect("readable");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().expect("readable").is_dir() {
+                names.extend(
+                    names_below(&entry.path())
+                        .into_iter()
+                        .map(|below| format!("{name}/{below}")),
+                );
+            }
+            names.push(name);
+        }
+        names.sort();
+        names
+    }
+
+    /// What was listed is removed, and nothing else; a directory that is gone by then, as the
+    /// removal of the files of removed paths may leave it, is skipped.
+    #[cfg(unix)]
+    #[test]
+    fn listed_directories_are_emptied_and_removed() {
+        let (root, workdir, _) = worktree_and_outside("emptied");
+        let listing = list_directory(&workdir, "d".into()).expect("listed");
+        assert_eq!(listing.items.len(), 3);
+        // The file of a removed path is already gone.
+        std::fs::remove_file(workdir.join("d/f")).expect("remove file");
+        empty_directory(&workdir, &listing).expect("emptied");
+        assert!(!workdir.join("d").exists());
+        empty_directory(&workdir, &listing).expect("nothing to do");
+        std::fs::remove_dir_all(&root).expect("remove the temporary directory");
+    }
+
+    /// A parent of the listed directory that is gone, as the removal of the files of removed
+    /// paths leaves `q` of `q/d/x` gone, leaves nothing to do; one that is a file stops.
+    #[cfg(unix)]
+    #[test]
+    fn listed_directories_below_parents_that_are_gone_are_skipped() {
+        let (root, workdir, _) = worktree_and_outside("parent-gone");
+        std::fs::create_dir(workdir.join("q")).expect("create directory");
+        std::fs::rename(workdir.join("d"), workdir.join("q/d")).expect("move directory");
+        let listing = list_directory(&workdir, "q/d".into()).expect("listed");
+        std::fs::remove_dir_all(workdir.join("q")).expect("remove directory");
+        empty_directory(&workdir, &listing).expect("nothing to do");
+        std::fs::write(workdir.join("q"), "q\n").expect("write file");
+        let err = empty_directory(&workdir, &listing).expect_err("a file at the parent");
+        assert_eq!(err.path, "q");
+        std::fs::remove_dir_all(&root).expect("remove the temporary directory");
+    }
+
+    /// A file added to a listed directory after it was listed stops the removal before anything
+    /// in that directory is removed.
+    #[cfg(unix)]
+    #[test]
+    fn directories_that_changed_after_they_were_listed_are_not_emptied() {
+        let (root, workdir, _) = worktree_and_outside("added");
+        let listing = list_directory(&workdir, "d".into()).expect("listed");
+        std::fs::write(workdir.join("d/e/new"), "new\n").expect("write file");
+        let err = empty_directory(&workdir, &listing).expect_err("changed");
+        assert_eq!(err.path, "d/e");
+        // Entries before `d/e` in the order of `read_dir` may be gone, as git removes them too.
+        assert_eq!(names_below(&workdir.join("d/e")), ["g", "new"]);
+        std::fs::remove_dir_all(&root).expect("remove the temporary directory");
+    }
+
+    /// A listed directory, or a parent of the replaced directory, that was replaced by a symbolic
+    /// link after it was listed is not followed: the directory the link points to is unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn directories_replaced_by_symbolic_links_after_they_were_listed_are_not_followed() {
+        let (root, workdir, outside) = worktree_and_outside("link-below");
+        let listing = list_directory(&workdir, "d".into()).expect("listed");
+        std::fs::remove_dir_all(workdir.join("d/e")).expect("remove directory");
+        std::os::unix::fs::symlink(outside.join("d/e"), workdir.join("d/e")).expect("link");
+        let err = empty_directory(&workdir, &listing).expect_err("changed");
+        assert_eq!(err.path, "d/e");
+        assert_eq!(names_below(&outside), ["d", "d/e", "d/e/g", "d/f"]);
+        std::fs::remove_dir_all(&root).expect("remove the temporary directory");
+
+        let (root, workdir, outside) = worktree_and_outside("link-parent");
+        std::fs::create_dir(workdir.join("p")).expect("create directory");
+        std::fs::rename(workdir.join("d"), workdir.join("p/d")).expect("move directory");
+        let listing = list_directory(&workdir, "p/d".into()).expect("listed");
+        std::fs::remove_dir_all(workdir.join("p")).expect("remove directory");
+        std::os::unix::fs::symlink(&outside, workdir.join("p")).expect("link");
+        let err = empty_directory(&workdir, &listing).expect_err("changed");
+        assert_eq!(err.path, "p");
+        assert_eq!(names_below(&outside), ["d", "d/e", "d/e/g", "d/f"]);
         std::fs::remove_dir_all(&root).expect("remove the temporary directory");
     }
 

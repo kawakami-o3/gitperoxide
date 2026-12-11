@@ -75,6 +75,13 @@ enum Shows {
     /// Where the filesystem ignores case: with `core.ignorecase` false, git refuses the scenario
     /// as git2 does.
     CaseInsensitive,
+    /// Depending on the order in which the filesystem lists a directory: git removes a
+    /// directory's entries in that order and stops at the first one it cannot remove, and git2
+    /// removes none of them. On ext4 the order follows a hash seeded per filesystem, so whether
+    /// git removes some entries before it stops can change from one machine to the next. These
+    /// runs are left out of the comparison; the testsuite checks that gitperoxide removes only
+    /// what git removes, whatever the order.
+    ListingOrder,
 }
 
 /// The scenarios and modes where git2 differs from git, as `<id> safe` or `<id> force`, in the
@@ -159,6 +166,124 @@ const DIFFERENCES: &[(&str, Shows)] = &[
         Shows::CaseSensitive,
     ),
     ("unmerged_link_target_changes force", Shows::CaseSensitive),
+    ("df_file_to_dir_missing safe", Shows::Everywhere),
+    ("df_file_to_dir_missing force", Shows::Everywhere),
+    ("df_file_to_dir_already_dir safe", Shows::Everywhere),
+    ("df_file_to_dir_already_dir force", Shows::Everywhere),
+    ("df_dir_to_file_untracked safe", Shows::Everywhere),
+    ("df_dir_to_file_untracked force", Shows::CaseSensitive),
+    ("df_dir_to_file_untracked_nested safe", Shows::Everywhere),
+    (
+        "df_dir_to_file_untracked_nested force",
+        Shows::CaseSensitive,
+    ),
+    ("df_dir_to_file_ignored safe", Shows::CaseSensitive),
+    ("df_dir_to_file_ignored force", Shows::CaseSensitive),
+    (
+        "df_dir_to_file_ignored_directory safe",
+        Shows::CaseSensitive,
+    ),
+    (
+        "df_dir_to_file_ignored_directory force",
+        Shows::CaseSensitive,
+    ),
+    (
+        "df_dir_to_file_ignored_and_untracked safe",
+        Shows::Everywhere,
+    ),
+    (
+        "df_dir_to_file_ignored_and_untracked force",
+        Shows::CaseSensitive,
+    ),
+    ("df_dir_to_file_empty_dir safe", Shows::CaseSensitive),
+    ("df_dir_to_file_empty_dir force", Shows::CaseSensitive),
+    ("df_dir_to_file_missing_dir safe", Shows::Everywhere),
+    ("df_dir_to_file_missing_dir force", Shows::Everywhere),
+    ("df_dir_to_file_file force", Shows::Everywhere),
+    ("df_dir_to_file_nested_repo safe", Shows::Everywhere),
+    ("df_dir_to_file_nested_repo force", Shows::CaseSensitive),
+    ("df_staged_deletion_file_to_dir safe", Shows::Everywhere),
+    ("df_staged_change_dir_to_file safe", Shows::Everywhere),
+    ("df_staged_addition_dir_to_file safe", Shows::CaseSensitive),
+    ("df_staged_deletion_dir_to_file safe", Shows::Everywhere),
+    ("df_new_file_dir_ignored_deep safe", Shows::Everywhere),
+    ("df_new_file_dir_empty safe", Shows::Everywhere),
+    (
+        "df_tracked_dir_target_removes_empty safe",
+        Shows::Everywhere,
+    ),
+    (
+        "df_tracked_dir_target_removes_empty force",
+        Shows::Everywhere,
+    ),
+    (
+        "df_tracked_dir_target_removes_ignored safe",
+        Shows::Everywhere,
+    ),
+    (
+        "df_tracked_dir_target_removes_ignored force",
+        Shows::Everywhere,
+    ),
+    ("df_tracked_dir_below_new_file safe", Shows::CaseInsensitive),
+    ("df_tracked_dir_below_new_file force", Shows::CaseSensitive),
+    (
+        "df_staged_deletion_dir_target_removes safe",
+        Shows::Everywhere,
+    ),
+    (
+        "df_staged_deletion_dir_target_removes force",
+        Shows::Everywhere,
+    ),
+    (
+        "df_staged_deletion_dir_untracked_target_removes safe",
+        Shows::Everywhere,
+    ),
+    ("df_order_changed_and_untracked force", Shows::CaseSensitive),
+    ("df_order_untracked_dot force", Shows::CaseSensitive),
+    ("df_order_untracked_dash force", Shows::CaseSensitive),
+    ("df_order_untracked_zero force", Shows::CaseSensitive),
+    ("df_order_new_file_dir_dot force", Shows::CaseSensitive),
+    ("df_dir_to_file_untracked_link safe", Shows::Everywhere),
+    ("df_dir_to_file_untracked_link force", Shows::CaseSensitive),
+    ("df_dir_to_file_link_outside force", Shows::Everywhere),
+    ("df_new_file_dir_ignored_link safe", Shows::Everywhere),
+    ("df_fail_one safe", Shows::Everywhere),
+    ("df_fail_first_of_two safe", Shows::Everywhere),
+    ("df_fail_second_of_two safe", Shows::Everywhere),
+    ("df_fail_one force", Shows::ListingOrder),
+    ("df_fail_first_of_two force", Shows::ListingOrder),
+    ("df_fail_second_of_two force", Shows::ListingOrder),
+    ("df_fail_ignored safe", Shows::Everywhere),
+    ("df_fail_ignored force", Shows::Everywhere),
+    ("fold_long_s_to_dir safe", Shows::CaseInsensitive),
+    ("fold_dir_to_long_s safe", Shows::CaseInsensitive),
+    ("fold_dir_to_long_s_untracked safe", Shows::CaseInsensitive),
+    ("fold_new_long_s_over_dir safe", Shows::CaseInsensitive),
+    ("fold_sharp_s_to_dir safe", Shows::CaseInsensitive),
+    ("fold_dir_to_sharp_s_untracked safe", Shows::CaseInsensitive),
+    ("fold_long_s_to_dir_case_off safe", Shows::CaseInsensitive),
+    ("fold_dir_to_long_s_case_off safe", Shows::CaseInsensitive),
+    (
+        "fold_dir_to_long_s_untracked_case_off safe",
+        Shows::CaseInsensitive,
+    ),
+    (
+        "fold_dir_to_long_s_untracked_case_off force",
+        Shows::CaseInsensitive,
+    ),
+    (
+        "fold_new_long_s_over_dir_case_off force",
+        Shows::CaseInsensitive,
+    ),
+    ("fold_sharp_s_to_dir_case_off safe", Shows::CaseInsensitive),
+    (
+        "fold_dir_to_sharp_s_untracked_case_off safe",
+        Shows::CaseInsensitive,
+    ),
+    (
+        "fold_dir_to_sharp_s_untracked_case_off force",
+        Shows::CaseInsensitive,
+    ),
 ];
 
 /// The recorded differences that show on this platform.
@@ -194,6 +319,7 @@ fn expected_differences() -> Vec<&'static str> {
             Shows::CaseSensitive => case_sensitive,
             Shows::CaseInsensitive => !case_sensitive,
             Shows::NotWindows => !cfg!(windows),
+            Shows::ListingOrder => false,
         })
         .map(|(id, _)| *id)
         .collect()
@@ -255,7 +381,12 @@ fn differences_from_git_are_the_recorded_ones() {
             .flat_map(|handle| handle.join().expect("comparison thread"))
             .collect()
     });
-    results.retain(|(_, difference)| difference.is_some());
+    results.retain(|(id, difference)| {
+        difference.is_some()
+            && !DIFFERENCES
+                .iter()
+                .any(|(run, shows)| *run == id.as_str() && *shows == Shows::ListingOrder)
+    });
     let differences: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
     let details: String = results
         .iter()
