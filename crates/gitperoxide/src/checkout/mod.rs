@@ -77,6 +77,49 @@
 //! that content, without conversion. Symbolic links in the worktree are never followed, neither
 //! when writing nor when removing.
 //!
+//! # Submodules
+//!
+//! Submodules (gitlinks, `160000`) are checked out as git checks them out without
+//! `submodule.recurse` or `--recurse-submodules`: their index entries change, and the files in a
+//! submodule's directory are neither written nor removed, except where the target tree replaces
+//! the submodule (below). Its `.git`, the commit it has checked out and its repository in
+//! `.git/modules` are never read, written or removed. The commit of a gitlink need not be in the
+//! repository.
+//!
+//! `submodule.recurse` is read from the configuration of the [`gix::Repository`] passed in: the
+//! files and environment that the options it was opened with let it read, with the includes
+//! they allow. `git -c` (`GIT_CONFIG_PARAMETERS`) is not read, and a repository opened with
+//! isolated options reads neither the global and system files nor includes. git may then update
+//! submodules where gitperoxide does not see the setting. To never hide more than git in that
+//! case, a submodule that the checkout writes into the index where the index has none at its
+//! path (whatever `HEAD` has: the directory of a submodule whose deletion is staged is shown as
+//! untracked) is refused where the worktree has a directory at its path with anything in it
+//! that the checkout does not remove:
+//! git updating the submodule refuses such a directory without a repository of its own, which
+//! keeps its files shown as untracked, and whether a repository in it is at the submodule's
+//! commit is not known without reading it.
+//!
+//! - The directory at a submodule's path counts as unchanged, whatever it holds. Nothing at the
+//!   path counts as missing, and a file or symbolic link as a modification, as for a file.
+//! - Writing a submodule creates its directory where there is none, after removing a file or
+//!   symbolic link at its path, and leaves a directory that is there as it is. For a submodule
+//!   that the index does not have, that directory holds nothing but directories and the files of
+//!   index entries that the checkout removes (see above).
+//! - Removing a submodule removes its directory only if it is empty. A directory with anything in
+//!   it, such as a checked-out submodule, and a file or symbolic link at its path remain, and are
+//!   reported in [`Outcome::not_removed`], as git warns about them; the index no longer has the
+//!   entry.
+//! - Where the target tree replaces a submodule by a file or symbolic link, or replaces a
+//!   directory that holds one by a file, its directory is replaced as other directories are (see
+//!   above): Safe refuses if anything but directories is in it, and Force if a `.git` is in it.
+//!   git removes the submodule with its repository in both modes.
+//! - Where the target tree has a file below a submodule that it removes, the submodule's directory
+//!   must be missing or empty, as git writes into the submodule otherwise.
+//!
+//! Unlike git, Safe refuses a file or symbolic link at the path of a submodule that the target
+//! tree changes or removes ([`LocalChangeKind::NotUpToDate`]), which git removes or leaves, and
+//! both modes refuse one marked assume-unchanged.
+//!
 //! # What is not supported
 //!
 //! The following are refused with [`Error::Unsupported`] before anything is changed, in both
@@ -105,8 +148,26 @@
 //!   differs only in case; with `core.ignoreCase` or `core.precomposeUnicode`, paths of the
 //!   target tree, or of the index after the checkout, that the filesystem would treat as the same
 //!   path
-//! - submodules and other modes than `100644`, `100755` and `120000` in `HEAD`, the index or the
+//! - other modes than `100644`, `100755`, `120000` and `160000` in `HEAD`, the index or the
 //!   target tree
+//! - submodules while `submodule.recurse` is set to anything but false: git then updates what is
+//!   in them
+//! - a submodule that the target tree removes and has a file below, where the submodule's
+//!   directory has anything in it, or where only the index has the submodule and the worktree a
+//!   directory at its path (git writes into the submodule); with [`Mode::Force`], one where a
+//!   file or symbolic link is at its path
+//! - with [`Mode::Force`], an unmerged submodule
+//! - a submodule that the checkout writes where the index has none, whatever `HEAD` has, and the
+//!   worktree has a directory at its path that holds, at any depth, a `.git`, or a file or
+//!   symbolic link other than one of an index entry that the checkout removes (git leaves it as
+//!   it is without `submodule.recurse`, but updates the submodule with it, which gitperoxide may
+//!   not see), or where the worktree has a directory of another case only, which a filesystem
+//!   that ignores case takes for the submodule's
+//! - a submodule whose name differs from another path's only in case or Unicode composition,
+//!   whatever `core.ignoreCase` says; with [`Mode::Force`], a new submodule where the worktree has
+//!   a directory of another case only (Safe refuses it as an untracked file in the way)
+//! - off Unix, the directory of a submodule to remove, or to write where the index has none, that
+//!   is a reparse point
 //! - off Unix, executable files unless `core.fileMode` is false, and symbolic links unless
 //!   `core.symlinks` is set to false: gix reads no executable bits there, and creates symbolic
 //!   links in two ways that git does not
@@ -149,7 +210,8 @@
 //! git recreates when it needs them.
 //!
 //! A file that cannot be removed does not fail the checkout: it remains in the worktree as an
-//! untracked file and is reported in [`Outcome::not_removed`], as git does. A file that cannot be
+//! untracked file and is reported in [`Outcome::not_removed`], as git does, and so does the
+//! directory of a submodule that is not empty. A file that cannot be
 //! written fails the checkout with [`Error::Write`] once all other files were handled, and the
 //! index is not written, as git does. A directory in the way of a file that cannot be emptied
 //! fails it at once, before any file is written; git stops there too, after writing the files
@@ -179,13 +241,19 @@ pub enum Mode {
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Outcome {
-    /// The number of files of removed paths that were removed from the worktree. Entries of
-    /// directories replaced by files are not counted.
+    /// The number of files of removed paths that were removed from the worktree, counting the
+    /// empty directories of removed submodules. Entries of directories replaced by files are not
+    /// counted.
     pub files_removed: usize,
-    /// The number of files written to the worktree.
+    /// The number of files written to the worktree, counting the directories created for
+    /// submodules. A submodule whose directory was there already is not counted.
     pub files_written: usize,
-    /// The files that could not be removed. They remain in the worktree, and the index no longer
-    /// tracks them.
+    /// The files that could not be removed, and the directories of removed submodules that could
+    /// not be removed: a checked-out submodule is one, whose error is
+    /// [`std::io::ErrorKind::DirectoryNotEmpty`], and a file or symbolic link at a submodule's
+    /// path another ([`std::io::ErrorKind::NotADirectory`]). They remain in the worktree, and the
+    /// index no longer tracks them. A submodule's directory in a directory that the target tree
+    /// replaces by a file is listed too, and then removed with that directory, as git does.
     pub not_removed: Vec<PathError>,
 }
 
