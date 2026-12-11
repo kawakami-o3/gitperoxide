@@ -419,10 +419,10 @@ impl Plan {
             let new_gitlink = is_gitlink(paths.target(path));
             let (worktree, blocker) = match found {
                 NewPath::State(worktree, blocker) => (worktree, blocker),
-                // The directory of a new submodule is left as it is, whatever it holds, as git
-                // leaves it; it is neither listed nor replaced. Paths below it whose deletion
-                // is staged keep their own decision. A directory found under another name only
-                // is refused, as git's result is not known.
+                // The directory of a new submodule is left as it is, as git leaves it; it is
+                // neither listed nor replaced, and `check_new_gitlinks` checks what it holds.
+                // Paths below it whose deletion is staged keep their own decision. A directory
+                // found under another name only is refused, as git's result is not known.
                 NewPath::Directory if new_gitlink => {
                     directories.insert(path);
                     if has_exact_name(workdir, path, precompose_unicode)? {
@@ -598,8 +598,9 @@ fn is_gitlink(entry: Option<Tree>) -> bool {
     entry.is_some_and(|entry| entry.mode == EntryMode::COMMIT)
 }
 
-/// Refuse to write submodules (gitlinks) that neither `HEAD` nor the index has where the
-/// worktree has a directory at their path holding anything that the checkout does not remove:
+/// Refuse to write submodules (gitlinks) into the index where it has none at their path, whatever
+/// `HEAD` has, and the worktree has a directory there holding anything that the checkout does
+/// not remove:
 /// a file, a symbolic link or a `.git`, at any depth, that is not the file of an index entry
 /// that the checkout removes. git without `submodule.recurse` leaves such a directory as it is,
 /// and what is in it is no longer shown as untracked. With `submodule.recurse` set in a
@@ -622,9 +623,11 @@ fn check_new_gitlinks(
     {
         return Ok(());
     }
-    for &path in decisions.keys() {
-        let new_gitlink = is_gitlink(paths.target(path))
-            && !is_gitlink(paths.head.get(path).copied())
+    for (&path, (decision, _)) in decisions {
+        // `HEAD` does not count: a directory whose submodule's deletion is staged is shown as
+        // untracked, and so is what is in it.
+        let new_gitlink = *decision == Decision::Write
+            && is_gitlink(paths.target(path))
             && !paths
                 .index
                 .get(path)
@@ -644,12 +647,14 @@ fn check_new_gitlinks(
             )
         {
             return Err(Error::Unsupported(format!(
-                "the directory at the path of the new submodule '{path}' is a reparse point"
+                "the directory at the path of the submodule '{path}', which the index does \
+                 not have, is a reparse point"
             )));
         }
         if holds_what_stays(workdir, path, paths, decisions)? {
             return Err(Error::Unsupported(format!(
-                "the new submodule '{path}' where the worktree has a directory with files that \
+                "the submodule '{path}', which the index does not have, where the worktree \
+                 has a directory with files that \
                  the checkout does not remove, as git updates the submodule if \
                  submodule.recurse is set in a configuration that is not visible here"
             )));

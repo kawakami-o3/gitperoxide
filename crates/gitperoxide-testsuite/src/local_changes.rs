@@ -1693,6 +1693,13 @@ pub fn all() -> Vec<Scenario> {
         s("st_rmcached_Mchg", &["sub G1 G2 - SUB1"]),
         s("st_rmcached_file", &["sub G1 - - C"]),
         s("st_rmcached_file_Msame", &["sub G1 G1 - C"]),
+        // The deletion of a gitlink is staged, a directory without a repository with an
+        // untracked file at its path: it is shown as untracked, and writing the gitlink would
+        // hide it.
+        s("st_rmcached_plain_Msame", &["sub G1 G1 - EMPTY"]).then(untracked_sub_u),
+        s("st_rmcached_plain_Mchg", &["sub G1 G2 - EMPTY"]).then(untracked_sub_u),
+        // The index replaces `HEAD`'s gitlink by `sub/x`; the target has the gitlink again.
+        s("st_g_to_dir_Mback", &["sub G1 G1 - EMPTY", "sub/x - - A A"]).then(untracked_sub_u),
         // Between gitlinks and files.
         s("t_file2g", &["sub A G1 A A"]),
         s("t_file2g_mod", &["sub A G1 A C"]),

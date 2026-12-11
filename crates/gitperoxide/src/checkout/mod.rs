@@ -91,8 +91,10 @@
 //! they allow. `git -c` (`GIT_CONFIG_PARAMETERS`) is not read, and a repository opened with
 //! isolated options reads neither the global and system files nor includes. git may then update
 //! submodules where gitperoxide does not see the setting. To never hide more than git in that
-//! case, a new submodule (one that neither `HEAD` nor the index has) is refused where the
-//! worktree has a directory at its path with anything in it that the checkout does not remove:
+//! case, a submodule that the checkout writes into the index where the index has none at its
+//! path (whatever `HEAD` has: the directory of a submodule whose deletion is staged is shown as
+//! untracked) is refused where the worktree has a directory at its path with anything in it
+//! that the checkout does not remove:
 //! git updating the submodule refuses such a directory without a repository of its own, which
 //! keeps its files shown as untracked, and whether a repository in it is at the submodule's
 //! commit is not known without reading it.
@@ -100,9 +102,9 @@
 //! - The directory at a submodule's path counts as unchanged, whatever it holds. Nothing at the
 //!   path counts as missing, and a file or symbolic link as a modification, as for a file.
 //! - Writing a submodule creates its directory where there is none, after removing a file or
-//!   symbolic link at its path, and leaves a directory that is there as it is. For a new
-//!   submodule, that directory holds nothing but directories and the files of index entries that
-//!   the checkout removes (see above).
+//!   symbolic link at its path, and leaves a directory that is there as it is. For a submodule
+//!   that the index does not have, that directory holds nothing but directories and the files of
+//!   index entries that the checkout removes (see above).
 //! - Removing a submodule removes its directory only if it is empty. A directory with anything in
 //!   it, such as a checked-out submodule, and a file or symbolic link at its path remain, and are
 //!   reported in [`Outcome::not_removed`], as git warns about them; the index no longer has the
@@ -155,14 +157,16 @@
 //!   directory at its path (git writes into the submodule); with [`Mode::Force`], one where a
 //!   file or symbolic link is at its path
 //! - with [`Mode::Force`], an unmerged submodule
-//! - a submodule that neither `HEAD` nor the index has, where the worktree has a directory at its
-//!   path that holds, at any depth, a `.git`, or a file or symbolic link other than one of an
-//!   index entry that the checkout removes (git leaves it as it is without `submodule.recurse`,
-//!   but updates the submodule with it, which gitperoxide may not see)
+//! - a submodule that the checkout writes where the index has none, whatever `HEAD` has, and the
+//!   worktree has a directory at its path that holds, at any depth, a `.git`, or a file or
+//!   symbolic link other than one of an index entry that the checkout removes (git leaves it as
+//!   it is without `submodule.recurse`, but updates the submodule with it, which gitperoxide may
+//!   not see)
 //! - a submodule whose name differs from another path's only in case or Unicode composition,
 //!   whatever `core.ignoreCase` says; with [`Mode::Force`], a new submodule where the worktree has
 //!   a directory of another case only (Safe refuses it as an untracked file in the way)
-//! - off Unix, the directory of a submodule to remove, or of a new one, that is a reparse point
+//! - off Unix, the directory of a submodule to remove, or to write where the index has none, that
+//!   is a reparse point
 //! - off Unix, executable files unless `core.fileMode` is false, and symbolic links unless
 //!   `core.symlinks` is set to false: gix reads no executable bits there, and creates symbolic
 //!   links in two ways that git does not

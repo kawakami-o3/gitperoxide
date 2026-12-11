@@ -1664,10 +1664,10 @@ struct Run {
     /// The nested repositories and `.git/modules`, right before and after the checkout.
     repositories_before: std::collections::BTreeMap<String, snapshot::RepositoryEntry>,
     repositories_after: std::collections::BTreeMap<String, snapshot::RepositoryEntry>,
-    /// The inodes of the directories at the gitlinks' paths of `HEAD` and the target tree, right
-    /// before and after the checkout.
-    gitlink_dirs_before: std::collections::BTreeMap<String, u64>,
-    gitlink_dirs_after: std::collections::BTreeMap<String, u64>,
+    /// The inode and ctime of the directories at the gitlinks' paths of `HEAD`, the index and the
+    /// target tree, right before and after the checkout.
+    gitlink_dirs_before: std::collections::BTreeMap<String, (u64, i128)>,
+    gitlink_dirs_after: std::collections::BTreeMap<String, (u64, i128)>,
     /// For a checkout that succeeded: whether `git diff` finds the worktree matches the index.
     worktree_matches_index: bool,
     /// For a checkout that succeeded: `git write-tree`.
@@ -1675,32 +1675,39 @@ struct Run {
     target_tree: String,
 }
 
-/// The paths of the gitlinks of `HEAD` (if any) and of `target`.
-fn gitlink_paths(repo: &Path, target: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for commit in ["HEAD", target] {
-        let listed = git::output(repo, &["ls-tree", "-r", "-z", commit]);
+/// The paths of the gitlinks of `HEAD` (if any), the index (any stage) and `target`.
+fn gitlink_paths(repo: &Path, target: &str) -> std::collections::BTreeSet<String> {
+    let listings = [
+        git::output(repo, &["ls-tree", "-r", "-z", "HEAD"]),
+        git::output(repo, &["ls-files", "-s", "-z"]),
+        git::output(repo, &["ls-tree", "-r", "-z", target]),
+    ];
+    let mut paths = std::collections::BTreeSet::new();
+    for listed in listings {
         for entry in listed.stdout.split(|&byte| byte == 0) {
             let entry = String::from_utf8_lossy(entry);
             if let Some((meta, path)) = entry.split_once('\t')
                 && meta.starts_with("160000 ")
             {
-                paths.push(path.to_owned());
+                paths.insert(path.to_owned());
             }
         }
     }
     paths
 }
 
-/// The inodes of the directories (not symbolic links) at `paths`.
-fn directory_inodes(repo: &Path, paths: &[String]) -> std::collections::BTreeMap<String, u64> {
+/// The inode and ctime of the directories (not symbolic links) at `paths`.
+fn directory_identities(
+    repo: &Path,
+    paths: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeMap<String, (u64, i128)> {
     paths
         .iter()
         .filter_map(|path| {
             let metadata = std::fs::symlink_metadata(repo.join(path)).ok()?;
             metadata
                 .is_dir()
-                .then(|| (path.clone(), snapshot::inode(&metadata)))
+                .then(|| (path.clone(), snapshot::inode_and_ctime(&metadata)))
         })
         .collect()
 }
@@ -1720,7 +1727,7 @@ fn run_scenario(driver: &dyn Driver, id: &str, format: Format, mode: Mode) -> Ru
     let outside_before = outside();
 
     let gitlinks = gitlink_paths(&repo.path, &repo.target_commit);
-    let gitlink_dirs = || directory_inodes(&repo.path, &gitlinks);
+    let gitlink_dirs = || directory_identities(&repo.path, &gitlinks);
     let gitlink_dirs_before = gitlink_dirs();
     let repositories_before = snapshot::repositories(&repo.path);
     let result = driver.checkout_tree(&repo.path, &repo.target_commit, mode);
@@ -1839,10 +1846,11 @@ fn local(id: &str, safe: Expect, force: Expect) {
                 ours.repositories_after, ours.repositories_before,
                 "{context} gitperoxide: a nested repository or .git/modules changed"
             );
-            // The directory at a submodule's path that git keeps is kept by gitperoxide too,
-            // not made anew. Both make it anew where it is emptied by removing files.
-            for (path, inode) in &git.gitlink_dirs_after {
-                if git.gitlink_dirs_before.get(path) == Some(inode) {
+            // The directory at a submodule's path that git leaves untouched (same inode and
+            // ctime) is left untouched by gitperoxide too, not made anew. Both make it anew
+            // where it is emptied by removing files.
+            for (path, identity) in &git.gitlink_dirs_after {
+                if git.gitlink_dirs_before.get(path) == Some(identity) {
                     assert_eq!(
                         ours.gitlink_dirs_after.get(path),
                         ours.gitlink_dirs_before.get(path),
@@ -2550,8 +2558,10 @@ scenarios! {
     // git updates the submodule with `submodule.recurse` set where gitperoxide cannot see it, and
     // then refuses a directory without a repository of its own.
     add_plaindir: "add_plaindir" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
-    add_clone_same: "add_clone_same" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
-    add_clone_other: "add_clone_other" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    add_clone_same: "add_clone_same" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    add_clone_other: "add_clone_other" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
     add_file: "add_file" => both_refuse(UntrackedWouldBeOverwritten, "sub"), ok();
     // Intended difference: Safe refuses ignored files in the way, as for files.
     add_ignored: "add_ignored" =>
@@ -2565,10 +2575,13 @@ scenarios! {
         on_folding(Differ(Seen::Ok, refusal(UntrackedWouldBeOverwritten, "sub"))),
         on_folding(Differ(Seen::Ok, Unsupported));
     add_emptydir_nested: "add_emptydir_nested" => ok(), ok();
-    add_plaindir_deep: "add_plaindir_deep" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
-    add_clone_same_untr: "add_clone_same_untr" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    add_plaindir_deep: "add_plaindir_deep" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    add_clone_same_untr: "add_clone_same_untr" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
     add_gitfile: "add_gitfile" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
-    add_gitfile_untr: "add_gitfile_untr" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    add_gitfile_untr: "add_gitfile_untr" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
     add_bare_git: "add_bare_git" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
     // git updates the submodule: it refuses `rec_add_plain`, and moves the repository of
     // `rec_add_clone` into `.git/modules`.
@@ -2617,15 +2630,23 @@ scenarios! {
     st_add_m_other: "st_add_M_other" => both_refuse(WouldOverwrite, "sub"), ok();
     st_rmcached_mrm: "st_rmcached_Mrm" => ok(), ok();
     st_rmcached_mrm_empty: "st_rmcached_Mrm_empty" => ok(), ok();
-    st_rmcached_msame: "st_rmcached_Msame" => ok(), ok();
+    // Intended difference: writing the gitlink would hide what is in its directory, which is
+    // shown as untracked while the deletion is staged.
+    st_rmcached_msame: "st_rmcached_Msame" => ok(), Differ(Seen::Ok, Unsupported);
     st_rmcached_msame_empty: "st_rmcached_Msame_empty" => ok(), ok();
-    st_rmcached_mchg: "st_rmcached_Mchg" => both_refuse(WouldOverwrite, "sub"), ok();
+    st_rmcached_mchg: "st_rmcached_Mchg" =>
+        both_refuse(WouldOverwrite, "sub"), Differ(Seen::Ok, Unsupported);
     st_rmcached_file: "st_rmcached_file" => both_refuse(UntrackedWouldBeRemoved, "sub"), ok();
     st_rmcached_file_msame: "st_rmcached_file_Msame" => ok(), ok();
+    st_rmcached_plain_msame: "st_rmcached_plain_Msame" => ok(), Differ(Seen::Ok, Unsupported);
+    st_rmcached_plain_mchg: "st_rmcached_plain_Mchg" =>
+        both_refuse(WouldOverwrite, "sub"), Differ(Seen::Ok, Unsupported);
+    st_g_to_dir_mback: "st_g_to_dir_Mback" => ok(), Differ(Seen::Ok, Unsupported);
     // Between gitlinks and files.
     t_file2g: "t_file2g" => ok(), ok();
     t_file2g_mod: "t_file2g_mod" => both_refuse(NotUpToDate, "sub"), ok();
-    t_file2g_dirat: "t_file2g_dirat" => both_refuse(NotUpToDate, "sub"), Differ(Seen::Ok, Unsupported);
+    t_file2g_dirat: "t_file2g_dirat" =>
+        both_refuse(NotUpToDate, "sub"), Differ(Seen::Ok, Unsupported);
     t_file2g_dirat_plain: "t_file2g_dirat_plain" =>
         both_refuse(NotUpToDate, "sub"), Differ(Seen::Ok, Unsupported);
     t_g2file_empty: "t_g2file_empty" => ok(), ok();
@@ -2649,7 +2670,8 @@ scenarios! {
     t_dir2g: "t_dir2g" => ok(), ok();
     t_dir2g_untr: "t_dir2g_untr" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
     t_dir2g_mod: "t_dir2g_mod" => both_refuse(NotUpToDate, "sub/x"), ok();
-    t_dir2g_nested: "t_dir2g_nested" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    t_dir2g_nested: "t_dir2g_nested" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
     t_g2dir_empty: "t_g2dir_empty" => ok(), ok();
     t_g2dir_absent: "t_g2dir_absent" => ok(), ok();
     // Intended differences: git writes into the submodule's directory.
@@ -2664,7 +2686,8 @@ scenarios! {
     // Intended difference: git drops the target's gitlink and keeps the staged `sub/x`.
     st_dir_m_g: "st_dir_M_g" => Differ(Seen::Ok, refusal(WouldOverwrite, "sub/x")), ok();
     st_g_over_dir: "st_g_over_dir" => ok(), Differ(Seen::Ok, Unsupported);
-    st_del_new_g: "st_del_new_g" => both_refuse(UntrackedWouldBeRemoved, "sub/x"), Differ(Seen::Ok, Unsupported);
+    st_del_new_g: "st_del_new_g" =>
+        both_refuse(UntrackedWouldBeRemoved, "sub/x"), Differ(Seen::Ok, Unsupported);
     st_del_new_g_empty: "st_del_new_g_empty" => ok(), ok();
     g_renamed_in_case: "g_renamed_in_case" =>
         Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);

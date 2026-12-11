@@ -254,9 +254,22 @@ pub fn inodes(root: &Path) -> BTreeMap<String, u64> {
         .collect()
 }
 
-/// The inode of `metadata`. Off Unix it is 0.
-pub fn inode(metadata: &std::fs::Metadata) -> u64 {
-    identity(metadata).0
+/// The inode and the status change time (ctime, in nanoseconds) of `metadata`, which tell a
+/// directory made anew from the one that was there even where its inode number is reused. Off
+/// Unix both are 0.
+#[cfg(unix)]
+pub fn inode_and_ctime(metadata: &std::fs::Metadata) -> (u64, i128) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        metadata.ino(),
+        i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec()),
+    )
+}
+
+/// The inode and the status change time of `metadata`. Off Unix both are 0.
+#[cfg(not(unix))]
+pub fn inode_and_ctime(_metadata: &std::fs::Metadata) -> (u64, i128) {
+    (0, 0)
 }
 
 #[cfg(unix)]
