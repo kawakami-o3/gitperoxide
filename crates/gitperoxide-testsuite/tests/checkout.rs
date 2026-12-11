@@ -665,26 +665,91 @@ fn paths_of_the_target_that_the_filesystem_treats_as_one_are_not_supported() {
     });
 }
 
+/// A gitlink to a commit that is in no repository: its commit is never read.
 #[test]
-fn submodules_are_not_supported() {
+fn gitlinks_to_commits_that_are_not_in_the_repository() {
     let submodule = |format| match format {
         Format::Sha1 => "1".repeat(40),
         Format::Sha256 => "1".repeat(64),
     };
-    unsupported("has mode 160000", |format| {
+    compare_success(|format| {
         Repo::new(
             format,
             BASE,
             &[(File, "a", "a\n"), (Submodule, "other", &submodule(format))],
         )
     });
-    unsupported("has mode 160000", |format| {
+    compare_success(|format| {
         Repo::new(
             format,
             &[(File, "a", "a\n"), (Submodule, "other", &submodule(format))],
             BASE,
         )
     });
+}
+
+/// A `submodule.recurse` value that is not a boolean is refused with submodules, as git fails on
+/// it; without submodules it does not matter.
+#[test]
+fn submodule_recurse_values_that_are_not_booleans_are_not_supported() {
+    let submodule = |format| match format {
+        Format::Sha1 => "1".repeat(40),
+        Format::Sha256 => "1".repeat(64),
+    };
+    // Set once the repository is built, as git fails on it.
+    let configured = |repo: Repo| {
+        repo.git(&["config", "submodule.recurse", "sometimes"]);
+        repo
+    };
+    unsupported("submodule.recurse value that is not a boolean", |format| {
+        configured(Repo::new(
+            format,
+            BASE,
+            &[(File, "a", "a\n"), (Submodule, "other", &submodule(format))],
+        ))
+    });
+    for format in Format::ALL {
+        for mode in Mode::ALL {
+            let repo = configured(Repo::new(format, BASE, &[(File, "a", "a\n")]));
+            checkout_with_gitperoxide(&repo.path, &repo.target_commit, mode, false)
+                .expect("no submodules");
+        }
+    }
+}
+
+/// An unmerged gitlink: Safe refuses the unmerged index, Force refuses the gitlink.
+#[test]
+fn unmerged_gitlinks_are_not_supported_with_force() {
+    for format in Format::ALL {
+        let ids = match format {
+            Format::Sha1 => ["1", "2", "3"].map(|digit| digit.repeat(40)),
+            Format::Sha256 => ["1", "2", "3"].map(|digit| digit.repeat(64)),
+        };
+        let setup = || {
+            let repo = Repo::new(format, BASE, &[(File, "a", "a\n")]);
+            let info: String = ids
+                .iter()
+                .enumerate()
+                .map(|(stage, id)| format!("160000 {id} {}\tsub\n", stage + 1))
+                .collect();
+            git::run_with(
+                &repo.path,
+                &["update-index", "--index-info"],
+                info.as_bytes(),
+                &[],
+            );
+            repo
+        };
+        let repo = setup();
+        refused(&repo, &repo.target_commit, Mode::Safe, false, |err| {
+            matches!(err, checkout::Error::Unmerged)
+        });
+        let repo = setup();
+        refused(&repo, &repo.target_commit, Mode::Force, false, |err| {
+            matches!(err, checkout::Error::Unsupported(message)
+                if message.contains("unmerged submodule 'sub'"))
+        });
+    }
 }
 
 /// gix #1783: a delayed process filter lost the executable bit. Filters are not supported, so
@@ -1548,6 +1613,9 @@ struct Run {
     identities_after: std::collections::BTreeMap<String, snapshot::FileIdentity>,
     outside_before: (Vec<snapshot::Item>, std::collections::BTreeMap<String, u64>),
     outside_after: (Vec<snapshot::Item>, std::collections::BTreeMap<String, u64>),
+    /// The nested repositories and `.git/modules`, right before and after the checkout.
+    repositories_before: std::collections::BTreeMap<String, snapshot::RepositoryEntry>,
+    repositories_after: std::collections::BTreeMap<String, snapshot::RepositoryEntry>,
     /// For a checkout that succeeded: whether `git diff` finds the worktree matches the index.
     worktree_matches_index: bool,
     /// For a checkout that succeeded: `git write-tree`.
@@ -1569,7 +1637,9 @@ fn run_scenario(driver: &dyn Driver, id: &str, format: Format, mode: Mode) -> Ru
     };
     let outside_before = outside();
 
+    let repositories_before = snapshot::repositories(&repo.path);
     let result = driver.checkout_tree(&repo.path, &repo.target_commit, mode);
+    let repositories_after = snapshot::repositories(&repo.path);
 
     let index_after = read_index();
     let mut lock = repo.index_path().into_os_string();
@@ -1599,6 +1669,8 @@ fn run_scenario(driver: &dyn Driver, id: &str, format: Format, mode: Mode) -> Ru
         identities_after,
         outside_before,
         outside_after,
+        repositories_before,
+        repositories_after,
         worktree_matches_index,
         tree,
         target_tree: repo.target_tree.clone(),
@@ -1674,6 +1746,11 @@ fn local(id: &str, safe: Expect, force: Expect) {
                     "{context} {name}: the directory outside the worktree changed"
                 );
             }
+            // git changes submodules in some scenarios that gitperoxide refuses.
+            assert_eq!(
+                ours.repositories_after, ours.repositories_before,
+                "{context} gitperoxide: a nested repository or .git/modules changed"
+            );
             let (seen_git, seen_ours) = (seen(&git.result), seen(&ours.result));
             match expect {
                 Expect::Both(expected) => {
@@ -1806,9 +1883,8 @@ fn both_refuse(kind: Refusal, path: &str) -> Expect {
     Both(refusal(kind, path))
 }
 
-/// `expect` where the filesystem folds case, as APFS folds `\u{17f}` and `s`, and success
-/// elsewhere, where the names are different.
-#[cfg(unix)]
+/// `expect` where the filesystem folds case, as APFS folds `SUB` and `sub`, or `\u{17f}` and
+/// `s`, and success elsewhere, where the names are different.
 fn on_folding(expect: Expect) -> Expect {
     if filesystem_ignores_case() {
         expect
@@ -2364,6 +2440,147 @@ scenarios! {
     #[cfg(unix)]
     fold_dir_to_sharp_s_untracked_case_off: "fold_dir_to_sharp_s_untracked_case_off" =>
         on_folding(both_refuse(WouldLoseUntrackedFiles, "\u{df}")), ok();
+    // Submodules (gitlinks), as git handles them without `submodule.recurse`: the index entry
+    // changes, the directory at its path is created where there is none and removed where it is
+    // empty, and nothing in it is read, written or removed. Nested repositories and
+    // `.git/modules` are unchanged by gitperoxide in every scenario.
+    // The target adds a gitlink.
+    add_absent: "add_absent" => ok(), ok();
+    add_emptydir: "add_emptydir" => ok(), ok();
+    add_plaindir: "add_plaindir" => ok(), ok();
+    add_clone_same: "add_clone_same" => ok(), ok();
+    add_clone_other: "add_clone_other" => ok(), ok();
+    add_file: "add_file" => both_refuse(UntrackedWouldBeOverwritten, "sub"), ok();
+    // Intended difference: Safe refuses ignored files in the way, as for files.
+    add_ignored: "add_ignored" =>
+        Differ(Seen::Ok, refusal(UntrackedWouldBeOverwritten, "sub")), ok();
+    add_nested_absent: "add_nested_absent" => ok(), ok();
+    add_nested_file: "add_nested_file" => both_refuse(UntrackedWouldBeOverwritten, "x"), ok();
+    add_two_level: "add_two_level" => ok(), ok();
+    // Intended difference where the filesystem ignores case: a directory of another case only
+    // is not taken for the submodule's.
+    add_other_case: "add_other_case" =>
+        on_folding(Differ(Seen::Ok, refusal(UntrackedWouldBeOverwritten, "sub"))),
+        on_folding(Differ(Seen::Ok, Unsupported));
+    // The target changes a gitlink: only the index changes.
+    chg_clone_old: "chg_clone_old" => ok(), ok();
+    chg_clone_new: "chg_clone_new" => ok(), ok();
+    chg_clone_third: "chg_clone_third" => ok(), ok();
+    chg_clone_dirty: "chg_clone_dirty" => ok(), ok();
+    chg_gitfile: "chg_gitfile" => ok(), ok();
+    chg_emptydir: "chg_emptydir" => ok(), ok();
+    chg_absent: "chg_absent" => ok(), ok();
+    chg_plaindir: "chg_plaindir" => ok(), ok();
+    // Intended difference: git removes the file and creates the directory.
+    chg_file: "chg_file" => Differ(Seen::Ok, refusal(NotUpToDate, "sub")), ok();
+    chg_brokenhead: "chg_brokenhead" => ok(), ok();
+    // Intended difference: git does not check an assume-unchanged gitlink.
+    au_chg_file: "au_chg_file" =>
+        Differ(Seen::Ok, refusal(NotUpToDate, "sub")),
+        Differ(Seen::Ok, refusal(NotUpToDate, "sub"));
+    // The target removes a gitlink: a directory with anything in it stays, and is reported as
+    // not removed.
+    rm_clone: "rm_clone" => ok(), ok();
+    rm_clone_other: "rm_clone_other" => ok(), ok();
+    rm_gitfile: "rm_gitfile" => ok(), ok();
+    rm_emptydir: "rm_emptydir" => ok(), ok();
+    rm_emptydir_nested: "rm_emptydir_nested" => ok(), ok();
+    rm_clone_nested: "rm_clone_nested" => ok(), ok();
+    rm_absent: "rm_absent" => ok(), ok();
+    rm_plaindir: "rm_plaindir" => ok(), ok();
+    // Intended difference: git leaves the file.
+    rm_file: "rm_file" => Differ(Seen::Ok, refusal(NotUpToDate, "sub")), ok();
+    // The target has the gitlink of HEAD.
+    same_clone_other: "same_clone_other" => ok(), ok();
+    same_absent: "same_absent" => ok(), ok();
+    same_file: "same_file" => ok(), ok();
+    // Staged gitlinks.
+    st_i_eq_m: "st_I_eq_M" => ok(), ok();
+    st_i_other: "st_I_other" => both_refuse(WouldOverwrite, "sub"), ok();
+    st_hm_i_other: "st_HM_I_other" => ok(), ok();
+    st_add_clone: "st_add_clone" => ok(), ok();
+    st_add_empty: "st_add_empty" => ok(), ok();
+    st_add_m_same: "st_add_M_same" => ok(), ok();
+    st_add_m_other: "st_add_M_other" => both_refuse(WouldOverwrite, "sub"), ok();
+    st_rmcached_mrm: "st_rmcached_Mrm" => ok(), ok();
+    st_rmcached_mrm_empty: "st_rmcached_Mrm_empty" => ok(), ok();
+    st_rmcached_msame: "st_rmcached_Msame" => ok(), ok();
+    st_rmcached_msame_empty: "st_rmcached_Msame_empty" => ok(), ok();
+    st_rmcached_mchg: "st_rmcached_Mchg" => both_refuse(WouldOverwrite, "sub"), ok();
+    st_rmcached_file: "st_rmcached_file" => both_refuse(UntrackedWouldBeRemoved, "sub"), ok();
+    st_rmcached_file_msame: "st_rmcached_file_Msame" => ok(), ok();
+    // Between gitlinks and files.
+    t_file2g: "t_file2g" => ok(), ok();
+    t_file2g_mod: "t_file2g_mod" => both_refuse(NotUpToDate, "sub"), ok();
+    t_file2g_dirat: "t_file2g_dirat" => both_refuse(NotUpToDate, "sub"), ok();
+    t_file2g_dirat_plain: "t_file2g_dirat_plain" => both_refuse(NotUpToDate, "sub"), ok();
+    t_g2file_empty: "t_g2file_empty" => ok(), ok();
+    t_g2file_emptysub: "t_g2file_emptysub" => ok(), ok();
+    t_g2file_absent: "t_g2file_absent" => ok(), ok();
+    // Intended differences: git removes the submodule with its repository, or the directory
+    // with what is in it.
+    t_g2file_clone: "t_g2file_clone" =>
+        Differ(Seen::Ok, refusal(WouldLoseUntrackedFiles, "sub")), Differ(Seen::Ok, Unsupported);
+    t_g2file_gitfile: "t_g2file_gitfile" =>
+        Differ(Seen::Ok, refusal(WouldLoseUntrackedFiles, "sub")), Differ(Seen::Ok, Unsupported);
+    t_g2file_plain: "t_g2file_plain" =>
+        Differ(Seen::Ok, refusal(WouldLoseUntrackedFiles, "sub")), ok();
+    t_g2file_ign: "t_g2file_ign" =>
+        Differ(Seen::Ok, refusal(WouldLoseUntrackedFiles, "sub")), ok();
+    // A gitlink in a directory that the target replaces by a file.
+    t_dirwithg2file: "t_dirwithg2file" =>
+        Differ(Seen::Ok, refusal(WouldLoseUntrackedFiles, "d")), Differ(Seen::Ok, Unsupported);
+    t_dirwithg2file_empty: "t_dirwithg2file_empty" => ok(), ok();
+    // Between gitlinks and directories.
+    t_dir2g: "t_dir2g" => ok(), ok();
+    t_dir2g_untr: "t_dir2g_untr" => ok(), ok();
+    t_dir2g_mod: "t_dir2g_mod" => both_refuse(NotUpToDate, "sub/x"), ok();
+    t_dir2g_nested: "t_dir2g_nested" => ok(), ok();
+    t_g2dir_empty: "t_g2dir_empty" => ok(), ok();
+    t_g2dir_absent: "t_g2dir_absent" => ok(), ok();
+    // Intended differences: git writes into the submodule's directory.
+    t_g2dir_clone: "t_g2dir_clone" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    t_g2dir_clone_collide: "t_g2dir_clone_collide" =>
+        Differ(refusal(UntrackedWouldBeOverwritten, "sub/f"), Unsupported),
+        Differ(Seen::Ok, Unsupported);
+    st_g_m_dir: "st_g_M_dir" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    st_g_m_dir_empty: "st_g_M_dir_empty" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    // Intended difference: git drops the target's gitlink and keeps the staged `sub/x`.
+    st_dir_m_g: "st_dir_M_g" => Differ(Seen::Ok, refusal(WouldOverwrite, "sub/x")), ok();
+    st_g_over_dir: "st_g_over_dir" => ok(), Differ(Seen::Ok, Unsupported);
+    st_del_new_g: "st_del_new_g" => both_refuse(UntrackedWouldBeRemoved, "sub/x"), ok();
+    st_del_new_g_empty: "st_del_new_g_empty" => ok(), ok();
+    g_renamed_in_case: "g_renamed_in_case" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    // `submodule.recurse`: git updates the submodule, or treats it as without the setting.
+    rec_chg: "rec_chg" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    rec_rm: "rec_rm" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    rec_nogm_chg: "rec_nogm_chg" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    rec_false_chg: "rec_false_chg" => ok(), ok();
+    // Symbolic links at gitlink paths.
+    #[cfg(unix)]
+    add_symlink: "add_symlink" => both_refuse(UntrackedWouldBeOverwritten, "sub"), ok();
+    // Intended differences: git removes the link and creates the directory, or leaves it.
+    #[cfg(unix)]
+    chg_symlink: "chg_symlink" => Differ(Seen::Ok, refusal(NotUpToDate, "sub")), ok();
+    #[cfg(unix)]
+    rm_symlink: "rm_symlink" => Differ(Seen::Ok, refusal(NotUpToDate, "sub")), ok();
+    #[cfg(unix)]
+    t_sym2g: "t_sym2g" => ok(), ok();
+    // Intended difference: git removes the link itself and writes the file.
+    #[cfg(unix)]
+    g_to_file_link: "g_to_file_link" => Differ(Seen::Ok, refusal(NotUpToDate, "sub")), ok();
+    #[cfg(unix)]
+    t_g2sym_clone: "t_g2sym_clone" =>
+        Differ(Seen::Ok, refusal(WouldLoseUntrackedFiles, "sub")), Differ(Seen::Ok, Unsupported);
+    #[cfg(unix)]
+    t_g2sym_empty: "t_g2sym_empty" => ok(), ok();
+    // Intended difference: a symbolic link at the parent of a gitlink to remove is not supported.
+    #[cfg(unix)]
+    g_rm_link_dir_parent: "g_rm_link_dir_parent" =>
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
 }
 
 /// gitperoxide reports every path that would lose a local change, in the order git checks them,

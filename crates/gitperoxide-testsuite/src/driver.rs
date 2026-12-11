@@ -259,7 +259,11 @@ impl Driver for GitCli {
         let mut not_removed = Vec::new();
         let mut failed = Vec::new();
         for line in stderr.lines() {
-            if let Some(rest) = line.strip_prefix("warning: unable to unlink '") {
+            // A file, or the directory of a submodule, that git could not remove.
+            let warning = line
+                .strip_prefix("warning: unable to unlink '")
+                .or_else(|| line.strip_prefix("warning: unable to rmdir '"));
+            if let Some(rest) = warning {
                 not_removed.extend(rest.split_once('\'').map(|(path, _)| path.to_owned()));
             } else if let Some(rest) = line.strip_prefix("error: unable to unlink old '") {
                 failed.extend(rest.split_once('\'').map(|(path, _)| path.to_owned()));

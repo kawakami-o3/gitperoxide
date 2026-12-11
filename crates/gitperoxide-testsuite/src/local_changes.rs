@@ -11,6 +11,10 @@
 //! same state: after the local changes, the index is refreshed with
 //! `git update-index --refresh`, except in scenarios whose subject is the file metadata itself,
 //! which set modification times explicitly.
+//!
+//! Scenarios with submodules (gitlinks) get a repository of their own outside the worktree, next to
+//! the directory `outside`, which the gitlinks point into and the submodules in the worktree are
+//! cloned from (`tasks/2026-12-06-design/checkout5-investigation.md`).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -39,6 +43,10 @@ pub enum Content {
     /// `../outside/f\n`: as a symbolic link at the worktree root, it points to the file `f` in
     /// the directory outside the worktree.
     OutsideFile,
+    /// A `.gitmodules` file for the submodule `sub`, with the URL `../src`.
+    Gitmodules,
+    /// For a gitlink: the commit S1, S2 or S3 (1 to 3) of the submodule's repository.
+    Commit(u8),
 }
 
 impl Content {
@@ -53,6 +61,8 @@ impl Content {
             Content::Empty => "",
             Content::Outside => "../outside\n",
             Content::OutsideFile => "../outside/f\n",
+            Content::Gitmodules => "[submodule \"sub\"]\n\tpath = sub\n\turl = ../src\n",
+            Content::Commit(_) => panic!("a gitlink has no content"),
         }
     }
 
@@ -66,6 +76,7 @@ impl Content {
             "E" => Content::Empty,
             "O" => Content::Outside,
             "Of" => Content::OutsideFile,
+            "GM" => Content::Gitmodules,
             other => panic!("unknown content {other:?}"),
         }
     }
@@ -83,6 +94,8 @@ pub enum Kind {
     /// A regular file (`100644`) with the content without its trailing newline: what git writes
     /// for a symbolic link of that content with `core.symlinks=false`.
     LinkText,
+    /// A submodule (`160000`) at the commit of the content.
+    Gitlink,
 }
 
 /// A file of a tree, the index or the worktree.
@@ -96,10 +109,17 @@ pub struct Item {
 
 impl Item {
     /// Parse a content token with an optional suffix: `*` for an executable file, `@` for a
-    /// symbolic link, `%` for a regular file with the link's content.
+    /// symbolic link, `%` for a regular file with the link's content. `G1`, `G2` and `G3` are
+    /// gitlinks to the commits S1, S2 and S3 of the submodule's repository.
     fn parse(token: &str) -> Option<Item> {
         if token == "-" {
             return None;
+        }
+        if let Some(n @ (b'1' | b'2' | b'3')) = token.strip_prefix('G').and_then(single_byte) {
+            return Some(Item {
+                content: Content::Commit(n - b'0'),
+                kind: Kind::Gitlink,
+            });
         }
         let (content, kind) = match token.as_bytes().last() {
             Some(b'*') => (&token[..token.len() - 1], Kind::Executable),
@@ -118,6 +138,7 @@ impl Item {
         match self.kind {
             Kind::File | Kind::Executable => self.content.as_str(),
             Kind::Symlink | Kind::LinkText => self.content.as_str().trim_end_matches('\n'),
+            Kind::Gitlink => panic!("a gitlink has no content"),
         }
     }
 
@@ -127,7 +148,16 @@ impl Item {
             Kind::File | Kind::LinkText => EntryKind::File,
             Kind::Executable => EntryKind::Executable,
             Kind::Symlink => EntryKind::Symlink,
+            Kind::Gitlink => EntryKind::Submodule,
         }
+    }
+}
+
+/// The byte of a one-byte string.
+fn single_byte(text: &str) -> Option<u8> {
+    match text.as_bytes() {
+        [byte] => Some(*byte),
+        _ => None,
     }
 }
 
@@ -146,6 +176,14 @@ enum Present {
     Item(Item),
     /// A directory with the file `inner`.
     Directory,
+    /// A directory, created empty if there is none; what is in it is left.
+    EmptyDirectory,
+    /// A clone of the submodule's repository with a `.git` directory, with the commit S1, S2
+    /// or S3 (1 to 3) checked out and detached.
+    Clone(u8),
+    /// A clone of the submodule's repository at S1 whose repository is in `.git/modules/<path>`
+    /// of the worktree's repository, with a `.git` file that points there by a relative path.
+    GitFile,
 }
 
 /// One path of a scenario.
@@ -163,8 +201,11 @@ impl PathSpec {
     /// for absent. An item is a content (`A`, `B`, `C`, `D`, `Bx`, `E` for empty, `O` and `Of`
     /// for paths outside the worktree), followed by `*` for an executable file, `@` for a
     /// symbolic link to the content without its newline, or `%` for a regular file with that
-    /// link's content. The index may also be `ITA` (intent-to-add) and the worktree `DIR` (a
-    /// directory).
+    /// link's content, or a gitlink `G1` to `G3` (not in the worktree). The index may also be
+    /// `ITA` (intent-to-add) and the worktree `DIR` (a directory with a file), `EMPTY` (a
+    /// directory, as git leaves it at a gitlink's path), `SUB1` to `SUB3` (a clone of the
+    /// submodule) or `GF1` (a clone with a `.git` file). `-` in the worktree of a path that `HEAD`
+    /// or the index has as a gitlink removes the empty directory git left there.
     fn parse(spec: &'static str) -> PathSpec {
         let tokens: Vec<&'static str> = spec.split(' ').collect();
         let [path, head, target, index, worktree] = tokens[..] else {
@@ -180,10 +221,38 @@ impl PathSpec {
             },
             worktree: match worktree {
                 "DIR" => Present::Directory,
-                other => Item::parse(other).map_or(Present::Absent, Present::Item),
+                "EMPTY" => Present::EmptyDirectory,
+                "GF1" => Present::GitFile,
+                other => match other.strip_prefix("SUB").and_then(single_byte) {
+                    Some(n @ (b'1' | b'2' | b'3')) => Present::Clone(n - b'0'),
+                    _ => Item::parse(other).map_or(Present::Absent, Present::Item),
+                },
             },
         }
     }
+}
+
+impl PathSpec {
+    /// Whether `HEAD` or the index has a gitlink at the path.
+    fn has_gitlink(&self) -> bool {
+        self.head.is_some_and(|item| item.kind == Kind::Gitlink)
+            || matches!(self.index, Staged::Item(item) if item.kind == Kind::Gitlink)
+    }
+}
+
+/// Create the submodules' repository at `dir` in `format`: the commit S1 with the file `f`
+/// (`s1`), its child S2 on `main` changing `f` to `s2`, and S3 on the branch `other`, a child of
+/// S1 adding the file `g` (`s3`). Return the ids of S1, S2 and S3, which are the same for every
+/// build, as git's identity and dates are fixed.
+fn submodule_source(dir: &Path, format: Format) -> [String; 3] {
+    git::init(dir, format, false);
+    let s1 = git::commit(dir, "f", "s1\n", "S1");
+    git::run(dir, &["branch", "other"]);
+    let s2 = git::commit(dir, "f", "s2\n", "S2");
+    git::run(dir, &["checkout", "--quiet", "other"]);
+    let s3 = git::commit(dir, "g", "s3\n", "S3");
+    git::run(dir, &["checkout", "--quiet", "main"]);
+    [s1, s2, s3]
 }
 
 /// A function that changes a built repository further.
@@ -263,6 +332,20 @@ impl Scenario {
         self
     }
 
+    /// Whether the scenario has gitlinks or submodules in the worktree.
+    fn uses_submodules(&self) -> bool {
+        let Build::Paths(paths) = &self.build else {
+            return false;
+        };
+        let gitlink = |item: Option<Item>| item.is_some_and(|item| item.kind == Kind::Gitlink);
+        paths.iter().any(|spec| {
+            gitlink(spec.head)
+                || gitlink(spec.target)
+                || matches!(spec.index, Staged::Item(item) if item.kind == Kind::Gitlink)
+                || matches!(spec.worktree, Present::Clone(_) | Present::GitFile)
+        })
+    }
+
     /// Build the scenario in a new temporary directory.
     pub fn build(&self, format: Format) -> Repo {
         let dir = tempfile::tempdir().expect("create temporary directory");
@@ -277,10 +360,18 @@ impl Scenario {
         for (key, value) in self.config {
             git::run(&path, &["config", key, value]);
         }
+        let source = dir.path().join("src");
+        let commits = if self.uses_submodules() {
+            submodule_source(&source, format)
+        } else {
+            Default::default()
+        };
         let mut repo = Repo {
             _dir: dir,
             path,
             outside,
+            source,
+            commits,
             target_commit: String::new(),
             target_tree: String::new(),
         };
@@ -310,6 +401,10 @@ pub struct Repo {
     /// A directory outside the worktree, next to it, which symbolic links in the worktree may
     /// point to as `../outside`. It has the file `x` and the directory `sub` with the file `y`.
     pub outside: PathBuf,
+    /// The repository of the submodules, next to the worktree, in scenarios with gitlinks.
+    pub source: PathBuf,
+    /// The commits S1, S2 and S3 of [`Repo::source`], in scenarios with gitlinks.
+    commits: [String; 3],
     /// The target commit.
     pub target_commit: String,
     /// The tree of the target commit.
@@ -339,6 +434,14 @@ fn make_writable(dir: &Path) {
 }
 
 impl Repo {
+    /// The content of `item` in a tree: its bytes, or for a gitlink the id of its commit.
+    fn content_of(&self, item: Item) -> String {
+        match item.content {
+            Content::Commit(n) => self.commit(n).to_owned(),
+            _ => item.bytes().to_owned(),
+        }
+    }
+
     /// Run git in the worktree, panic unless it succeeds, and return its trimmed output.
     pub fn git(&self, args: &[&str]) -> String {
         git::run(&self.path, args)
@@ -374,11 +477,12 @@ impl Repo {
                 }
             }
             Kind::Symlink => symlink(item.bytes(), &file),
+            Kind::Gitlink => panic!("a gitlink is not written to the worktree"),
         }
     }
 
-    /// Remove what is at `path` (other than a directory) and files in the way of its parents,
-    /// create the parents, and return the absolute path.
+    /// Remove what is at `path` (other than a directory with something in it) and files in the
+    /// way of its parents, create the parents, and return the absolute path.
     fn clear(&self, path: &str) -> PathBuf {
         let file = self.path.join(path);
         let mut parent = PathBuf::new();
@@ -394,6 +498,8 @@ impl Repo {
             }
         }
         std::fs::create_dir_all(file.parent().expect("a parent")).expect("create directories");
+        // The empty directory git leaves at a gitlink's path.
+        self.remove_empty_dir(path);
         self.remove_file(path);
         file
     }
@@ -450,6 +556,64 @@ impl Repo {
         let depth = Path::new(path).components().count();
         let target = format!("{}outside", "../".repeat(depth));
         std::os::unix::fs::symlink(target, link).expect("create symbolic link");
+    }
+
+    /// The id of the commit S1, S2 or S3 (`n` from 1 to 3) of the submodule's repository.
+    pub fn commit(&self, n: u8) -> &str {
+        &self.commits[usize::from(n) - 1]
+    }
+
+    /// Make `path` in the worktree a clone of the submodule's repository with a `.git`
+    /// directory, with the commit S`n` checked out and detached, replacing an empty directory.
+    pub fn clone_submodule(&self, path: &str, n: u8) {
+        self.remove_empty_dir(path);
+        let dir = self.path.join(path);
+        let dir = dir.to_str().expect("temporary paths are UTF-8");
+        let source = self.source.to_str().expect("temporary paths are UTF-8");
+        git::run(&self.path, &["clone", "--quiet", source, dir]);
+        git::run(
+            Path::new(dir),
+            &["checkout", "--quiet", "--detach", self.commit(n)],
+        );
+    }
+
+    /// Make `path` in the worktree a clone of the submodule's repository at S1 whose repository
+    /// is `.git/modules/<path>`, with a `.git` file that points there by a relative path, as
+    /// `git submodule` makes them.
+    pub fn clone_submodule_with_git_file(&self, path: &str) {
+        self.remove_empty_dir(path);
+        let dir = self.path.join(path);
+        let modules = self.path.join(".git/modules").join(path);
+        std::fs::create_dir_all(modules.parent().expect("a parent")).expect("create directories");
+        let as_str = |path: &Path| path.to_str().expect("temporary paths are UTF-8").to_owned();
+        let source = as_str(&self.source);
+        git::run(
+            &self.path,
+            &[
+                "clone",
+                "--quiet",
+                &format!("--separate-git-dir={}", as_str(&modules)),
+                &source,
+                &as_str(&dir),
+            ],
+        );
+        let depth = Path::new(path).components().count();
+        std::fs::write(
+            dir.join(".git"),
+            format!("gitdir: {}.git/modules/{path}\n", "../".repeat(depth)),
+        )
+        .expect("write the .git file");
+        git::run(&dir, &["checkout", "--quiet", "--detach", self.commit(1)]);
+    }
+
+    /// Remove the directory `path` in the worktree if it is empty.
+    fn remove_empty_dir(&self, path: &str) {
+        let dir = self.path.join(path);
+        let empty = std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir())
+            && std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none());
+        if empty {
+            std::fs::remove_dir(dir).expect("remove the empty directory");
+        }
     }
 
     /// Create the directory `path` in the worktree, with its parents.
@@ -514,33 +678,34 @@ fn executable(metadata: &std::fs::Metadata) -> bool {
 fn build_paths(repo: &mut Repo, paths: &[PathSpec]) {
     let keep = PathSpec::parse("keep A A A A");
     let paths: Vec<&PathSpec> = std::iter::once(&keep).chain(paths).collect();
-    let entries =
-        |items: Vec<(&'static str, Item)>| -> Vec<(EntryKind, &'static str, &'static str)> {
-            items
-                .into_iter()
-                .map(|(path, item)| (item.entry_kind(), path, item.bytes()))
-                .collect()
-        };
-    // HEAD, checked out by git with the scenario's configuration.
-    let head_tree = git::tree(
-        &repo.path,
-        &entries(
-            paths
-                .iter()
-                .filter_map(|spec| spec.head.map(|item| (spec.path, item)))
-                .collect(),
-        ),
+    let tree = |repo: &Repo, items: Vec<(&'static str, Item)>| -> String {
+        let entries: Vec<(EntryKind, &str, String)> = items
+            .into_iter()
+            .map(|(path, item)| (item.entry_kind(), path, repo.content_of(item)))
+            .collect();
+        let entries: Vec<(EntryKind, &str, &str)> = entries
+            .iter()
+            .map(|(kind, path, content)| (*kind, *path, content.as_str()))
+            .collect();
+        git::tree(&repo.path, &entries)
+    };
+    // HEAD, checked out by git with the scenario's configuration. Gitlinks get an empty
+    // directory.
+    let head_tree = tree(
+        repo,
+        paths
+            .iter()
+            .filter_map(|spec| spec.head.map(|item| (spec.path, item)))
+            .collect(),
     );
     let head = git::commit_tree(&repo.path, &head_tree, &[], "head");
     repo.git(&["reset", "--quiet", "--hard", &head]);
-    repo.target_tree = git::tree(
-        &repo.path,
-        &entries(
-            paths
-                .iter()
-                .filter_map(|spec| spec.target.map(|item| (spec.path, item)))
-                .collect(),
-        ),
+    repo.target_tree = tree(
+        repo,
+        paths
+            .iter()
+            .filter_map(|spec| spec.target.map(|item| (spec.path, item)))
+            .collect(),
     );
     repo.target_commit = git::commit_tree(&repo.path, &repo.target_tree, &[&head], "target");
 
@@ -556,6 +721,15 @@ fn build_paths(repo: &mut Repo, paths: &[PathSpec]) {
         match staged {
             Staged::Absent => {
                 repo.git(&["rm", "--cached", "--quiet", "--", spec.path]);
+            }
+            // Neither written to the worktree nor stored: the commit is not in the repository.
+            Staged::Item(item) if item.kind == Kind::Gitlink => {
+                repo.git(&[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{},{}", repo.content_of(item), spec.path),
+                ]);
             }
             Staged::Item(item) => {
                 repo.write_item(spec.path, item);
@@ -599,11 +773,26 @@ fn build_paths(repo: &mut Repo, paths: &[PathSpec]) {
             Present::Absent => {
                 if repo.has_name(spec.path) {
                     repo.remove_file(spec.path);
+                    if spec.has_gitlink() {
+                        repo.remove_empty_dir(spec.path);
+                    }
                 }
             }
             Present::Directory => {
                 repo.remove_file(spec.path);
                 repo.write(&format!("{}/inner", spec.path), Content::D.as_str());
+            }
+            Present::EmptyDirectory => {
+                repo.remove_file(spec.path);
+                repo.mkdir(spec.path);
+            }
+            Present::Clone(n) => {
+                repo.remove_file(spec.path);
+                repo.clone_submodule(spec.path, n);
+            }
+            Present::GitFile => {
+                repo.remove_file(spec.path);
+                repo.clone_submodule_with_git_file(spec.path);
             }
             Present::Item(item) => {
                 if !repo.has(spec.path, item) {
@@ -1415,11 +1604,164 @@ pub fn all() -> Vec<Scenario> {
             .map(|scenario| scenario.with_config(config)),
         );
     }
+    // Submodules (gitlinks), as git handles them without `submodule.recurse`
+    // (`tasks/2026-12-06-design/checkout5-investigation.md`). `G1` to `G3` point to the commits
+    // S1 to S3 of the submodule's repository, `SUB1` to `SUB3` are clones at those commits.
+    scenarios.extend([
+        // The target adds a gitlink.
+        s("add_absent", &["sub - G1 - -"]),
+        s("add_emptydir", &["sub - G1 - EMPTY"]),
+        s("add_plaindir", &["sub - G1 - EMPTY"]).then(untracked_sub_u),
+        s("add_clone_same", &["sub - G1 - SUB1"]),
+        s("add_clone_other", &["sub - G1 - SUB2"]).then(changes_in_sub),
+        s("add_file", &["sub - G1 - C"]),
+        s("add_ignored", &["sub - G1 - C"]).then(|repo| repo.exclude("sub")),
+        s("add_nested_absent", &["x/sub - G1 - -"]),
+        s("add_nested_file", &["x/sub - G1 - -"]).then(|repo| repo.write("x", Content::C.as_str())),
+        s("add_two_level", &["p A - A A", "p/sub - G1 - -"]),
+        s("add_other_case", &["sub - G1 - -"])
+            .with_config(IGNORE_CASE)
+            .then(|repo| repo.mkdir("SUB")),
+        // The target changes a gitlink.
+        s("chg_clone_old", &["sub G1 G2 G1 SUB1"]),
+        s("chg_clone_new", &["sub G1 G2 G1 SUB2"]),
+        s("chg_clone_third", &["sub G1 G2 G1 SUB3"]),
+        s("chg_clone_dirty", &["sub G1 G2 G1 SUB1"]).then(changes_in_sub),
+        s("chg_gitfile", &["sub G1 G2 G1 GF1"]),
+        s("chg_emptydir", &["sub G1 G2 G1 EMPTY"]),
+        s("chg_absent", &["sub G1 G2 G1 -"]),
+        s("chg_plaindir", &["sub G1 G2 G1 EMPTY"]).then(untracked_sub_u),
+        s("chg_file", &["sub G1 G2 G1 C"]),
+        s("chg_brokenhead", &["sub G1 G2 G1 EMPTY"]).then(|repo| {
+            repo.write("sub/.git/HEAD", "garbage\n");
+        }),
+        s("au_chg_file", &["sub G1 G2 G1 C"]).then(|repo| {
+            repo.git(&["update-index", "--assume-unchanged", "sub"]);
+        }),
+        // The target removes a gitlink.
+        s("rm_clone", &["sub G1 - G1 SUB1"]),
+        s("rm_clone_other", &["sub G1 - G1 SUB2"]).then(changes_in_sub),
+        s("rm_gitfile", &["sub G1 - G1 GF1"]),
+        s("rm_emptydir", &["sub G1 - G1 EMPTY"]),
+        s("rm_emptydir_nested", &["p/sub G1 - G1 EMPTY"]),
+        s("rm_clone_nested", &["p/sub G1 - G1 SUB1"]),
+        s("rm_absent", &["sub G1 - G1 -"]),
+        s("rm_plaindir", &["sub G1 - G1 EMPTY"]).then(untracked_sub_u),
+        s("rm_file", &["sub G1 - G1 C"]),
+        // The target has the gitlink of HEAD.
+        s("same_clone_other", &["sub G1 G1 G1 SUB2"]).then(changes_in_sub),
+        s("same_absent", &["sub G1 G1 G1 -"]),
+        s("same_file", &["sub G1 G1 G1 C"]),
+        // Staged gitlinks.
+        s("st_I_eq_M", &["sub G1 G2 G2 SUB1"]),
+        s("st_I_other", &["sub G1 G2 G3 SUB3"]),
+        s("st_HM_I_other", &["sub G1 G1 G2 SUB2"]),
+        s("st_add_clone", &["sub - - G1 SUB1"]),
+        s("st_add_empty", &["sub - - G1 EMPTY"]),
+        s("st_add_M_same", &["sub - G1 G1 SUB2"]),
+        s("st_add_M_other", &["sub - G2 G1 SUB1"]),
+        s("st_rmcached_Mrm", &["sub G1 - - SUB1"]),
+        s("st_rmcached_Mrm_empty", &["sub G1 - - EMPTY"]),
+        s("st_rmcached_Msame", &["sub G1 G1 - SUB1"]),
+        s("st_rmcached_Msame_empty", &["sub G1 G1 - EMPTY"]),
+        s("st_rmcached_Mchg", &["sub G1 G2 - SUB1"]),
+        s("st_rmcached_file", &["sub G1 - - C"]),
+        s("st_rmcached_file_Msame", &["sub G1 G1 - C"]),
+        // Between gitlinks and files.
+        s("t_file2g", &["sub A G1 A A"]),
+        s("t_file2g_mod", &["sub A G1 A C"]),
+        s("t_file2g_dirat", &["sub A G1 A SUB1"]),
+        s("t_file2g_dirat_plain", &["sub A G1 A A"]).then(untracked_sub_u),
+        s("t_g2file_empty", &["sub G1 A G1 EMPTY"]),
+        s("t_g2file_emptysub", &["sub G1 A G1 EMPTY"]).then(|repo| repo.mkdir("sub/e")),
+        s("t_g2file_absent", &["sub G1 A G1 -"]),
+        s("t_g2file_clone", &["sub G1 A G1 SUB1"]),
+        s("t_g2file_gitfile", &["sub G1 A G1 GF1"]),
+        s("t_g2file_plain", &["sub G1 A G1 EMPTY"]).then(untracked_sub_u),
+        s("t_g2file_ign", &["sub G1 A G1 EMPTY"]).then(|repo| {
+            untracked_sub_u(repo);
+            repo.exclude("u");
+        }),
+        // A gitlink in a directory that the target replaces by a file.
+        s(
+            "t_dirwithg2file",
+            &["d/x A - A A", "d/sub G1 - G1 SUB1", "d - B - -"],
+        ),
+        s(
+            "t_dirwithg2file_empty",
+            &["d/x A - A A", "d/sub G1 - G1 EMPTY", "d - B - -"],
+        ),
+        // Between gitlinks and directories.
+        s("t_dir2g", &["sub/x A - A A", "sub - G1 - -"]),
+        s("t_dir2g_untr", &["sub/x A - A A", "sub - G1 - -"]).then(untracked_sub_u),
+        s("t_dir2g_mod", &["sub/x A - A C", "sub - G1 - -"]),
+        s("t_dir2g_nested", &["sub/x A - A A", "sub - G1 - -"])
+            .then(|repo| repo.nested_repo("sub")),
+        s("t_g2dir_empty", &["sub G1 - G1 EMPTY", "sub/x - A - -"]),
+        s("t_g2dir_absent", &["sub G1 - G1 -", "sub/x - A - -"]),
+        s("t_g2dir_clone", &["sub G1 - G1 SUB1", "sub/x - A - -"]),
+        // The clone's `f` is in the way of the target's `sub/f`; the clone is made last.
+        s(
+            "t_g2dir_clone_collide",
+            &["sub/f - A - -", "sub G1 - G1 SUB1"],
+        ),
+        s("st_g_M_dir", &["sub - - G1 SUB1", "sub/x - A - -"]),
+        s("st_g_M_dir_empty", &["sub - - G1 EMPTY", "sub/x - A - -"]),
+        s("st_dir_M_g", &["sub/x - - B B", "sub - G1 - -"]),
+        s("st_g_over_dir", &["sub/x A A - A", "sub - - G1 EMPTY"]),
+        s("st_del_new_g", &["sub/x A - - A", "sub - G1 - -"]),
+        s("st_del_new_g_empty", &["sub/x A - - -", "sub - G1 - -"]),
+        // A gitlink renamed to a name that differs in case only.
+        s("g_renamed_in_case", &["Sub G1 - G1 EMPTY", "sub - G1 - -"]),
+        // `submodule.recurse`.
+        s("rec_chg", &[".gitmodules GM GM GM GM", "sub G1 G2 G1 SUB1"]).then(recurse_into_sub),
+        s("rec_rm", &[".gitmodules GM GM GM GM", "sub G1 - G1 SUB1"]).then(recurse_into_sub),
+        s("rec_nogm_chg", &["sub G1 G2 G1 SUB1"]).then(|repo| {
+            repo.git(&["config", "submodule.recurse", "true"]);
+        }),
+        s("rec_false_chg", &["sub G1 G2 G1 SUB1"]).then(|repo| {
+            repo.git(&["config", "submodule.recurse", "false"]);
+        }),
+    ]);
+    #[cfg(unix)]
+    scenarios.extend([
+        // Symbolic links at gitlink paths, the directory outside the worktree unchanged.
+        s("add_symlink", &["sub - G1 - O@"]),
+        s("chg_symlink", &["sub G1 G2 G1 O@"]),
+        s("rm_symlink", &["sub G1 - G1 O@"]),
+        s("t_sym2g", &["sub O@ G1 O@ O@"]),
+        s("g_to_file_link", &["sub G1 A G1 O@"]),
+        s("t_g2sym_clone", &["sub G1 O@ G1 SUB1"]),
+        s("t_g2sym_empty", &["sub G1 O@ G1 EMPTY"]),
+        s("g_rm_link_dir_parent", &["p/sub G1 - G1 EMPTY"]).then(|repo| {
+            std::fs::create_dir_all(repo.outside.join("p/sub")).expect("create outside");
+            std::fs::remove_dir_all(repo.path.join("p")).expect("remove directory");
+            std::os::unix::fs::symlink("../outside/p", repo.path.join("p")).expect("link");
+        }),
+    ]);
     scenarios
 }
 
+fn untracked_sub_u(repo: &Repo) {
+    repo.write("sub/u", Content::C.as_str());
+}
+
+/// Change the file `f` that the submodule tracks, and add an untracked `u`.
+fn changes_in_sub(repo: &Repo) {
+    repo.write("sub/f", Content::C.as_str());
+    untracked_sub_u(repo);
+}
+
+/// Make `sub` an active submodule with `submodule.recurse`, as `git submodule init` and the
+/// configuration would.
+fn recurse_into_sub(repo: &Repo) {
+    let url = repo.source.to_str().expect("temporary paths are UTF-8");
+    repo.git(&["config", "submodule.sub.url", url]);
+    repo.git(&["config", "submodule.sub.active", "true"]);
+    repo.git(&["config", "submodule.recurse", "true"]);
+}
+
 const FILEMODE_OFF: &[(&str, &str)] = &[("core.fileMode", "false")];
-#[cfg(unix)]
 const IGNORE_CASE: &[(&str, &str)] = &[("core.ignoreCase", "true")];
 #[cfg(unix)]
 const CASE_OFF: &[(&str, &str)] = &[("core.ignoreCase", "false")];

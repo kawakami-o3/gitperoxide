@@ -16,13 +16,16 @@ pub struct Snapshot {
     pub flags: String,
     /// The paths of the index entries added with intent-to-add.
     pub intent_to_add: Vec<String>,
-    /// Every directory, file and symbolic link below the worktree root, `.git` excluded.
+    /// Every directory, file and symbolic link below the worktree root, `.git` excluded, and the
+    /// `.git` of nested repositories without their content.
     pub worktree: Vec<Item>,
     /// What `HEAD` points to: the ref name if it is symbolic, and the object id if it resolves.
     pub head: String,
     /// All refs.
     pub refs: String,
-    /// `git status --porcelain=v2 --untracked-files=all`, without refreshing the index.
+    /// `git status --porcelain=v2 --untracked-files=all`, without refreshing the index: its exit
+    /// status, standard output and standard error, as git fails on some states (a symbolic link
+    /// at a submodule's path).
     pub status: String,
 }
 
@@ -61,9 +64,29 @@ impl Snapshot {
             worktree: worktree(dir),
             head,
             refs: run(&["for-each-ref", "--format=%(objectname) %(refname)"]),
-            status: run(&["status", "--porcelain=v2", "--untracked-files=all"]),
+            status: status(dir),
         }
     }
+}
+
+/// `git status --porcelain=v2 --untracked-files=all` in `dir`, without refreshing the index or
+/// the index of a submodule: the exit status, standard output and standard error.
+fn status(dir: &Path) -> String {
+    let out = git::output(
+        dir,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--untracked-files=all",
+        ],
+    );
+    format!(
+        "{}\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
 }
 
 /// An entry of the worktree.
@@ -89,23 +112,35 @@ pub enum ItemKind {
     },
     /// A symbolic link to the target.
     Symlink(String),
+    /// The `.git` file or directory of a nested repository, whose content is not compared: it
+    /// holds absolute paths and times that differ from one build to the next. [`repositories`]
+    /// tells whether it changed.
+    Repository {
+        /// Whether it is a directory rather than a file.
+        directory: bool,
+    },
     /// Something else.
     Other,
 }
 
 /// Every directory, file and symbolic link below `root`, except the top-level `.git`, sorted by
-/// path.
+/// path. The `.git` of a nested repository is one item, without its content.
 pub fn worktree(root: &Path) -> Vec<Item> {
     let mut items = Vec::new();
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).expect("readable directory") {
             let path = entry.expect("readable directory entry").path();
-            if dir == root && path.file_name() == Some(".git".as_ref()) {
+            let is_git = path.file_name() == Some(".git".as_ref());
+            if dir == root && is_git {
                 continue;
             }
             let metadata = std::fs::symlink_metadata(&path).expect("readable metadata");
-            let kind = if metadata.is_dir() {
+            let kind = if is_git && (metadata.is_dir() || metadata.is_file()) {
+                ItemKind::Repository {
+                    directory: metadata.is_dir(),
+                }
+            } else if metadata.is_dir() {
                 dirs.push(path.clone());
                 ItemKind::Directory
             } else if metadata.is_symlink() {
@@ -165,6 +200,47 @@ pub fn file_identities(root: &Path) -> BTreeMap<String, FileIdentity> {
         .collect()
 }
 
+/// The type, size, modification time and inode of everything in a nested repository.
+pub type RepositoryEntry = (&'static str, u64, i128, u64);
+
+/// Every entry of the `.git` of each nested repository below `root` and of `.git/modules` of
+/// the repository at `root`, by path, with its [`RepositoryEntry`]. Symbolic links are not
+/// followed. A checkout that leaves submodules alone leaves this unchanged.
+pub fn repositories(root: &Path) -> BTreeMap<String, RepositoryEntry> {
+    let mut entries = BTreeMap::new();
+    let modules = root.join(".git").join("modules");
+    if modules.exists() {
+        record_tree(root, &modules, &mut entries);
+    }
+    for item in worktree(root) {
+        if let ItemKind::Repository { .. } = item.kind {
+            record_tree(root, &root.join(&item.path), &mut entries);
+        }
+    }
+    entries
+}
+
+/// Record `path` and, if it is a directory, everything below it, into `entries`.
+fn record_tree(root: &Path, path: &Path, entries: &mut BTreeMap<String, RepositoryEntry>) {
+    let metadata = std::fs::symlink_metadata(path).expect("readable metadata");
+    let kind = if metadata.is_dir() {
+        "directory"
+    } else if metadata.is_symlink() {
+        "symlink"
+    } else if metadata.is_file() {
+        "file"
+    } else {
+        "other"
+    };
+    let (ino, _, mtime) = identity(&metadata);
+    entries.insert(relative(root, path), (kind, metadata.len(), mtime, ino));
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path).expect("readable directory") {
+            record_tree(root, &entry.expect("readable entry").path(), entries);
+        }
+    }
+}
+
 /// The inode of every directory, file and symbolic link below `root`, by path, not following
 /// symbolic links. Off Unix every value is 0.
 pub fn inodes(root: &Path) -> BTreeMap<String, u64> {
@@ -200,12 +276,18 @@ fn identity(metadata: &std::fs::Metadata) -> FileIdentity {
 
 /// The paths of index entries whose recorded file metadata (modification and status change
 /// times, size, inode and device) differs from what `lstat` reports for the file, each with
-/// both values. The index is read with gix, so that nothing refreshes it first.
+/// both values. Submodules are left out. The index is read with gix, so that nothing refreshes
+/// it first.
 pub fn stat_mismatches(dir: &Path) -> Vec<String> {
     let repo = gix::open_opts(dir, gix::open::Options::isolated()).expect("open repository");
     let index = repo.open_index().expect("readable index");
     let mut mismatches = Vec::new();
     for entry in index.entries() {
+        // git records the metadata of a submodule's directory only when it creates it, and
+        // neither git nor gix compares it.
+        if entry.mode == gix::index::entry::Mode::COMMIT {
+            continue;
+        }
         let path = entry.path(&index).to_string();
         let file = dir.join(&path);
         let actual = gix::index::fs::Metadata::from_path_no_follow(&file)
@@ -251,12 +333,12 @@ fn read_index(dir: &Path) -> Option<gix::index::File> {
         .then(|| repo.open_index().expect("readable index"))
 }
 
-/// Like [`stat_mismatches`], leaving out the entries that need not match their file after a
-/// checkout that keeps local changes: entries whose file is missing or has other content or
-/// another kind (a symbolic link for a file, or a file whose owner's executable bit differs
-/// from the entry's mode), and entries added with intent-to-add or marked assume-unchanged. With
-/// `core.symlinks=false`, a regular file has the content of a symbolic link's entry when it
-/// holds the link's target, as git writes it then.
+/// Like [`stat_mismatches`] (which leaves out submodules), leaving out the entries that need not
+/// match their file after a checkout that keeps local changes: entries whose file is missing or
+/// has other content or another kind (a symbolic link for a file, or a file whose owner's
+/// executable bit differs from the entry's mode), and entries added with intent-to-add or marked
+/// assume-unchanged. With `core.symlinks=false`, a regular file has the content of a symbolic
+/// link's entry when it holds the link's target, as git writes it then.
 pub fn stat_mismatches_of_unchanged_files(dir: &Path) -> Vec<String> {
     use gix::index::entry::{Flags, Mode};
 
@@ -273,6 +355,7 @@ pub fn stat_mismatches_of_unchanged_files(dir: &Path) -> Vec<String> {
         if entry
             .flags
             .intersects(Flags::INTENT_TO_ADD | Flags::ASSUME_VALID)
+            || entry.mode == Mode::COMMIT
         {
             continue;
         }
