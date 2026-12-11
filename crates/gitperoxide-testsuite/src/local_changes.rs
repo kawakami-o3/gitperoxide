@@ -1700,6 +1700,17 @@ pub fn all() -> Vec<Scenario> {
         s("st_rmcached_plain_Mchg", &["sub G1 G2 - EMPTY"]).then(untracked_sub_u),
         // The index replaces `HEAD`'s gitlink by `sub/x`; the target has the gitlink again.
         s("st_g_to_dir_Mback", &["sub G1 G1 - EMPTY", "sub/x - - A A"]).then(untracked_sub_u),
+        // The same where the worktree has `SUB` only, which a filesystem that ignores case finds
+        // for `sub`; and a tracked file `sub` replaced by `SUB/`, the target making it a gitlink.
+        s("st_rmcached_case_Msame", &["sub G1 G1 - -"])
+            .with_config(IGNORE_CASE)
+            .then(untracked_upper_sub_u),
+        s("st_rmcached_case_Mchg", &["sub G1 G2 - -"])
+            .with_config(IGNORE_CASE)
+            .then(untracked_upper_sub_u),
+        s("t_file2g_case", &["sub A G1 A -"])
+            .with_config(IGNORE_CASE)
+            .then(untracked_upper_sub_u),
         // Between gitlinks and files.
         s("t_file2g", &["sub A G1 A A"]),
         s("t_file2g_mod", &["sub A G1 A C"]),
@@ -1777,6 +1788,12 @@ pub fn all() -> Vec<Scenario> {
 
 fn untracked_sub_u(repo: &Repo) {
     repo.write("sub/u", Content::C.as_str());
+}
+
+/// Make a directory `SUB` with an untracked file `u`.
+fn untracked_upper_sub_u(repo: &Repo) {
+    repo.mkdir("SUB");
+    repo.write("SUB/u", Content::C.as_str());
 }
 
 /// Change the file `f` that the submodule tracks, and add an untracked `u`.

@@ -161,7 +161,8 @@
 //!   worktree has a directory at its path that holds, at any depth, a `.git`, or a file or
 //!   symbolic link other than one of an index entry that the checkout removes (git leaves it as
 //!   it is without `submodule.recurse`, but updates the submodule with it, which gitperoxide may
-//!   not see)
+//!   not see), or where the worktree has a directory of another case only, which a filesystem
+//!   that ignores case takes for the submodule's
 //! - a submodule whose name differs from another path's only in case or Unicode composition,
 //!   whatever `core.ignoreCase` says; with [`Mode::Force`], a new submodule where the worktree has
 //!   a directory of another case only (Safe refuses it as an untracked file in the way)

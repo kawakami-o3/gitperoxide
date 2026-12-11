@@ -115,6 +115,8 @@ that gitperoxide may not see), and where the rows say so.
 | `st_rmcached_plain_Mchg` | `safe()` | As above, the target changing the gitlink. | Refuses: the entry would be overwritten. | Succeeds; the index has no entry for the path. |
 | `st_rmcached_plain_Mchg` | `force()` | As above. | git: the index has the target's gitlink; the file stays. gitperoxide refuses it as unsupported, as writing the gitlink hides what is in its directory, which is shown as untracked while the deletion is staged. | The index has no entry for the path. |
 | `st_g_to_dir_Mback` | `force()` | The index replaces `HEAD`'s gitlink by `sub/x`, with an untracked file beside it; the target has the gitlink again. | git: the index has the gitlink; `sub/x` is removed and the untracked file stays. gitperoxide refuses it as unsupported, as writing the gitlink hides the untracked file. | The untracked file is removed too. |
+| `st_rmcached_case_Mchg` | `safe()` | A staged deletion of a gitlink; the worktree has `SUB` with an untracked file (and no `sub`), with `core.ignoreCase` true; the target changes the gitlink. | Refuses: the entry would be overwritten. | Succeeds. |
+| `st_rmcached_case_Mchg` | `force()` | As above. | The index has the target's gitlink. Where the filesystem ignores case, gitperoxide refuses it as unsupported, as git takes `SUB` for the gitlink's directory and no longer shows its file as untracked. | The index has no entry for the path. |
 | `st_rmcached_file` | `force()` | A staged deletion of a gitlink, a file at its path; the target removes it. | The file stays. | The file is removed. |
 | `t_file2g_dirat`, `t_file2g_dirat_plain` | `safe()` | A tracked file replaced by a clone, or by a directory with an untracked file; the target makes the path a gitlink. | Refuses: the file is not up to date. | Succeeds, removing what is in the directory. |
 | `t_file2g_dirat`, `t_file2g_dirat_plain` | `force()` | As above. | git: the index has the gitlink, the directory is left as it is. gitperoxide refuses it as unsupported. | The index has the gitlink, what is in the directory is removed. |
@@ -142,6 +144,13 @@ and leaves the file (`add_file`, `add_ignored`, `chg_file`, `au_chg_file`, `same
 `chg_symlink`); with `safe()`, it fails on the ignored file of `add_ignored`, which git replaces.
 gitperoxide does what git does, except that it refuses `au_chg_file` and, with Safe,
 `add_ignored`. Where the filesystem ignores case, git2 replaces the file or link as git does.
+
+Where the filesystem ignores case, the worktree having `SUB` with an untracked file where the
+target writes the gitlink `sub` that the index does not have, with `core.ignoreCase` true, also
+differs: with `force()`, where the deletion of `HEAD`'s gitlink is staged
+(`st_rmcached_case_Msame`) or a tracked file `sub` was replaced by `SUB/` (`t_file2g_case`, also
+with `safe()`, which git refuses as not up to date). git takes `SUB` for the gitlink's directory
+and leaves it; git2 replaces it by an empty `sub`. gitperoxide refuses it as unsupported.
 
 Where the filesystem ignores case, `add_other_case` differs in both modes: the worktree has the
 directory `SUB` where the target adds the gitlink `sub`, with `core.ignoreCase` true. git takes

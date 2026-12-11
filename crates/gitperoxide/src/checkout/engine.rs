@@ -637,8 +637,17 @@ fn check_new_gitlinks(
         if !new_gitlink {
             continue;
         }
-        if !is_directory(workdir, path)? || !has_exact_name(workdir, path, precompose_unicode)? {
+        if !is_directory(workdir, path)? {
             continue;
+        }
+        // A directory found under another name only, as a filesystem that ignores case finds
+        // `SUB` for `sub`, is not read for what it holds: git without `submodule.recurse`
+        // leaves it as the submodule's, and what is in it is no longer shown as untracked.
+        if !has_exact_name(workdir, path, precompose_unicode)? {
+            return Err(Error::Unsupported(format!(
+                "the submodule '{path}', which the index does not have, where the worktree has a \
+                 directory of another case"
+            )));
         }
         if !cfg!(unix)
             && is_reparse_point(

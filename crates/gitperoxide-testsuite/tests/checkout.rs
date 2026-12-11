@@ -2642,6 +2642,14 @@ scenarios! {
     st_rmcached_plain_mchg: "st_rmcached_plain_Mchg" =>
         both_refuse(WouldOverwrite, "sub"), Differ(Seen::Ok, Unsupported);
     st_g_to_dir_mback: "st_g_to_dir_Mback" => ok(), Differ(Seen::Ok, Unsupported);
+    // Intended difference where the filesystem ignores case: `SUB` is taken for the gitlink's
+    // directory, which would hide what is in it.
+    st_rmcached_case_msame: "st_rmcached_case_Msame" =>
+        ok(), on_folding(Differ(Seen::Ok, Unsupported));
+    st_rmcached_case_mchg: "st_rmcached_case_Mchg" =>
+        both_refuse(WouldOverwrite, "sub"), on_folding(Differ(Seen::Ok, Unsupported));
+    t_file2g_case: "t_file2g_case" =>
+        on_folding(both_refuse(NotUpToDate, "sub")), on_folding(Differ(Seen::Ok, Unsupported));
     // Between gitlinks and files.
     t_file2g: "t_file2g" => ok(), ok();
     t_file2g_mod: "t_file2g_mod" => both_refuse(NotUpToDate, "sub"), ok();
