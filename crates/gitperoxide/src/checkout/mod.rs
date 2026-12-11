@@ -27,6 +27,37 @@
 //!
 //! Unlike git, Safe refuses ignored files in the way as it refuses files that are not tracked.
 //!
+//! # Files and directories
+//!
+//! A path may be a file on one side and a directory on the other, in `HEAD`, the index, the
+//! target tree or the worktree. A directory in the way of a file that the target tree writes
+//! (the directory of `HEAD`'s `d/x` where the target has the file `d`, an untracked directory
+//! at a new file's path, or a directory at a tracked file's path) is replaced:
+//!
+//! - [`Mode::Safe`] replaces it only if nothing but directories remains in it once the files of
+//!   removed paths are gone. Otherwise it refuses with
+//!   [`LocalChangeKind::WouldLoseUntracked`], also for ignored files, which git removes.
+//! - [`Mode::Force`] removes its content, untracked and ignored files alike, as git does.
+//!   Symbolic links in it are removed themselves, never followed.
+//!
+//! A directory at a tracked file's path is a modification of that file. Where the target tree
+//! removes the path, Safe refuses, and Force leaves the directory, reports the path in
+//! [`Outcome::not_removed`] and removes the entry, as git does. A directory at a path whose
+//! deletion is staged is left as it is where the target tree removes the path too, unless Safe
+//! would lose files in it.
+//!
+//! Where the index already has a file in place of a directory of `HEAD` or the other way round,
+//! the worktree that matches the index is not in the way. Safe refuses to drop staged entries
+//! that the target's files and directories leave no room for, such as a staged `d/y` where the
+//! target has the file `d`, which git drops; Force discards them, as git does.
+//!
+//! The content of a directory to replace is listed with `lstat` while the checkout is checked,
+//! and only what was listed is removed, in the order git removes it. Each directory is read
+//! again before anything in it is removed; if it changed, or if an entry cannot be removed, the
+//! checkout stops there with [`Error::Write`], before any file is written, so it never removes
+//! more than git does. A directory that cannot be read fails the checkout with
+//! [`Error::Worktree`] before anything is changed.
+//!
 //! # Executable files and symbolic links
 //!
 //! Regular files (`100644`), executable files (`100755`) and symbolic links (`120000`) are
@@ -51,12 +82,23 @@
 //! The following are refused with [`Error::Unsupported`] before anything is changed, in both
 //! modes:
 //!
-//! - a tracked path (of `HEAD` or the index) whose worktree has a directory or anything else
-//!   than a regular file or a symbolic link at it (off Unix, anything else than a regular file),
-//!   or something other than a directory at one of its parents
-//! - a directory at a path where the target tree adds a file; with [`Mode::Force`], a symbolic
-//!   link to a directory in the way of a parent of such a path; off Unix, a symbolic link at
-//!   such a path or in the way of a parent
+//! - a tracked path (of `HEAD` or the index) whose worktree has anything else than a regular
+//!   file, a directory or a symbolic link at it (off Unix, anything else than a regular file or
+//!   a directory), or something other than a directory at one of its parents, unless the index
+//!   explains it as above
+//! - with [`Mode::Force`], a symbolic link to a directory in the way of a parent of a path the
+//!   target tree adds, or a symbolic link of the index in the way of such a path; off Unix, a
+//!   symbolic link at such a path or in the way of a parent
+//! - a file of `HEAD` or the index that is a directory in the worktree, without index entries
+//!   below it, where the target tree adds a path below it (git writes into the directory)
+//! - a directory to replace that holds something other than files, directories and symbolic
+//!   links, or off Unix, a symbolic link or a reparse point, or is a reparse point itself; with
+//!   [`Mode::Force`], one that holds a directory or file named `.git` in any case, which may be
+//!   a repository
+//! - a file in one of `HEAD`, the index and the target tree, and a directory in another, whose
+//!   names differ but are the same once lowercased and precomposed (`Foo` and `foo/bar`),
+//!   whatever `core.ignoreCase` says; with [`Mode::Force`], a change between a file and a
+//!   directory where the index has unmerged entries at that name or below it
 //! - an intent-to-add entry at a path where `HEAD` or the target tree has an empty file
 //! - with `core.ignoreCase`, paths of the target tree whose directory exists in another case, or
 //!   that differ only in case from a path that exists, other than a file renamed to a name that
@@ -64,7 +106,7 @@
 //!   target tree, or of the index after the checkout, that the filesystem would treat as the same
 //!   path
 //! - submodules and other modes than `100644`, `100755` and `120000` in `HEAD`, the index or the
-//!   target tree, and paths that are a file in one of them and a directory in another
+//!   target tree
 //! - off Unix, executable files unless `core.fileMode` is false, and symbolic links unless
 //!   `core.symlinks` is set to false: gix reads no executable bits there, and creates symbolic
 //!   links in two ways that git does not
@@ -84,8 +126,8 @@
 //!   writes them without conversion and compares them with it
 //! - an `info/attributes` file, since gix gives it lower precedence than git does
 //! - a `core.sharedRepository` setting other than the default
-//! - on Windows without `core.longPaths`, a file to write or remove whose absolute path has 248
-//!   UTF-16 units or more, where Git for Windows fails
+//! - on Windows without `core.longPaths`, a file to write or remove, or an entry of a directory
+//!   to replace, whose absolute path has 248 UTF-16 units or more, where Git for Windows fails
 //!
 //! # How the checkout proceeds
 //!
@@ -95,10 +137,11 @@
 //! tree; `.gitattributes` links in the worktree; the worktree, path by path, where unsupported
 //! states come before local changes; the index after the checkout; and, on Windows, the length
 //! of the paths to write and remove. Then the files of removed paths are removed, along with
-//! directories that become empty, and new and changed files are written. Files that do not
-//! change are not touched. Finally the index is written: entries that are kept keep their file
-//! metadata and marks (refreshed where the file is unchanged), entries taken from the target
-//! tree get the metadata of the written file (of a symbolic link itself, not of its target).
+//! directories that become empty, directories in the way of files are replaced, in the order of
+//! the index, and new and changed files are written. Files that do not change are not touched.
+//! Finally the index is written: entries that are kept keep their file metadata and marks
+//! (refreshed where the file is unchanged), entries taken from the target tree get the metadata
+//! of the written file (of a symbolic link itself, not of its target).
 //! Kept entries keep their mode, also where the file's executable bit differs with
 //! `core.fileMode=false`.
 //!
@@ -108,7 +151,9 @@
 //! A file that cannot be removed does not fail the checkout: it remains in the worktree as an
 //! untracked file and is reported in [`Outcome::not_removed`], as git does. A file that cannot be
 //! written fails the checkout with [`Error::Write`] once all other files were handled, and the
-//! index is not written, as git does.
+//! index is not written, as git does. A directory in the way of a file that cannot be emptied
+//! fails it at once, before any file is written; git stops there too, after writing the files
+//! that come before it.
 
 mod decision;
 mod engine;
@@ -134,7 +179,8 @@ pub enum Mode {
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Outcome {
-    /// The number of files removed from the worktree.
+    /// The number of files of removed paths that were removed from the worktree. Entries of
+    /// directories replaced by files are not counted.
     pub files_removed: usize,
     /// The number of files written to the worktree.
     pub files_written: usize,

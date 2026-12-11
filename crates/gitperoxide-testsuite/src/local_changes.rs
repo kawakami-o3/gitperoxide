@@ -268,7 +268,11 @@ impl Scenario {
         let dir = tempfile::tempdir().expect("create temporary directory");
         let path = dir.path().join("repo");
         let outside = dir.path().join("outside");
-        std::fs::create_dir(&outside).expect("create the directory outside the worktree");
+        // Content that a checkout following a symbolic link out of the worktree could change.
+        std::fs::create_dir_all(outside.join("sub"))
+            .expect("create the directory outside the worktree");
+        std::fs::write(outside.join("x"), "outside x\n").expect("write outside");
+        std::fs::write(outside.join("sub").join("y"), "outside y\n").expect("write outside");
         git::init(&path, format, false);
         for (key, value) in self.config {
             git::run(&path, &["config", key, value]);
@@ -304,12 +308,34 @@ pub struct Repo {
     /// The worktree.
     pub path: PathBuf,
     /// A directory outside the worktree, next to it, which symbolic links in the worktree may
-    /// point to as `../outside`.
+    /// point to as `../outside`. It has the file `x` and the directory `sub` with the file `y`.
     pub outside: PathBuf,
     /// The target commit.
     pub target_commit: String,
     /// The tree of the target commit.
     pub target_tree: String,
+}
+
+/// Scenarios may leave directories without write permission, which would keep the temporary
+/// directory from being removed.
+impl Drop for Repo {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        make_writable(self._dir.path());
+    }
+}
+
+/// Give `dir` and every directory below it the permissions `0755`, from the top, so that
+/// directories that could not be read before are entered.
+#[cfg(unix)]
+fn make_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).ok();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            make_writable(&entry.path());
+        }
+    }
 }
 
 impl Repo {
@@ -424,6 +450,27 @@ impl Repo {
         let depth = Path::new(path).components().count();
         let target = format!("{}outside", "../".repeat(depth));
         std::os::unix::fs::symlink(target, link).expect("create symbolic link");
+    }
+
+    /// Create the directory `path` in the worktree, with its parents.
+    pub fn mkdir(&self, path: &str) {
+        std::fs::create_dir_all(self.path.join(path)).expect("create directory");
+    }
+
+    /// Make `path` in the worktree a repository of its own, with a file `f` that it does not
+    /// track.
+    pub fn nested_repo(&self, path: &str) {
+        let dir = self.path.join(path);
+        git::init(&dir, Format::Sha1, false);
+        std::fs::write(dir.join("f"), Content::C.as_str()).expect("write file");
+    }
+
+    /// Set the permission bits of `path` in the worktree.
+    #[cfg(unix)]
+    pub fn chmod(&self, path: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(self.path.join(path), std::fs::Permissions::from_mode(mode))
+            .expect("change the permissions");
     }
 
     /// Append `pattern` to `.git/info/exclude`.
@@ -1066,16 +1113,330 @@ pub fn all() -> Vec<Scenario> {
         .with_config(SYMLINKS_OFF),
         s("symlinks_off_real_link_modified", &["l A@ B@ A@ C@"]).with_config(SYMLINKS_OFF),
     ]);
+    // Changes between files and directories (`tasks/2026-12-06-design/checkout4-investigation.md`).
+    scenarios.extend([
+        // Between HEAD and the target, with the index as HEAD.
+        s("df_file_to_dir", &["a A - A A", "a/x - B - -"]),
+        s("df_file_to_dir_modified", &["a A - A C", "a/x - B - -"]),
+        s("df_file_to_dir_missing", &["a A - A -", "a/x - B - -"]),
+        s("df_file_to_dir_already_dir", &["a A - A -", "a/x - B - -"])
+            .then(|repo| repo.write("a/u", Content::C.as_str())),
+        s("df_file_to_deep_dir", &["a A - A A", "a/b/x - B - -"]),
+        s(
+            "df_dir_to_file",
+            &["d/x A - A A", "d/y A - A A", "d - B - -"],
+        ),
+        s("df_nested_dir_to_file", &["d/e/x A - A A", "d - B - -"]),
+        // Below a directory that becomes empty and is removed with the files of removed paths.
+        s("df_dir_to_file_in_dir", &["q/d/x A - A A", "q/d - B - -"]),
+        s(
+            "df_nested_dir_to_file_in_dir",
+            &["q/d/e/x A - A A", "q/d - B - -"],
+        ),
+        s("df_dir_to_file_modified", &["d/x A - A C", "d - B - -"]),
+        s("df_dir_to_file_untracked", &["d/x A - A A", "d - B - -"]).then(untracked_d_u),
+        s(
+            "df_dir_to_file_untracked_nested",
+            &["d/x A - A A", "d - B - -"],
+        )
+        .then(|repo| repo.write("d/e/u", Content::C.as_str())),
+        s("df_dir_to_file_ignored", &["d/x A - A A", "d - B - -"]).then(|repo| {
+            untracked_d_u(repo);
+            repo.exclude("d/u");
+        }),
+        s(
+            "df_dir_to_file_ignored_directory",
+            &["d/x A - A A", "d - B - -"],
+        )
+        .then(|repo| {
+            repo.write("d/build/u", Content::C.as_str());
+            repo.exclude("build/");
+        }),
+        s(
+            "df_dir_to_file_ignored_and_untracked",
+            &["d/x A - A A", "d - B - -"],
+        )
+        .then(|repo| {
+            untracked_d_u(repo);
+            repo.exclude("d/u");
+            repo.write("d/v", Content::C.as_str());
+        }),
+        s("df_dir_to_file_empty_dir", &["d/x A - A A", "d - B - -"]).then(|repo| repo.mkdir("d/e")),
+        s("df_dir_to_file_missing", &["d/x A - A -", "d - B - -"]),
+        s("df_dir_to_file_missing_dir", &["d/x A - A -", "d - B - -"]).then(|repo| {
+            std::fs::remove_dir(repo.path.join("d")).expect("remove directory");
+        }),
+        s("df_dir_to_file_file", &["d/x A - A A", "d - B - -"]).then(file_at_d),
+        s("df_dir_to_file_nested_repo", &["d/x A - A A", "d - B - -"])
+            .then(|repo| repo.nested_repo("d/n")),
+        // With the index.
+        s(
+            "df_staged_change_file_to_dir",
+            &["a A - C C", "a/x - B - -"],
+        ),
+        s(
+            "df_staged_deletion_file_to_dir",
+            &["a A - - A", "a/x - B - -"],
+        ),
+        s(
+            "df_staged_change_dir_to_file",
+            &["d/x A - C C", "d/y A - A A", "d - B - -"],
+        ),
+        s(
+            "df_staged_addition_dir_to_file",
+            &["d/x A - A A", "d/y - - B B", "d - B - -"],
+        ),
+        s(
+            "df_intent_to_add_dir_to_file",
+            &["d/x A - A A", "d/y - - ITA B", "d - B - -", "z A C A B"],
+        ),
+        s(
+            "df_staged_deletion_dir_to_file",
+            &["d/x A - - A", "d - B - -"],
+        ),
+        s("df_index_has_the_target_dir", &["a A - - -", "a/x - B B B"]),
+        s("df_staged_file_head_dir", &["s/x A A - -"]).then(|repo| {
+            std::fs::remove_dir(repo.path.join("s")).expect("remove directory");
+            repo.write("s", Content::B.as_str());
+            repo.git(&["add", "s"]);
+        }),
+        // A directory at a new file's path.
+        s("df_new_file_dir_ignored_and_untracked", &["n - B - -"]).then(|repo| {
+            repo.write("n/u", Content::C.as_str());
+            repo.exclude("n/u");
+            repo.write("n/v", Content::C.as_str());
+        }),
+        s("df_new_file_dir_ignored_deep", &["n - B - -"]).then(|repo| {
+            repo.write("n/m/u", Content::C.as_str());
+            repo.exclude("u");
+        }),
+        s("df_new_file_dir_empty", &["n - B - -"]).then(|repo| repo.mkdir("n/e/f")),
+        s("df_new_file_dir_nested_repo", &["n - B - -"]).then(|repo| repo.nested_repo("n")),
+        // A directory at a tracked file's path.
+        s(
+            "df_tracked_dir_target_removes_empty",
+            &["d/f A A A A", "g A - A -"],
+        )
+        .then(|repo| repo.mkdir("g")),
+        s(
+            "df_tracked_dir_target_removes_ignored",
+            &["d/f A A A A", "g A - A -"],
+        )
+        .then(|repo| {
+            repo.write("g/u", Content::C.as_str());
+            repo.exclude("g/u");
+        }),
+        s(
+            "df_tracked_dir_below_new_file",
+            &["d/x A - A -", "d - B - -"],
+        )
+        .then(|repo| repo.write("d/x/u", Content::C.as_str())),
+        // A directory at a path whose deletion is staged.
+        s("df_staged_deletion_dir_target_removes", &["s A - - -"]).then(|repo| repo.mkdir("s")),
+        s(
+            "df_staged_deletion_dir_untracked_target_removes",
+            &["s A - - -"],
+        )
+        .then(untracked_s_u),
+        s(
+            "df_staged_deletion_dir_untracked_target_same",
+            &["s A A - -"],
+        )
+        .then(untracked_s_u),
+        s(
+            "df_staged_deletion_dir_untracked_target_changes",
+            &["s A C - -"],
+        )
+        .then(untracked_s_u),
+        // The order of refusals: `d` and the paths below it come where `d` sorts, before
+        // `d.txt`, `d-x` and `d0`.
+        s(
+            "df_order_changed_and_untracked",
+            &["d/x A - A C", "d - B - -"],
+        )
+        .then(untracked_d_u),
+        s(
+            "df_order_untracked_dot",
+            &["d/x A - A A", "d - B - -", "d.txt A C A B"],
+        )
+        .then(untracked_d_u),
+        s(
+            "df_order_untracked_dash",
+            &["d/x A - A A", "d - B - -", "d-x A C A B"],
+        )
+        .then(untracked_d_u),
+        s(
+            "df_order_untracked_zero",
+            &["d/x A - A A", "d - B - -", "d0 A C A B"],
+        )
+        .then(untracked_d_u),
+        s(
+            "df_order_changed_dot",
+            &["d/x A - A C", "d - B - -", "d.txt A C A B"],
+        ),
+        s("df_order_new_file_dir_dot", &["n - B - -", "n.txt A C A B"])
+            .then(|repo| repo.write("n/u", Content::C.as_str())),
+        s(
+            "df_order_file_to_dir_dot",
+            &["a A - A C", "a/x - B - -", "a.txt A C A B"],
+        ),
+        s(
+            "df_order_staged_deletion_file_to_dir_dot",
+            &["a A - - C", "a/x - B - -", "a.txt A C A B"],
+        ),
+    ]);
+    #[cfg(unix)]
+    scenarios.extend([
+        // Symbolic links.
+        s("df_file_to_dir_link_outside", &["a A - A -", "a/x - B - -"])
+            .then(|repo| repo.link_outside("a")),
+        s(
+            "df_dir_to_file_untracked_link",
+            &["d/x A - A A", "d - B - -"],
+        )
+        .then(|repo| repo.link_outside("d/l")),
+        s(
+            "df_dir_to_file_tracked_link",
+            &["d/l A@ - A@ A@", "d - B - -"],
+        ),
+        s("df_dir_to_file_link_outside", &["d/x A - A A", "d - B - -"])
+            .then(|repo| repo.link_outside("d")),
+        s("df_new_file_dir_untracked_link", &["n - B - -"]).then(|repo| {
+            repo.mkdir("n");
+            repo.link_outside("n/l");
+        }),
+        s("df_new_file_dir_ignored_link", &["n - B - -"]).then(|repo| {
+            repo.mkdir("n");
+            repo.link_outside("n/l");
+            repo.exclude("n/l");
+        }),
+        // A directory that cannot be emptied: git stops at the first entry it cannot remove.
+        // `d/r` and `n/r` cannot be written.
+        s(
+            "df_fail_one",
+            &[
+                "a A C A A",
+                "d/x A - A A",
+                "d - B - -",
+                "q A - A A",
+                "z A C A A",
+            ],
+        )
+        .then(|repo| {
+            for path in ["d/a_file", "d/q/s/t", "d/r/u", "d/zz"] {
+                repo.write(path, Content::C.as_str());
+            }
+            repo.chmod("d/r", 0o555);
+        }),
+        s(
+            "df_fail_first_of_two",
+            &[
+                "a A C A A",
+                "d/x A - A A",
+                "d - B - -",
+                "n/x A - A A",
+                "n - B - -",
+                "z A C A A",
+            ],
+        )
+        .then(|repo| {
+            repo.write("d/r/u", Content::C.as_str());
+            repo.chmod("d/r", 0o555);
+            repo.write("n/u", Content::C.as_str());
+        }),
+        s(
+            "df_fail_second_of_two",
+            &[
+                "a A C A A",
+                "d/x A - A A",
+                "d - B - -",
+                "n/x A - A A",
+                "n - B - -",
+                "z A C A A",
+            ],
+        )
+        .then(|repo| {
+            repo.write("d/u", Content::C.as_str());
+            repo.write("n/r/u", Content::C.as_str());
+            repo.chmod("n/r", 0o555);
+        }),
+        s("df_fail_ignored", &["a A C A A", "n - B - -"]).then(|repo| {
+            repo.write("n/r/u", Content::C.as_str());
+            repo.exclude("u");
+            repo.chmod("n/r", 0o555);
+        }),
+    ]);
+    // Names that APFS takes for the same and `fs_key` does not: `\u{17f}` (long s) and `s`,
+    // `\u{df}` (sharp s) and `ss`. Where the filesystem distinguishes case, they are different
+    // names.
+    #[cfg(unix)]
+    for (config, ids) in [
+        (
+            IGNORE_CASE,
+            [
+                "fold_long_s_to_dir",
+                "fold_dir_to_long_s",
+                "fold_dir_to_long_s_untracked",
+                "fold_new_long_s_over_dir",
+                "fold_sharp_s_to_dir",
+                "fold_dir_to_sharp_s_untracked",
+            ],
+        ),
+        (
+            CASE_OFF,
+            [
+                "fold_long_s_to_dir_case_off",
+                "fold_dir_to_long_s_case_off",
+                "fold_dir_to_long_s_untracked_case_off",
+                "fold_new_long_s_over_dir_case_off",
+                "fold_sharp_s_to_dir_case_off",
+                "fold_dir_to_sharp_s_untracked_case_off",
+            ],
+        ),
+    ] {
+        let [
+            long_s_to_dir,
+            dir_to_long_s,
+            dir_to_long_s_untracked,
+            new_long_s,
+            sharp_s,
+            dir_to_sharp_s,
+        ] = ids;
+        scenarios.extend(
+            [
+                s(long_s_to_dir, &["\u{17f} A - A A", "s/x - B - -"]),
+                s(dir_to_long_s, &["s/x A - A A", "\u{17f} - B - -"]),
+                s(dir_to_long_s_untracked, &["s/x A - A A", "\u{17f} - B - -"]).then(untracked_s_u),
+                s(new_long_s, &["\u{17f} - B - -"]).then(untracked_s_u),
+                s(sharp_s, &["\u{df} A - A A", "ss/x - B - -"]),
+                s(dir_to_sharp_s, &["ss/x A - A A", "\u{df} - B - -"])
+                    .then(|repo| repo.write("ss/u", Content::C.as_str())),
+            ]
+            .map(|scenario| scenario.with_config(config)),
+        );
+    }
     scenarios
 }
 
 const FILEMODE_OFF: &[(&str, &str)] = &[("core.fileMode", "false")];
+#[cfg(unix)]
+const IGNORE_CASE: &[(&str, &str)] = &[("core.ignoreCase", "true")];
+#[cfg(unix)]
+const CASE_OFF: &[(&str, &str)] = &[("core.ignoreCase", "false")];
 const SYMLINKS_OFF: &[(&str, &str)] = &[("core.symlinks", "false")];
 
 /// Put the file `f` into the directory outside the worktree.
 #[cfg(unix)]
 fn file_outside(repo: &Repo) {
     std::fs::write(repo.outside.join("f"), "outside\n").expect("write outside");
+}
+
+fn untracked_d_u(repo: &Repo) {
+    repo.write("d/u", Content::C.as_str());
+}
+
+fn untracked_s_u(repo: &Repo) {
+    repo.write("s/u", Content::C.as_str());
 }
 
 fn assume_unchanged_f(repo: &Repo) {

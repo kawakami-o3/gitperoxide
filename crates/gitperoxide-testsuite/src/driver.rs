@@ -169,7 +169,8 @@ pub enum Refusal {
     UntrackedWouldBeOverwritten,
     /// An untracked file is at a path whose deletion is staged.
     UntrackedWouldBeRemoved,
-    /// A directory with untracked files is at a new file's path (git only).
+    /// A directory with untracked files is at a path where the target has a file, or at a
+    /// tracked path that the target removes.
     WouldLoseUntrackedFiles,
 }
 
@@ -487,6 +488,9 @@ impl Driver for Gitperoxide {
                             }
                             checkout::LocalChangeKind::UntrackedWouldBeRemoved => {
                                 Refusal::UntrackedWouldBeRemoved
+                            }
+                            checkout::LocalChangeKind::WouldLoseUntracked => {
+                                Refusal::WouldLoseUntrackedFiles
                             }
                             other => panic!("unknown kind of local change {other:?}"),
                         };
