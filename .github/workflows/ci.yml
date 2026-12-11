@@ -1,11 +1,11 @@
 name: CI
 
 # Pull requests and pushes to main run lint, msrv and the Linux tests. The Windows and macOS
-# tests run every week and on request, and Windows for pull requests labelled `ci:windows`,
-# macOS for those labelled `ci:macos`: the pull requests that change paths, filesystem use,
-# process launching, TLS or these workflows. Their runners take most of the account's Actions
-# minutes (Windows at twice the Linux rate, macOS at ten times), and pull requests are tested
-# on macOS locally before they are opened.
+# tests run only when the workflow is started by hand: running them for every change that
+# touches the platforms amounted to running them every time, and their runners take most of the
+# account's Actions minutes (Windows at twice the Linux rate, macOS at ten times). Pull requests
+# are tested on macOS locally before they are opened, and the lint job checks that the library
+# builds for Windows.
 on:
   pull_request:
     branches: [main]
@@ -19,16 +19,14 @@ on:
       - "**.md"
       - "LICENSE-*"
       - "tasks/**"
-  schedule:
-    - cron: "47 3 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 # A newer push to a pull request cancels its older runs. Other runs each get a group of their
-# own: in a shared group, a waiting run is replaced by the next one, and a scheduled run could
-# be lost behind a push to main.
+# own: in a shared group, a waiting run is replaced by the next one, and a run started by hand
+# could be lost behind a push to main.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -82,9 +80,7 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
 
   test-windows:
-    if: >-
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      contains(github.event.pull_request.labels.*.name, 'ci:windows')
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
     steps:
       # Keep line endings as committed, for the sources and the test inputs.
@@ -100,9 +96,7 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
 
   test-macos:
-    if: >-
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      contains(github.event.pull_request.labels.*.name, 'ci:macos')
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
