@@ -184,6 +184,7 @@ attribute files that git reads in another way than gix).
 | `co6_ident_expanded_space` (both modes) | The target writes a file with `ident` whose blob has `$Id: foo bar $`. | Leaves it as it is. gitperoxide refuses it as unsupported. | Replaces it with the blob's id. |
 | `co6_eol_bogus`, `co6_eol_without_value` (both modes) | `core.eol` is `bogus`, or has no value. | Ignores it and writes LF. gitperoxide refuses it as unsupported. | Writes CRLF. |
 | `co6_attributes_bom`, `co6_index_attributes_bom` (both modes) | The `.gitattributes` blob starts with a byte order mark before `* text eol=crlf`. | Ignores the first line, which starts with the mark, and writes LF. gitperoxide refuses it as unsupported. | Applies it and writes CRLF. |
+| `co6_attr_tree` (both modes) | `attr.tree` names a tree whose `.gitattributes` has `* text eol=crlf`; the index and the target have none. | Reads the attributes from that tree and writes CRLF. gitperoxide refuses it as unsupported. | Writes LF. |
 | `co6_attributes_file_macro_use` (both modes) | `core.attributesFile` names a file whose line uses a macro that the root `.gitattributes` of the target defines. | Applies the macro and writes CRLF. gitperoxide refuses it as unsupported. | Writes LF. |
 
 ## Differences that depend on the platform
@@ -252,7 +253,8 @@ attribute files that git reads in another way than gix).
 
   `co6_eol_bogus` and `co6_eol_without_value` are expected not to differ either: git ignores the
   setting and writes the native line endings, which are CRLF there, as git2 writes them. This
-  is inferred from the runs on Linux and macOS; a run on the Windows runner confirms it.
+  is inferred from the runs on Linux and macOS, and has not been run on Windows; a run on the
+  Windows runner would confirm it.
 
 - **Filesystems that distinguish case**, again: `staged_file_target_dir` does not differ with
   `safe()`. With `core.ignorecase` false, git refuses it too ("Untracked working tree file 's'

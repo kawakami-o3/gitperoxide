@@ -45,10 +45,15 @@ that installation's `etc/gitconfig`, which may set `core.autocrlf=true`; checkou
 line endings as git does. On a machine without git it reads none. Where Git LFS is installed,
 that configuration may define the `filter.lfs` driver, and checkouts of repositories whose
 `.gitattributes` apply `filter=lfs` to the files they write are refused. Without a `filter.lfs`
-driver, LFS pointer files are written as they are, as git does. System and global attribute files are
-accepted as long as they assign only attributes that do not change what is written, such as
-`diff=astextplain`, which is what the `etc/gitattributes` that Git for Windows installs is
-expected to hold; the test `configuration_of_git_for_windows_is_accepted` checks it on Windows.
+driver, LFS pointer files are written as they are, as git does. Repositories opened with
+isolated options read neither the system nor the global configuration, nor includes and
+configuration from the environment.
+
+System and global attribute files are accepted as long as they assign only attributes that do
+not change what is written, such as `diff=astextplain`, which is what the `etc/gitattributes`
+that Git for Windows installs is expected to hold; the test
+`configuration_of_git_for_windows_is_accepted` checks it on Windows. On Windows, that file is
+checked only where gix reads it: not with isolated options, nor with `GIT_ATTR_NOSYSTEM` set.
 
 ## Acknowledgements
 

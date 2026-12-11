@@ -1862,24 +1862,6 @@ impl Run {
         entries(&self.before) != entries(&self.after) || files(&self.before) != files(&self.after)
     }
 
-    /// For [`STATUS_SHOWS_MORE`]: `git status` after gitperoxide shows what it shows after git,
-    /// and more only as files modified in the worktree whose entries gitperoxide smudged.
-    fn check_status_shows_more(&self, context: &str, git: &Run) {
-        let lines =
-            |run: &Run| -> Vec<String> { run.after.status.lines().map(str::to_owned).collect() };
-        let (ours, theirs) = (lines(self), lines(git));
-        for line in &theirs {
-            assert!(ours.contains(line), "{context}: status lost {line:?}");
-        }
-        for line in ours.iter().filter(|line| !theirs.contains(line)) {
-            let path = line.rsplit(' ').next().unwrap_or_default();
-            assert!(
-                line.starts_with("1 .M ") && self.smudged.iter().any(|smudged| smudged == path),
-                "{context}: status shows {line:?}"
-            );
-        }
-    }
-
     /// Check that nothing changed.
     fn unchanged(&self, context: &str) {
         assert!(!self.lock_left, "{context}: the index lock was left behind");
@@ -2001,7 +1983,7 @@ fn local(id: &str, safe: Expect, force: Expect) {
                     );
                     if seen_ours == Seen::Ok {
                         assert_eq!(ours.result, git.result, "{context}");
-                        if UNSTABLE_STATUS.contains(&id) || STATUS_SHOWS_MORE.contains(&id) {
+                        if UNSTABLE_STATUS.contains(&id) {
                             let without_status = |run: &Run| Snapshot {
                                 status: String::new(),
                                 ..run.after.clone()
@@ -2013,9 +1995,6 @@ fn local(id: &str, safe: Expect, force: Expect) {
                             );
                         } else {
                             assert_eq!(ours.after, git.after, "{context}: the states differ");
-                        }
-                        if STATUS_SHOWS_MORE.contains(&id) {
-                            ours.check_status_shows_more(&context, &git);
                         }
                         if git.changes_attributes() {
                             for path in &git.smudged {
@@ -2136,17 +2115,16 @@ fn stops(context: &str, git: &Run, ours: &Run) {
 /// racily clean, which depends on the second: blobs that a conversion does not give back, such as
 /// CRLF in a blob for `text eol=crlf`. The index and the worktree are compared all the same.
 ///
+/// In `co6_text_crlf_blob`, the file `a` that both write has the blob `l1\r\nl2\r\n`, which
+/// `text eol=crlf` stores as `l1\nl2\n`. Where the entry that git or gitperoxide writes records a
+/// modification time in the second of the index, `git status` compares the content and shows
+/// ` M a`; where the index is written in a later second, it trusts the metadata and shows
+/// nothing. The two runs are separate builds, so one may cross a second and the other not. Runs
+/// on macOS have not shown it, but nothing in the scenario keeps it from happening.
+///
+/// Hiding a change is found by comparing `git status` only, so the scenarios whose status is not
+/// compared are kept to this one.
 const UNSTABLE_STATUS: &[&str] = &["co6_text_crlf_blob"];
-
-/// Scenarios whose new attributes make a kept file differ from its blob, where `git status`
-/// shows more after gitperoxide than after git: git shows the change only where the entry is
-/// racily clean when it writes the index, which it is not in these settled scenarios, and
-/// gitperoxide smudges the entry and shows it always ([`Run::check_status_shows_more`]).
-const STATUS_SHOWS_MORE: &[&str] = &[
-    "co6_crlf_unset",
-    "co6_text_unset",
-    "co6_remove_dir_attributes_outside",
-];
 
 use Expect::{Both, Differ};
 use Refusal::{
@@ -2310,6 +2288,7 @@ scenarios! {
     co6_index_attributes_bom: "co6_index_attributes_bom" => ours_unsupported(), ours_unsupported();
     co6_worktree_attributes_long_line: "co6_worktree_attributes_long_line" =>
         ours_unsupported(), ours_unsupported();
+    co6_attr_tree: "co6_attr_tree" => ours_unsupported(), ours_unsupported();
     co6_attributes_file: "co6_attributes_file" => ours_unsupported(), ours_unsupported();
     co6_attributes_file_macro_definition: "co6_attributes_file_macro_definition" =>
         ours_unsupported(), ours_unsupported();
@@ -3362,5 +3341,103 @@ fn configuration_of_git_for_windows_is_accepted() {
         let result = checkout::tree(&opened, target, mode)
             .execute(&mut gitperoxide::gix::progress::Discard, &interrupt);
         assert!(result.is_ok(), "{mode:?}: {result:?}");
+    }
+}
+
+/// Give the index file of `repo` the modification time `time`, which decides whether its entries
+/// are racily clean.
+fn set_index_mtime(repo: &Repo, time: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(repo.index_path())
+        .and_then(|file| file.set_modified(time))
+        .expect("set the modification time of the index");
+}
+
+/// `git status --porcelain` once the entries of the index are no longer racily clean: the index
+/// gets a modification time after those of the files, as when a later second has come.
+fn status_once_not_racy(repo: &Repo) -> String {
+    set_index_mtime(
+        repo,
+        std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+    );
+    repo.git(&["--no-optional-locks", "status", "--porcelain"])
+}
+
+/// A racily clean file to which a clean filter driver applies that changes it: git compares it
+/// through the driver, finds it changed and keeps showing it (` M k`). gitperoxide does not run
+/// the driver, so it smudges the kept entry, and `git status` shows the change once the entry is
+/// no longer racily clean, in both modes.
+#[cfg(unix)]
+#[test]
+fn racy_files_that_a_clean_driver_changes_stay_shown_as_changed() {
+    for format in Format::ALL {
+        for mode in Mode::ALL {
+            let context = format!("{format:?} {mode:?}");
+            let files = |a: &'static str| -> Vec<Entry<'static>> {
+                vec![
+                    (File, ".gitattributes", "k filter=up\n"),
+                    (File, "a", a),
+                    (File, "k", "k\n"),
+                ]
+            };
+            let repo = Repo::new(format, &files("a\n"), &files("a\nchanged\n"));
+            repo.git(&["config", "filter.up.clean", "tr a-z A-Z"]);
+            // The index gets the modification time of `k`, so that its entry is racily clean.
+            let k_time = std::fs::metadata(repo.path.join("k"))
+                .and_then(|metadata| metadata.modified())
+                .expect("modification time");
+            set_index_mtime(&repo, k_time);
+            let before = repo.git(&["--no-optional-locks", "status", "--porcelain"]);
+            assert!(
+                before.lines().any(|line| line == " M k"),
+                "{context}: {before}"
+            );
+            let result = checkout_with_gitperoxide(&repo.path, &repo.target_commit, mode, false);
+            assert!(result.is_ok(), "{context}: {result:?}");
+            assert!(
+                snapshot::smudged_entries(&repo.path).contains(&"k".to_owned()),
+                "{context}: 'k' is not smudged"
+            );
+            let after = status_once_not_racy(&repo);
+            assert!(
+                after.lines().any(|line| line == " M k"),
+                "{context}: {after}"
+            );
+        }
+    }
+}
+
+/// Like `co6_racy_edited` with `core.trustCTime` at its default: the same-size edit of a racily
+/// clean file changes its status change time in another second. Whether or not the kept entry is
+/// smudged, `git status` shows the change once the entry is no longer racily clean, as git does.
+#[test]
+fn racy_edits_that_change_the_status_change_time_stay_shown_as_changed() {
+    use std::io::Write;
+
+    for format in Format::ALL {
+        let repo = Repo::new(
+            format,
+            &[(File, "a", "a\n"), (File, "k", "k\n")],
+            &[(File, "a", "a\nchanged\n"), (File, "k", "k\n")],
+        );
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        set_file_mtime(&repo, "k", future);
+        git::output(&repo.path, &["update-index", "-q", "--refresh"]);
+        // The status change time is compared in whole seconds.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path.join("k"))
+            .and_then(|mut file| file.write_all(b"K\n"))
+            .expect("write in place, keeping the size");
+        set_file_mtime(&repo, "k", future);
+        let result = checkout_with_gitperoxide(&repo.path, &repo.target_commit, Mode::Safe, false);
+        assert!(result.is_ok(), "{format:?}: {result:?}");
+        let after = status_once_not_racy(&repo);
+        assert!(
+            after.lines().any(|line| line == " M k"),
+            "{format:?}: {after}"
+        );
     }
 }

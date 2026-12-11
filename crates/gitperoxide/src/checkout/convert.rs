@@ -98,6 +98,39 @@ pub(super) fn check_conversion_settings(config: &gix::config::Snapshot<'_>) -> R
     Ok(())
 }
 
+/// Refuse `GIT_ATTR_SOURCE` in the environment, whose value is `variable`: with it, git reads the
+/// attributes from a tree instead of the index and the worktree, which gix does not.
+pub(super) fn check_attribute_source_variable(
+    variable: Option<&std::ffi::OsStr>,
+) -> Result<(), Error> {
+    match variable {
+        Some(_) => Err(Error::Unsupported(
+            "GIT_ATTR_SOURCE in the environment, with which git reads attributes from a tree, and \
+             gix does not"
+                .into(),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuse `attr.tree` in any section of the configuration, whatever its trust: with it, git
+/// reads the attributes from that tree instead of the index and the worktree, which gix does not.
+pub(super) fn check_attribute_tree(config: &gix::config::Snapshot<'_>) -> Result<(), Error> {
+    let set = config
+        .plumbing()
+        .sections_by_name("attr")
+        .into_iter()
+        .flatten()
+        .filter(|section| section.header().subsection_name().is_none())
+        .any(|section| section.body().contains_value_name("tree"));
+    if set {
+        return Err(Error::Unsupported(
+            "attr.tree, with which git reads attributes from a tree, and gix does not".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The names of the filter drivers that the configuration defines: those with a
 /// `filter.<name>.*` section, in any part of the configuration, whatever its trust.
 pub(super) fn defined_drivers(config: &gix::config::Snapshot<'_>) -> HashSet<BString> {
@@ -453,6 +486,19 @@ impl<'repo> Converter<'repo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attribute_source_in_the_environment_is_not_supported() {
+        assert!(matches!(
+            check_attribute_source_variable(Some(std::ffi::OsStr::new("HEAD"))),
+            Err(Error::Unsupported(message)) if message.contains("GIT_ATTR_SOURCE")
+        ));
+        assert!(matches!(
+            check_attribute_source_variable(Some(std::ffi::OsStr::new(""))),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(check_attribute_source_variable(None).is_ok());
+    }
 
     #[test]
     fn attribute_files_that_git_reads_in_another_way() {

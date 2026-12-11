@@ -2294,6 +2294,13 @@ pub fn all() -> Vec<Scenario> {
             make_touched(repo, "k");
         })
         .without_refresh(),
+        s("co6_attr_tree", &["a A L A A"]).then(|repo| {
+            let tree = git::tree(
+                &repo.path,
+                &[(EntryKind::File, ".gitattributes", "* text eol=crlf\n")],
+            );
+            repo.git(&["config", "attr.tree", &tree]);
+        }),
         s("co6_attributes_file", &["a A L A A"]).then(|repo| {
             attributes_file(repo, "* text eol=crlf\n");
         }),

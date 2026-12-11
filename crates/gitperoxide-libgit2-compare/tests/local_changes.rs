@@ -437,6 +437,8 @@ const DIFFERENCES: &[(&str, Shows)] = &[
     ("co6_attributes_bom force", Shows::Everywhere),
     ("co6_index_attributes_bom safe", Shows::Everywhere),
     ("co6_index_attributes_bom force", Shows::Everywhere),
+    ("co6_attr_tree safe", Shows::Everywhere),
+    ("co6_attr_tree force", Shows::Everywhere),
     ("co6_attributes_file_macro_use safe", Shows::Everywhere),
     ("co6_attributes_file_macro_use force", Shows::Everywhere),
 ];

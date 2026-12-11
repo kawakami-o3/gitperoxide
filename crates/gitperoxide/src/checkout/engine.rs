@@ -348,23 +348,16 @@ impl Plan {
                     None => Found::State(Worktree::Unchanged),
                     Some(Seen::Fresh(fresh)) => {
                         let same_as_target = current.is_some_and(|current| current.holds(target));
-                        if mode == Mode::Force && same_as_target {
-                            // As git, which compares the content of a racy file, and writes a
-                            // file whose metadata changed again.
-                            if !fresh.racy {
-                                let entry = paths.index[path].expect("a stage 0 entry");
-                                touched.push(Touched {
-                                    path: path.to_owned(),
-                                    id: entry.id,
-                                    mode: entry.mode,
-                                });
-                            }
-                            Found::State(Worktree::Unchanged)
-                        } else if fresh.reproducible {
-                            Found::State(Worktree::Unchanged)
-                        } else {
-                            Found::State(Worktree::Modified)
+                        let (state, is_touched) = classify_fresh(fresh, mode, same_as_target);
+                        if is_touched {
+                            let entry = paths.index[path].expect("a stage 0 entry");
+                            touched.push(Touched {
+                                path: path.to_owned(),
+                                id: entry.id,
+                                mode: entry.mode,
+                            });
                         }
+                        Found::State(state)
                     }
                     Some(Seen::Modified { .. } | Seen::IntentToAdd) => {
                         Found::State(Worktree::Modified)
@@ -963,6 +956,25 @@ impl<'a> RefusalOrder<'a> {
     }
 }
 
+/// How a file that gix-status found unchanged ([`Seen::Fresh`]) counts for the decision of its
+/// path, and whether it is a touched file ([`Plan::touched`]) to check once the conversions of
+/// the checkout are known. `same_as_target` tells whether the target tree has the path as the
+/// index has it.
+///
+/// - With [`Mode::Force`] and the path the same in the target tree: unchanged, as git compares
+///   the content of a racy file and keeps it, and writes a file whose metadata changed again;
+///   gitperoxide keeps such a touched file only if git would write the same bytes.
+/// - Otherwise: unchanged if the file can be made again from its blob, changed if not.
+fn classify_fresh(fresh: &Fresh, mode: Mode, same_as_target: bool) -> (Worktree, bool) {
+    if mode == Mode::Force && same_as_target {
+        (Worktree::Unchanged, !fresh.racy)
+    } else if fresh.reproducible {
+        (Worktree::Unchanged, false)
+    } else {
+        (Worktree::Modified, false)
+    }
+}
+
 /// The file metadata of a kept entry: refreshed if the file is unchanged but the metadata is
 /// outdated, and with the size set to zero ("smudged", as git does) if the file was changed in
 /// a way the metadata does not show, so that `git status` keeps showing the change after the new
@@ -972,11 +984,21 @@ impl<'a> RefusalOrder<'a> {
 ///
 /// A file that is unchanged only once converted, such as one whose line endings were changed,
 /// keeps its outdated metadata, so that `git status`, which compares the metadata first, keeps
-/// showing it as git does. Where the checkout changes `.gitattributes`, kept entries may be
-/// smudged on top of this ([`smudge_kept_entries`]).
+/// showing it as git does. A racy file that cannot be made again from its blob, such as one to
+/// which a filter driver applies, is smudged: gix-status compared it without the conversion that
+/// makes it so, which git applies. Where the checkout changes `.gitattributes`, kept entries may
+/// be smudged on top of this ([`smudge_kept_entries`]).
 fn kept_stat(entry: &gix::index::Entry, seen: Option<&Seen>) -> Stat {
     match seen {
         Some(Seen::Modified { smudge: true }) => Stat {
+            size: 0,
+            ..entry.stat
+        },
+        // gix-status compared the file without what makes it not reproducible (a filter
+        // driver, `working-tree-encoding`, an expanded `$Id$`), which git applies when it
+        // compares a racy entry and smudges it if the file differs. Without the size, `git
+        // status` compares the content once the entry is no longer racy.
+        Some(Seen::Fresh(fresh)) if fresh.racy && !fresh.reproducible => Stat {
             size: 0,
             ..entry.stat
         },
@@ -1081,6 +1103,8 @@ fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
     convert::check_trust(repo)?;
     let config = repo.config_snapshot();
     convert::check_conversion_settings(&config)?;
+    convert::check_attribute_tree(&config)?;
+    convert::check_attribute_source_variable(std::env::var_os("GIT_ATTR_SOURCE").as_deref())?;
     convert::check_global_attribute_files(repo)?;
     if config.string("extensions.compatObjectFormat").is_some() {
         return Err(Error::Unsupported(
@@ -2818,6 +2842,90 @@ fn is_absent(err: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decision and the kept metadata for each kind of file that gix-status found unchanged
+    /// ([`Seen::Fresh`]): reproducible or not, racy or touched, in both modes, with the target
+    /// tree having the path as the index has it or not.
+    #[test]
+    fn files_found_unchanged_are_classified_and_kept() {
+        use gix::index::entry::Stat;
+
+        let recorded = Stat {
+            size: 4,
+            ..Default::default()
+        };
+        let fresh_stat = Stat {
+            size: 4,
+            ino: 9,
+            ..Default::default()
+        };
+        let mut state = gix::index::State::new(gix::hash::Kind::Sha1);
+        state.dangerously_push_entry(
+            recorded,
+            gix::ObjectId::null(gix::hash::Kind::Sha1),
+            Flags::empty(),
+            EntryMode::FILE,
+            "k".into(),
+        );
+        let entry = &state.entries()[0];
+        #[derive(Debug, PartialEq)]
+        enum Kept {
+            Refreshed,
+            Outdated,
+            Smudged,
+        }
+        // reproducible, racy, mode, same as target => state, touched, kept stat
+        #[rustfmt::skip]
+        let table = [
+            (true, false, Mode::Safe, true, Worktree::Unchanged, false, Kept::Refreshed),
+            (true, false, Mode::Safe, false, Worktree::Unchanged, false, Kept::Refreshed),
+            (true, true, Mode::Safe, true, Worktree::Unchanged, false, Kept::Refreshed),
+            (false, false, Mode::Safe, true, Worktree::Modified, false, Kept::Outdated),
+            (false, false, Mode::Safe, false, Worktree::Modified, false, Kept::Outdated),
+            // A racy file that a filter driver changes, as in
+            // `racy_files_that_a_clean_driver_changes_stay_shown_as_changed`.
+            (false, true, Mode::Safe, true, Worktree::Modified, false, Kept::Smudged),
+            (false, true, Mode::Safe, false, Worktree::Modified, false, Kept::Smudged),
+            (true, false, Mode::Force, true, Worktree::Unchanged, true, Kept::Refreshed),
+            (true, false, Mode::Force, false, Worktree::Unchanged, false, Kept::Refreshed),
+            (true, true, Mode::Force, true, Worktree::Unchanged, false, Kept::Refreshed),
+            (false, false, Mode::Force, true, Worktree::Unchanged, true, Kept::Outdated),
+            (false, false, Mode::Force, false, Worktree::Modified, false, Kept::Outdated),
+            (false, true, Mode::Force, true, Worktree::Unchanged, false, Kept::Smudged),
+            (false, true, Mode::Force, false, Worktree::Modified, false, Kept::Smudged),
+        ];
+        for (reproducible, racy, mode, same_as_target, state, touched, kept) in table {
+            let context =
+                format!("reproducible={reproducible} racy={racy} {mode:?} same={same_as_target}");
+            let fresh = Fresh {
+                stat: fresh_stat,
+                racy,
+                reproducible,
+            };
+            assert_eq!(
+                classify_fresh(&fresh, mode, same_as_target),
+                (state, touched),
+                "{context}"
+            );
+            let seen = Seen::Fresh(fresh);
+            let stat = kept_stat(entry, Some(&seen));
+            let actual = if stat == fresh_stat {
+                Kept::Refreshed
+            } else if stat == recorded {
+                Kept::Outdated
+            } else if stat
+                == (Stat {
+                    size: 0,
+                    ..recorded
+                })
+            {
+                Kept::Smudged
+            } else {
+                panic!("{context}: {stat:?}")
+            };
+            assert_eq!(actual, kept, "{context}");
+        }
+    }
 
     /// A parent directory that was replaced by a symbolic link after the checks is not followed:
     /// the file is not written, and the directory the link points to is unchanged.

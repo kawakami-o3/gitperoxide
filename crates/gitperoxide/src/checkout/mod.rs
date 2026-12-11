@@ -105,15 +105,28 @@
 //!
 //! The conversion settings are read from the configuration of the [`gix::Repository`] passed in:
 //! the files and environment that the options it was opened with let it read. A repository
-//! opened with isolated options reads neither the system nor the global configuration, so it does
-//! not see a `core.autocrlf=true` or a `filter.lfs` there, such as the ones of Git for Windows,
-//! and writes files as git would without them. The system and global attribute files are
-//! checked whatever the options (see below).
+//! opened with isolated options reads neither the system nor the global configuration, nor the
+//! files that `include.path` and `includeIf` name, nor configuration from the environment (`git
+//! -c`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`). It does not see a `core.autocrlf=true` or a
+//! `filter.lfs` there, such as the ones of Git for Windows, and writes files as git would
+//! without them.
 //!
-//! No external program is ever run, neither filter drivers nor git: gix-status and the pipeline
-//! that writes files run on a copy of the repository without `filter` sections in its
+//! System and global attribute files are checked as follows (see below for what is refused):
+//! every file that `core.attributesFile` names in the configuration, and
+//! `$XDG_CONFIG_HOME/git/attributes` (or `~/.config/git/attributes`), whatever the options. Off
+//! Windows, `/etc/gitattributes`, `/usr/local/etc/gitattributes` and
+//! `/opt/homebrew/etc/gitattributes` are checked whatever the options and `GIT_ATTR_NOSYSTEM`.
+//! On Windows, the system attribute file of Git for Windows is checked only where gix reads it:
+//! with options that let it read system attributes, and without `GIT_ATTR_NOSYSTEM` in the
+//! environment. A repository opened with isolated options skips it, as it skips the system
+//! configuration; git honours `GIT_ATTR_NOSYSTEM` too. gitperoxide does not run git to find it.
+//!
+//! No filter driver is ever run, and the checkout runs no other program: gix-status and the
+//! pipeline that writes files run on a copy of the repository without `filter` sections in its
 //! configuration. Files to which a filter driver of the configuration applies are refused
-//! instead (see below).
+//! instead (see below). On Windows, gix itself may run `git --exec-path` to find where the
+//! system configuration and attribute files of Git for Windows are, when the options it was
+//! opened with let it read them and it does not find them otherwise.
 //!
 //! # Submodules
 //!
@@ -253,10 +266,9 @@
 //!   `whitespace`, `conflict-marker-size`, `delta`, `export-ignore`, `export-subst` and
 //!   `linguist-*` ones, assigns them in another form than `name=value` or `-name` (a macro of
 //!   the repository may have their name), defines a macro, or that git reads in another way as
-//!   above. The files are those gix reads (the system file, and `core.attributesFile` or the one
-//!   of `$XDG_CONFIG_HOME`), every `core.attributesFile` of the configuration, and off Windows
-//!   `/etc/gitattributes`, `/usr/local/etc/gitattributes` and `/opt/homebrew/etc/gitattributes`,
-//!   where the system file of git may be; git may have it elsewhere
+//!   above, among the files listed under Conversions; git may have its system file elsewhere
+//! - `attr.tree` in the configuration, or `GIT_ATTR_SOURCE` in the environment of the process,
+//!   with which git reads the attributes from a tree, and gix does not
 //! - an `info/attributes` file, since gix gives it lower precedence than git does
 //! - a `core.sharedRepository` setting other than the default
 //! - on Windows without `core.longPaths`, a file to write or remove, or an entry of a directory
