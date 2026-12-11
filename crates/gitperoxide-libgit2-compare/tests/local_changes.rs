@@ -69,8 +69,8 @@ enum Shows {
     /// and libgit2 checks out the scenario differently. The same differences show on macOS with
     /// `core.ignorecase` set to false.
     CaseSensitive,
-    /// Not on Windows, where git, too, overwrites the scenario's edit: the edit shows only in
-    /// the status change time, which Git for Windows does not use to detect it.
+    /// Not on Windows, where git checks out the scenario as git2 does. `DIFFERENCES.md` says
+    /// why for each scenario.
     NotWindows,
     /// Where the filesystem ignores case: with `core.ignorecase` false, git refuses the scenario
     /// as git2 does.
@@ -146,9 +146,9 @@ const DIFFERENCES: &[(&str, Shows)] = &[
         "symlink_at_new_parent_with_file_outside force",
         Shows::CaseSensitive,
     ),
-    ("symlinks_off_target_changes safe", Shows::Everywhere),
-    ("symlinks_off_link_removed safe", Shows::Everywhere),
-    ("symlinks_off_converted safe", Shows::Everywhere),
+    ("symlinks_off_target_changes safe", Shows::NotWindows),
+    ("symlinks_off_link_removed safe", Shows::NotWindows),
+    ("symlinks_off_converted safe", Shows::NotWindows),
     ("executable_bits_of_others safe", Shows::CaseSensitive),
     ("executable_bits_of_others force", Shows::CaseSensitive),
     ("link_target_changes_in_worktree safe", Shows::Everywhere),
@@ -214,7 +214,7 @@ const DIFFERENCES: &[(&str, Shows)] = &[
     ),
     (
         "df_tracked_dir_target_removes_empty force",
-        Shows::Everywhere,
+        Shows::NotWindows,
     ),
     (
         "df_tracked_dir_target_removes_ignored safe",
