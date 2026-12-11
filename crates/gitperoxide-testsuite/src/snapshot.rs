@@ -356,7 +356,9 @@ fn read_index(dir: &Path) -> Option<gix::index::File> {
 /// has other content or another kind (a symbolic link for a file, or a file whose owner's
 /// executable bit differs from the entry's mode), and entries added with intent-to-add or marked
 /// assume-unchanged. With `core.symlinks=false`, a regular file has the content of a symbolic
-/// link's entry when it holds the link's target, as git writes it then.
+/// link's entry when it holds the link's target, as git writes it then. A regular file has the
+/// content of its entry when it has the blob's bytes and git stores it as the blob, after the
+/// conversions of its attributes.
 pub fn stat_mismatches_of_unchanged_files(dir: &Path) -> Vec<String> {
     use gix::index::entry::{Flags, Mode};
 
@@ -412,6 +414,16 @@ pub fn stat_mismatches_of_unchanged_files(dir: &Path) -> Vec<String> {
             .expect("hashing works");
         if id != entry.id {
             continue;
+        }
+        // The content as git stores it, after the conversions of the attributes, may differ from
+        // a file that has the bytes of the blob.
+        if metadata.is_file() && entry.mode != Mode::SYMLINK {
+            let cleaned = git::output(dir, &["hash-object", "--path", &path, "--", &path]);
+            if !cleaned.status.success()
+                || gix::ObjectId::from_hex(cleaned.stdout.trim_ascii()).ok() != Some(entry.id)
+            {
+                continue;
+            }
         }
         let actual = gix::index::fs::Metadata::from_path_no_follow(&file)
             .ok()

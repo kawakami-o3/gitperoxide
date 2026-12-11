@@ -157,6 +157,35 @@ directory `SUB` where the target adds the gitlink `sub`, with `core.ignoreCase` 
 `SUB` for the gitlink's directory and leaves it; git2 replaces it by `sub`. gitperoxide refuses
 it: as an untracked file in the way with Safe, as unsupported with Force.
 
+## Conversions
+
+The scenarios `co6_*` check out files with line-ending and `ident` conversions. The local state
+is the `.gitattributes` and configuration of the scenario; "both modes" means `safe()` and
+`force()` alike. gitperoxide behaves as git, or refuses the scenario as unsupported where the
+testsuite says so (filter drivers, `working-tree-encoding`, expanded `$Id$`, and settings and
+attribute files that git reads in another way than gix).
+
+| Scenario | Local state | git (and gitperoxide) | git2 |
+|---|---|---|---|
+| `co6_add_attributes`, `co6_eol_crlf`, `co6_text_auto_crlf_blob`, `co6_text_auto_lf_blob`, `co6_text_auto_nul_blob`, `co6_crlf_attribute`, `co6_text_crlf_blob`, `co6_ident_crlf`, `co6_long_line_2047` (both modes) | The target adds a `.gitattributes` whose attributes convert it to CRLF. | Writes the `.gitattributes` itself with CRLF, by its own attributes. | Writes it with LF, as it is in the blob. |
+| `co6_crlf_unset`, `co6_text_unset` (both modes) | With `core.autocrlf=true`, the target adds a `.gitattributes` that turns conversion off. | Writes the `.gitattributes` with LF, by its own attributes. | Writes it with CRLF, by `core.autocrlf`. |
+| `co6_nested_attributes` (both modes) | The target adds a root `.gitattributes` with `* text eol=crlf` and a `d/.gitattributes` with `* -text`. | Writes the root one with CRLF and `d/.gitattributes` with LF. | The other way round. |
+| `co6_change_attributes`, `co6_attributes_change_unchanged_file`, `co6_touched_conversion_changes` (both modes, except the last with `safe()`, where only the `.gitattributes` differs) | The target changes `* -text` to `* text eol=crlf`, and changes or (with `force()`, a touched file) writes again a file. | Writes the `.gitattributes` and the files with CRLF. gitperoxide refuses the touched file of `co6_touched_conversion_changes` with `force()` as unsupported. | Writes them with LF, by the attributes from before the checkout. |
+| `co6_worktree_attributes` (`safe()`) | The `.gitattributes` of the index has `* -text`, the worktree's `* text eol=crlf`; the target changes a file. | Writes the file with LF, by the index's `.gitattributes`. | Writes it with CRLF, by the worktree's. |
+| `co6_long_line_2048`, `co6_long_line_2048_crlf` (both modes) | The target adds a `.gitattributes` with `* text eol=crlf` and a comment line of 2048 bytes. | Writes the `.gitattributes` with CRLF. gitperoxide refuses it as unsupported. | Writes it with LF. |
+| `co6_written_as_lf` (`safe()`) | A file that git wrote with CRLF was changed to LF; the target changes it. | Refuses: the file is not up to date, as its size differs. | Succeeds and writes the target's file. |
+| `co6_written_as_lf_unchanged` (`force()`) | As `co6_written_as_lf`, the target keeps the file. | Writes the file again with CRLF, as its size differs. | Leaves it with LF. |
+| `co6_ident_rewritten` (`safe()`) | A file that git wrote with `ident` has another id of the same length in its `$Id: <id> $`; the target changes it. | Refuses: the file is not up to date. | Succeeds and writes the target's file. |
+| `co6_ident_rewritten_kept` (`force()`) | As `co6_ident_rewritten`, the target keeps the file. | Writes the file again with its id. gitperoxide refuses it as unsupported. | Leaves it as it is. |
+| `co6_touched_crlf` (`safe()`) | A file that git wrote with CRLF was only touched; the target changes it. | git refuses: the file is not up to date. gitperoxide succeeds, as git2 does. | Succeeds and writes the target's file. |
+| `co6_driver_process` (both modes) | The target applies a process filter driver whose command fails. | Fails; nothing changes. gitperoxide refuses it as unsupported. | Succeeds and writes the files without the driver. |
+| `co6_encoding` (both modes) | The target applies `working-tree-encoding=UTF-16`. | Writes the files in UTF-16 with a byte order mark, the `.gitattributes` too. gitperoxide refuses it as unsupported. | Writes them as they are in the blobs. |
+| `co6_encoding_without_value` (both modes) | The target applies `working-tree-encoding` without a value. | Fails; nothing changes. gitperoxide refuses it as unsupported. | Succeeds and writes the files as they are in the blobs. |
+| `co6_ident_expanded_space` (both modes) | The target writes a file with `ident` whose blob has `$Id: foo bar $`. | Leaves it as it is. gitperoxide refuses it as unsupported. | Replaces it with the blob's id. |
+| `co6_eol_bogus`, `co6_eol_without_value` (both modes) | `core.eol` is `bogus`, or has no value. | Ignores it and writes LF. gitperoxide refuses it as unsupported. | Writes CRLF. |
+| `co6_attributes_bom`, `co6_index_attributes_bom` (both modes) | The `.gitattributes` blob starts with a byte order mark before `* text eol=crlf`. | Ignores the first line, which starts with the mark, and writes LF. gitperoxide refuses it as unsupported. | Applies it and writes CRLF. |
+| `co6_attributes_file_macro_use` (both modes) | `core.attributesFile` names a file whose line uses a macro that the root `.gitattributes` of the target defines. | Applies the macro and writes CRLF. gitperoxide refuses it as unsupported. | Writes LF. |
+
 ## Differences that depend on the platform
 
 - **Filesystems that distinguish case** (Linux here): `git init` sets `core.ignorecase` to false,
@@ -220,6 +249,10 @@ it: as an untracked file in the way with Safe, as unsupported with Force.
   `df_tracked_dir_target_removes_empty` with `force()` does not differ either: Git for Windows
   removes the empty directory at the removed path, as git2 does (seen on the Windows runner of
   the CI). gitperoxide leaves it there and reports the path in `Outcome::not_removed`.
+
+  `co6_eol_bogus` and `co6_eol_without_value` are expected not to differ either: git ignores the
+  setting and writes the native line endings, which are CRLF there, as git2 writes them. This
+  is inferred from the runs on Linux and macOS; a run on the Windows runner confirms it.
 
 - **Filesystems that distinguish case**, again: `staged_file_target_dir` does not differ with
   `safe()`. With `core.ignorecase` false, git refuses it too ("Untracked working tree file 's'

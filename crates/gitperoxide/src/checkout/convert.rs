@@ -74,17 +74,14 @@ pub(super) fn check_conversion_settings(config: &gix::config::Snapshot<'_>) -> R
     for section in sections {
         let body = section.body();
         for key in ["autocrlf", "safecrlf", "eol"] {
-            let values = body.values(key);
-            let keys = body
-                .value_names()
-                .filter(|name| name.eq_ignore_ascii_case(key))
-                .count();
-            if keys > values.len() {
+            // The last key of a section counts; a key without `=` has an empty value in
+            // `values`, as `key =` has.
+            if body.value_implicit(key) == Some(None) {
                 return Err(Error::Unsupported(format!(
                     "core.{key} without a value, which git and gix read differently"
                 )));
             }
-            for value in values {
+            for value in body.values(key) {
                 let readable = match key {
                     "autocrlf" => Core::AUTO_CRLF.try_into_autocrlf(value.as_bstr()).is_ok(),
                     "safecrlf" => Core::SAFE_CRLF.try_into_safecrlf(value.as_bstr()).is_ok(),

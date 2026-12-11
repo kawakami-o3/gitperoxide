@@ -1295,6 +1295,53 @@ fn conversions_are_not_supported() {
     }
 }
 
+/// Conversion settings that git fails on: gitperoxide refuses them, and neither changes anything.
+/// Settings that git reads in another way than gix are checked by scenarios (`co6_*`).
+#[test]
+fn conversion_settings_that_git_fails_on_are_not_supported() {
+    for key in ["autocrlf", "safecrlf"] {
+        for format in Format::ALL {
+            for mode in Mode::ALL {
+                let repo = Repo::new(format, BASE, &[(File, "a", "a\nchanged\n")]);
+                let mut config = std::fs::read_to_string(repo.path.join(".git/config"))
+                    .expect("read the configuration");
+                config.push_str(&format!("[core]\n\t{key} = bogus\n"));
+                std::fs::write(repo.path.join(".git/config"), config)
+                    .expect("write the configuration");
+                // git fails to read the configuration from now on.
+                let index_path = repo.path.join(".git").join("index");
+                let index_before = std::fs::read(&index_path).expect("read the index");
+                let worktree_before = snapshot::worktree(&repo.path);
+                let args: &[&str] = match mode {
+                    Mode::Safe => &["read-tree", "-m", "-u", "HEAD", &repo.target_commit],
+                    Mode::Force => &["read-tree", "--reset", "-u", &repo.target_commit],
+                };
+                let git = git::output(&repo.path, args);
+                assert!(
+                    !git.status.success(),
+                    "{key} {format:?} {mode:?}: git succeeded"
+                );
+                let ours = checkout_with_gitperoxide(&repo.path, &repo.target_commit, mode, false);
+                assert!(
+                    matches!(&ours, Err(checkout::Error::Unsupported(message))
+                        if message.contains(&format!("core.{key}=bogus"))),
+                    "{key} {format:?} {mode:?}: {ours:?}"
+                );
+                assert_eq!(
+                    std::fs::read(&index_path).ok(),
+                    Some(index_before),
+                    "{key} {format:?} {mode:?}: the index changed"
+                );
+                assert_eq!(
+                    snapshot::worktree(&repo.path),
+                    worktree_before,
+                    "{key} {format:?} {mode:?}: the worktree changed"
+                );
+            }
+        }
+    }
+}
+
 /// A filesystem that ignores case reads these as `.gitattributes`.
 #[test]
 fn gitattributes_in_another_case_are_not_supported() {
@@ -1789,6 +1836,50 @@ fn run_scenario(driver: &dyn Driver, id: &str, format: Format, mode: Mode) -> Ru
 }
 
 impl Run {
+    /// Whether the checkout wrote, removed or replaced a `.gitattributes` in the index or the
+    /// worktree. Kept entries are then smudged more than git smudges them.
+    fn changes_attributes(&self) -> bool {
+        let is_attributes = |path: &str| path.rsplit('/').next() == Some(".gitattributes");
+        let entries = |snapshot: &Snapshot| -> Vec<String> {
+            snapshot
+                .index
+                .lines()
+                .filter(|line| {
+                    line.split_once('\t')
+                        .is_some_and(|(_, path)| is_attributes(path))
+                })
+                .map(str::to_owned)
+                .collect()
+        };
+        let files = |snapshot: &Snapshot| -> Vec<snapshot::Item> {
+            snapshot
+                .worktree
+                .iter()
+                .filter(|item| is_attributes(&item.path))
+                .cloned()
+                .collect()
+        };
+        entries(&self.before) != entries(&self.after) || files(&self.before) != files(&self.after)
+    }
+
+    /// For [`STATUS_SHOWS_MORE`]: `git status` after gitperoxide shows what it shows after git,
+    /// and more only as files modified in the worktree whose entries gitperoxide smudged.
+    fn check_status_shows_more(&self, context: &str, git: &Run) {
+        let lines =
+            |run: &Run| -> Vec<String> { run.after.status.lines().map(str::to_owned).collect() };
+        let (ours, theirs) = (lines(self), lines(git));
+        for line in &theirs {
+            assert!(ours.contains(line), "{context}: status lost {line:?}");
+        }
+        for line in ours.iter().filter(|line| !theirs.contains(line)) {
+            let path = line.rsplit(' ').next().unwrap_or_default();
+            assert!(
+                line.starts_with("1 .M ") && self.smudged.iter().any(|smudged| smudged == path),
+                "{context}: status shows {line:?}"
+            );
+        }
+    }
+
     /// Check that nothing changed.
     fn unchanged(&self, context: &str) {
         assert!(!self.lock_left, "{context}: the index lock was left behind");
@@ -1807,9 +1898,34 @@ impl Run {
     /// the file's metadata, and files whose content and index entry did not change were not
     /// touched.
     fn check_metadata(&self, context: &str) {
+        self.check_metadata_beside(context, None);
+    }
+
+    /// Like [`Run::check_metadata`], leaving out the entries whose metadata `git` left outdated
+    /// too: a file that git compares as changed because its size differs, although it converts
+    /// to the blob, or one that only a filter driver could compare.
+    fn check_metadata_beside(&self, context: &str, git: Option<&Run>) {
+        let path_of = |mismatch: &str| mismatch.split(": index ").next().map(str::to_owned);
+        let outdated_by_git: Vec<String> = git
+            .map(|git| {
+                git.stat_mismatches
+                    .iter()
+                    .filter_map(|m| path_of(m))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A smudged entry records no size, so that the file is compared by content.
+        let mismatches: Vec<&String> = self
+            .stat_mismatches
+            .iter()
+            .filter(|mismatch| {
+                let path = path_of(mismatch).unwrap_or_default();
+                !self.smudged.contains(&path) && !outdated_by_git.contains(&path)
+            })
+            .collect();
         assert_eq!(
-            self.stat_mismatches,
-            Vec::<String>::new(),
+            mismatches,
+            Vec::<&String>::new(),
             "{context}: index entries and files disagree"
         );
         let contents =
@@ -1885,10 +2001,35 @@ fn local(id: &str, safe: Expect, force: Expect) {
                     );
                     if seen_ours == Seen::Ok {
                         assert_eq!(ours.result, git.result, "{context}");
-                        assert_eq!(ours.after, git.after, "{context}: the states differ");
-                        assert_eq!(ours.smudged, git.smudged, "{context}: smudged entries");
+                        if UNSTABLE_STATUS.contains(&id) || STATUS_SHOWS_MORE.contains(&id) {
+                            let without_status = |run: &Run| Snapshot {
+                                status: String::new(),
+                                ..run.after.clone()
+                            };
+                            assert_eq!(
+                                without_status(&ours),
+                                without_status(&git),
+                                "{context}: the states differ"
+                            );
+                        } else {
+                            assert_eq!(ours.after, git.after, "{context}: the states differ");
+                        }
+                        if STATUS_SHOWS_MORE.contains(&id) {
+                            ours.check_status_shows_more(&context, &git);
+                        }
+                        if git.changes_attributes() {
+                            for path in &git.smudged {
+                                assert!(
+                                    ours.smudged.contains(path),
+                                    "{context}: '{path}' smudged by git only, {:?}",
+                                    ours.smudged
+                                );
+                            }
+                        } else {
+                            assert_eq!(ours.smudged, git.smudged, "{context}: smudged entries");
+                        }
                         assert_eq!(ours.tree, git.tree, "{context}: write-tree");
-                        ours.check_metadata(&context);
+                        ours.check_metadata_beside(&context, Some(&git));
                     } else {
                         git.unchanged(&format!("{context} git"));
                         ours.unchanged(&format!("{context} gitperoxide"));
@@ -1991,6 +2132,22 @@ fn stops(context: &str, git: &Run, ours: &Run) {
     }
 }
 
+/// Scenarios whose `git status` right after the checkout depends on whether a file's entry is
+/// racily clean, which depends on the second: blobs that a conversion does not give back, such as
+/// CRLF in a blob for `text eol=crlf`. The index and the worktree are compared all the same.
+///
+const UNSTABLE_STATUS: &[&str] = &["co6_text_crlf_blob"];
+
+/// Scenarios whose new attributes make a kept file differ from its blob, where `git status`
+/// shows more after gitperoxide than after git: git shows the change only where the entry is
+/// racily clean when it writes the index, which it is not in these settled scenarios, and
+/// gitperoxide smudges the entry and shows it always ([`Run::check_status_shows_more`]).
+const STATUS_SHOWS_MORE: &[&str] = &[
+    "co6_crlf_unset",
+    "co6_text_unset",
+    "co6_remove_dir_attributes_outside",
+];
+
 use Expect::{Both, Differ};
 use Refusal::{
     NotUpToDate, UntrackedWouldBeOverwritten, UntrackedWouldBeRemoved, WouldLoseUntrackedFiles,
@@ -2004,6 +2161,16 @@ fn ok() -> Expect {
 
 fn both_refuse(kind: Refusal, path: &str) -> Expect {
     Both(refusal(kind, path))
+}
+
+/// An intended difference: git succeeds, gitperoxide refuses as unsupported.
+fn ours_unsupported() -> Expect {
+    Differ(Seen::Ok, Unsupported)
+}
+
+/// git fails, gitperoxide refuses as unsupported.
+fn git_fails_ours_unsupported() -> Expect {
+    Differ(Seen::Failed, Unsupported)
 }
 
 /// `expect` where the filesystem folds case, as APFS folds `SUB` and `sub`, or `\u{17f}` and
@@ -2046,6 +2213,109 @@ fn every_scenario_is_tested() {
 }
 
 scenarios! {
+    // Conversions: where the attributes come from.
+    co6_add_attributes: "co6_add_attributes" => ok(), ok();
+    co6_change_attributes: "co6_change_attributes" => ok(), ok();
+    // With Force, the staged `.gitattributes` is removed while `a` is written below it.
+    co6_staged_attributes: "co6_staged_attributes" => ok(), Differ(Seen::Ok, Unsupported);
+    co6_worktree_attributes: "co6_worktree_attributes" => ok(), ok();
+    co6_untracked_attributes: "co6_untracked_attributes" => ok(), ok();
+    co6_ignored_attributes: "co6_ignored_attributes" => ok(), ok();
+    co6_nested_attributes: "co6_nested_attributes" => ok(), ok();
+    co6_remove_dir_attributes_outside: "co6_remove_dir_attributes_outside" => ok(), ok();
+    co6_attributes_change_unchanged_file: "co6_attributes_change_unchanged_file" => ok(), ok();
+    // Conversions: configuration and attributes.
+    co6_autocrlf_true: "co6_autocrlf_true" => ok(), ok();
+    co6_autocrlf_input: "co6_autocrlf_input" => ok(), ok();
+    co6_eol_crlf: "co6_eol_crlf" => ok(), ok();
+    co6_eol_lf: "co6_eol_lf" => ok(), ok();
+    co6_eol_crlf_without_text: "co6_eol_crlf_without_text" => ok(), ok();
+    co6_text_native: "co6_text_native" => ok(), ok();
+    co6_text_auto_crlf_blob: "co6_text_auto_crlf_blob" => ok(), ok();
+    co6_text_auto_lf_blob: "co6_text_auto_lf_blob" => ok(), ok();
+    co6_text_auto_nul_blob: "co6_text_auto_nul_blob" => ok(), ok();
+    co6_crlf_attribute: "co6_crlf_attribute" => ok(), ok();
+    co6_crlf_unset: "co6_crlf_unset" => ok(), ok();
+    co6_text_unset: "co6_text_unset" => ok(), ok();
+    co6_text_crlf_blob: "co6_text_crlf_blob" => ok(), ok();
+    co6_ident: "co6_ident" => ok(), ok();
+    co6_ident_crlf: "co6_ident_crlf" => ok(), ok();
+    co6_filter_undefined: "co6_filter_undefined" => ok(), ok();
+    co6_filter_without_value: "co6_filter_without_value" => ok(), ok();
+    co6_filter_unset: "co6_filter_unset" => ok(), ok();
+    co6_autocrlf_yes: "co6_autocrlf_yes" => ok(), ok();
+    co6_autocrlf_off: "co6_autocrlf_off" => ok(), ok();
+    co6_autocrlf_2: "co6_autocrlf_2" => ok(), ok();
+    co6_autocrlf_minus_1: "co6_autocrlf_minus_1" => ok(), ok();
+    co6_autocrlf_empty: "co6_autocrlf_empty" => ok(), ok();
+    co6_long_line_2047: "co6_long_line_2047" => ok(), ok();
+    co6_long_line_2047_worktree: "co6_long_line_2047_worktree" => ok(), ok();
+    co6_astextplain: "co6_astextplain" => ok(), ok();
+    // Conversions: files as git wrote them, and local changes of them.
+    co6_written_target_changes: "co6_written_target_changes" => ok(), ok();
+    co6_written_racy_target_changes: "co6_written_racy_target_changes" => ok(), ok();
+    co6_written_as_lf: "co6_written_as_lf" => both_refuse(NotUpToDate, "a"), ok();
+    co6_written_as_lf_unchanged: "co6_written_as_lf_unchanged" => ok(), ok();
+    co6_mixed_rewritten: "co6_mixed_rewritten" => both_refuse(NotUpToDate, "a"), ok();
+    co6_safecrlf_not_round_trip: "co6_safecrlf_not_round_trip" => ok(), ok();
+    // Conversions: entries kept by a checkout that changes the attributes. With Force, git writes
+    // the touched `k` again with the same bytes, gitperoxide keeps it (`kept_touched_file_...`).
+    co6_kept_touched: "co6_kept_touched" => ok(), ok();
+    co6_kept_racy: "co6_kept_racy" => ok(), ok();
+    co6_kept_racy_round_trip: "co6_kept_racy_round_trip" => ok(), ok();
+    co6_racy_same: "co6_racy_same" => ok(), ok();
+    co6_racy_edited: "co6_racy_edited" => ok(), ok();
+    // A touched file that converts to its blob but has other bytes than git writes for it: Safe
+    // refuses it where the target changes it, and Force where the target keeps it, as it would
+    // be written again (an intended difference).
+    co6_ident_rewritten: "co6_ident_rewritten" => both_refuse(NotUpToDate, "a"), ok();
+    co6_ident_rewritten_kept: "co6_ident_rewritten_kept" => ok(), ours_unsupported();
+    // Intended difference: a touched file that git wrote with CRLF can be written again as it
+    // is, so gitperoxide keeps it with Safe, as for other touched files.
+    co6_touched_crlf: "co6_touched_crlf" => Differ(refusal(NotUpToDate, "a"), Seen::Ok), ok();
+    // Intended difference: with Force, git writes the touched `k` again with the new conversion.
+    co6_touched_conversion_changes: "co6_touched_conversion_changes" =>
+        ok(), Differ(Seen::Ok, Unsupported);
+    // Conversions that are not supported.
+    co6_driver_smudge: "co6_driver_smudge" => ours_unsupported(), ours_unsupported();
+    co6_driver_process: "co6_driver_process" =>
+        git_fails_ours_unsupported(), git_fails_ours_unsupported();
+    co6_driver_touched: "co6_driver_touched" => ok(), Differ(Seen::Ok, Unsupported);
+    co6_encoding: "co6_encoding" => ours_unsupported(), ours_unsupported();
+    co6_encoding_without_value: "co6_encoding_without_value" =>
+        git_fails_ours_unsupported(), git_fails_ours_unsupported();
+    co6_encoding_unset: "co6_encoding_unset" => ours_unsupported(), ours_unsupported();
+    co6_encoding_utf8: "co6_encoding_utf8" => ours_unsupported(), ours_unsupported();
+    co6_ident_expanded: "co6_ident_expanded" => ours_unsupported(), ours_unsupported();
+    co6_ident_expanded_space: "co6_ident_expanded_space" => ours_unsupported(), ours_unsupported();
+    co6_remove_dir_attributes_below: "co6_remove_dir_attributes_below" =>
+        ours_unsupported(), ours_unsupported();
+    co6_remove_staged_attributes_below: "co6_remove_staged_attributes_below" =>
+        ok(), ours_unsupported();
+    co6_autocrlf_without_value: "co6_autocrlf_without_value" =>
+        ours_unsupported(), ours_unsupported();
+    co6_autocrlf_upper_input: "co6_autocrlf_upper_input" => ours_unsupported(), ours_unsupported();
+    co6_safecrlf_without_value: "co6_safecrlf_without_value" =>
+        ours_unsupported(), ours_unsupported();
+    co6_eol_bogus: "co6_eol_bogus" => ours_unsupported(), ours_unsupported();
+    co6_eol_without_value: "co6_eol_without_value" => ours_unsupported(), ours_unsupported();
+    co6_long_line_2048: "co6_long_line_2048" => ours_unsupported(), ours_unsupported();
+    co6_long_line_2048_crlf: "co6_long_line_2048_crlf" => ours_unsupported(), ours_unsupported();
+    co6_long_line_2048_worktree: "co6_long_line_2048_worktree" =>
+        ours_unsupported(), ours_unsupported();
+    co6_long_line_2048_crlf_worktree: "co6_long_line_2048_crlf_worktree" =>
+        ours_unsupported(), ours_unsupported();
+    co6_attributes_nul: "co6_attributes_nul" => ours_unsupported(), ours_unsupported();
+    co6_attributes_bom: "co6_attributes_bom" => ours_unsupported(), ours_unsupported();
+    co6_index_attributes_bom: "co6_index_attributes_bom" => ours_unsupported(), ours_unsupported();
+    co6_worktree_attributes_long_line: "co6_worktree_attributes_long_line" =>
+        ours_unsupported(), ours_unsupported();
+    co6_attributes_file: "co6_attributes_file" => ours_unsupported(), ours_unsupported();
+    co6_attributes_file_macro_definition: "co6_attributes_file_macro_definition" =>
+        ours_unsupported(), ours_unsupported();
+    co6_attributes_file_macro_use: "co6_attributes_file_macro_use" =>
+        ours_unsupported(), ours_unsupported();
+    co6_attributes_file_astextplain: "co6_attributes_file_astextplain" => ok(), ok();
     // 1. Worktree-only modification.
     row_1a: "1a" => ok(), ok();
     row_1b: "1b" => both_refuse(NotUpToDate, "f"), ok();
@@ -2864,5 +3134,233 @@ fn racily_clean_kept_entries_marked_assume_unchanged_are_smudged() {
                 driver.name()
             );
         }
+    }
+}
+
+/// With Force, git writes the touched file `k` of `co6_kept_touched` again with the same bytes,
+/// as the new attributes convert its blob to them. gitperoxide keeps the file and smudges its
+/// entry, so that `git status` shows the change that the new attributes make.
+#[test]
+fn kept_touched_file_that_converts_the_same_is_not_written_again() {
+    for format in Format::ALL {
+        let run = run_scenario(&Gitperoxide, "co6_kept_touched", format, Mode::Force);
+        assert_eq!(
+            run.result,
+            CheckoutResult::Ok {
+                not_removed: Vec::new()
+            },
+            "{format:?}"
+        );
+        assert_eq!(
+            run.identities_after.get("k"),
+            run.identities_before.get("k"),
+            "{format:?}: 'k' was written again"
+        );
+        assert!(
+            run.smudged.contains(&"k".to_owned()),
+            "{format:?}: {:?}",
+            run.smudged
+        );
+        assert!(
+            run.after.status.contains(" .M ") && run.after.status.contains(" k\n"),
+            "{format:?}: {}",
+            run.after.status
+        );
+    }
+}
+
+/// Give the file `path` of `repo` the modification time `time`.
+fn set_file_mtime(repo: &Repo, path: &str, time: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(repo.path.join(path))
+        .and_then(|file| file.set_modified(time))
+        .expect("set the modification time");
+}
+
+/// A repository whose tracked file `k`, which the target does not change, has the filter
+/// `rec`, with the entry of `k` racily clean (`racy`) or touched. Each test defines `rec`.
+fn repo_with_filtered_file(format: Format, racy: bool) -> Repo {
+    let files = |a: &'static str| -> Vec<Entry<'static>> {
+        vec![
+            (File, ".gitattributes", "k filter=rec\n"),
+            (File, "a", a),
+            (File, "k", "k\n"),
+        ]
+    };
+    let repo = Repo::new(format, &files("a\n"), &files("a\nchanged\n"));
+    if racy {
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        set_file_mtime(&repo, "k", future);
+        git::output(&repo.path, &["update-index", "-q", "--refresh"]);
+    } else {
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        set_file_mtime(&repo, "k", past);
+    }
+    repo
+}
+
+/// gitperoxide never runs a filter driver: not to compare a file whose entry is racily clean
+/// or touched, nor to write one. The drivers leave a marker file outside the worktree when they
+/// run, and behave as `cat` otherwise. A touched file to which a driver applies is not
+/// supported with Force, which would write it again; a racily clean one is kept, as its content
+/// matches its blob. git would run the drivers, so it is not compared.
+#[cfg(unix)]
+#[test]
+fn filter_drivers_are_never_run() {
+    for key in ["clean", "smudge", "process"] {
+        for racy in [false, true] {
+            for format in Format::ALL {
+                for mode in Mode::ALL {
+                    let context = format!("{key} racy={racy} {format:?} {mode:?}");
+                    let repo = repo_with_filtered_file(format, racy);
+                    let marker = repo._dir.path().join("marker");
+                    let command = format!("touch '{}'; cat", marker.display());
+                    repo.git(&["config", &format!("filter.rec.{key}"), &command]);
+                    let result =
+                        checkout_with_gitperoxide(&repo.path, &repo.target_commit, mode, false);
+                    assert!(!marker.exists(), "{context}: a driver ran");
+                    let refused = mode == Mode::Force && !racy;
+                    match result {
+                        Ok(_) => assert!(!refused, "{context}: succeeded"),
+                        Err(checkout::Error::Unsupported(message)) => assert!(
+                            refused && message.contains("the filter driver 'rec'"),
+                            "{context}: {message}"
+                        ),
+                        Err(err) => panic!("{context}: {err:?}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Like [`filter_drivers_are_never_run`], with the driver defined outside the repository's
+/// configuration, as the system or global configuration may define it, here by the caller when
+/// opening the repository.
+#[cfg(unix)]
+#[test]
+fn filter_drivers_of_other_configuration_are_never_run() {
+    for racy in [false, true] {
+        for format in Format::ALL {
+            for mode in Mode::ALL {
+                let context = format!("racy={racy} {format:?} {mode:?}");
+                let repo = repo_with_filtered_file(format, racy);
+                let marker = repo._dir.path().join("marker");
+                let setting = format!("filter.rec.clean=touch '{}'; cat", marker.display());
+                let opened = gitperoxide::gix::open_opts(
+                    &repo.path,
+                    gitperoxide::gix::open::Options::isolated().config_overrides([setting]),
+                )
+                .expect("open repository");
+                let target = gitperoxide::gix::ObjectId::from_hex(repo.target_commit.as_bytes())
+                    .expect("valid object id");
+                let mode_of = match mode {
+                    Mode::Safe => checkout::Mode::Safe,
+                    Mode::Force => checkout::Mode::Force,
+                };
+                let interrupt = std::sync::atomic::AtomicBool::new(false);
+                let result = checkout::tree(&opened, target, mode_of)
+                    .execute(&mut gitperoxide::gix::progress::Discard, &interrupt);
+                assert!(!marker.exists(), "{context}: a driver ran");
+                let refused = mode == Mode::Force && !racy;
+                assert_eq!(
+                    matches!(result, Err(checkout::Error::Unsupported(_))),
+                    refused,
+                    "{context}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+/// gix reads only part of the configuration of a repository it does not fully trust, which git
+/// refuses to work in. The owner of a repository cannot be changed in a test, so the trust is
+/// given when opening it.
+#[test]
+fn repositories_that_gix_does_not_fully_trust_are_not_supported() {
+    for mode in [checkout::Mode::Safe, checkout::Mode::Force] {
+        let repo = Repo::new(Format::Sha1, BASE, &[(File, "a", "a\nchanged\n")]);
+        let opened = gitperoxide::gix::open_opts(
+            &repo.path,
+            gitperoxide::gix::open::Options::isolated()
+                .with_enforced_trust(gitperoxide::gix::sec::Trust::Reduced),
+        )
+        .expect("open repository");
+        let target = gitperoxide::gix::ObjectId::from_hex(repo.target_commit.as_bytes())
+            .expect("valid object id");
+        let before = Snapshot::take(&repo.path);
+        let interrupt = std::sync::atomic::AtomicBool::new(false);
+        let result = checkout::tree(&opened, target, mode)
+            .execute(&mut gitperoxide::gix::progress::Discard, &interrupt);
+        assert!(
+            matches!(&result, Err(checkout::Error::Unsupported(message))
+                if message.contains("does not fully trust")),
+            "{mode:?}: {result:?}"
+        );
+        assert_eq!(Snapshot::take(&repo.path), before, "{mode:?}");
+    }
+}
+
+/// With `text` and neither `eol` nor `core.eol`, gix and Git for Windows write CRLF on Windows
+/// (`co6_text_native` compares them); elsewhere both write LF.
+#[test]
+fn native_line_endings() {
+    let run = run_scenario(&Gitperoxide, "co6_text_native", Format::Sha1, Mode::Safe);
+    let a = run
+        .after
+        .worktree
+        .iter()
+        .find(|item| item.path == "a")
+        .expect("a is written");
+    let expected: &[u8] = if cfg!(windows) {
+        b"l1\r\nl2\r\n"
+    } else {
+        b"l1\nl2\n"
+    };
+    assert!(
+        matches!(&a.kind, snapshot::ItemKind::File { content, .. } if content == expected),
+        "{:?}",
+        a.kind
+    );
+}
+
+/// On Windows, a repository opened with gix's default options reads the system configuration of
+/// Git for Windows and its `etc/gitattributes`. A checkout must not be refused because of them.
+/// The test prints both, as a record of what the runner's installation has.
+#[cfg(windows)]
+#[test]
+fn configuration_of_git_for_windows_is_accepted() {
+    let system = std::process::Command::new("git")
+        .args(["config", "--system", "--list", "--show-origin"])
+        .output()
+        .expect("run git");
+    eprintln!(
+        "git config --system --list:\n{}",
+        String::from_utf8_lossy(&system.stdout)
+    );
+    let exec_path = std::process::Command::new("git")
+        .arg("--exec-path")
+        .output()
+        .expect("run git");
+    let exec_path = std::path::PathBuf::from(String::from_utf8_lossy(&exec_path.stdout).trim());
+    // `<prefix>/libexec/git-core`, with the attributes in `<prefix>/etc/gitattributes`.
+    if let Some(prefix) = exec_path.parent().and_then(Path::parent) {
+        let attributes = prefix.join("etc").join("gitattributes");
+        eprintln!(
+            "{}:\n{}",
+            attributes.display(),
+            std::fs::read_to_string(&attributes).unwrap_or_else(|err| err.to_string())
+        );
+    }
+    for mode in [checkout::Mode::Safe, checkout::Mode::Force] {
+        let repo = Repo::new(Format::Sha1, BASE, &[(File, "a", "a\nchanged\n")]);
+        let opened = gitperoxide::gix::open(&repo.path).expect("open repository");
+        let target = gitperoxide::gix::ObjectId::from_hex(repo.target_commit.as_bytes())
+            .expect("valid object id");
+        let interrupt = std::sync::atomic::AtomicBool::new(false);
+        let result = checkout::tree(&opened, target, mode)
+            .execute(&mut gitperoxide::gix::progress::Discard, &interrupt);
+        assert!(result.is_ok(), "{mode:?}: {result:?}");
     }
 }

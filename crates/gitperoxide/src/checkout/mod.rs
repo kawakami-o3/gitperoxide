@@ -77,6 +77,44 @@
 //! that content, without conversion. Symbolic links in the worktree are never followed, neither
 //! when writing nor when removing.
 //!
+//! # Conversions
+//!
+//! Regular and executable files are written converted as git 2.54 converts them: line endings by
+//! the `text`, `eol` and `crlf` attributes, `core.autocrlf` and `core.eol`, and `$Id$` by the
+//! `ident` attribute. gix's filter pipeline makes the conversions, which give the bytes that git
+//! writes. As with git, the attributes of a file to write come from the `.gitattributes` files of
+//! the index after the checkout, and from those of the worktree in directories where that index
+//! has none, such as untracked or ignored ones; a `.gitattributes` changed only in the worktree
+//! has no effect where the index has one. A file that the checkout does not write is not written
+//! again because the target tree changes the attributes, as with git. A `filter` attribute that
+//! names no filter driver of the configuration, has no value or is unset does nothing, as with
+//! git, so the pointer files of Git LFS are written as they are where git-lfs is not configured.
+//!
+//! Local changes are found as git finds them, with the attributes of the index and of the
+//! worktree, the worktree first: a file is unchanged if it converts to its blob. A file whose
+//! size differs from the one its entry records is changed, as with git, even if it converts to
+//! the blob, such as a file written with CRLF whose line endings were changed back to LF. A
+//! touched file counts as unchanged only if it has the bytes that git writes for its blob, raw or
+//! converted; one that is unchanged only once converted, such as one whose line endings were
+//! swapped at the same size, counts as changed. With [`Mode::Force`], a touched file that the
+//! target tree has as the index has it is kept only if it has the bytes that git writes again for
+//! it with the attributes after the checkout. A checkout that writes, removes or replaces a
+//! `.gitattributes` sets the size of kept entries that may have changed under the new attributes
+//! to zero ("smudges" them), so that `git status` compares their content and shows a change
+//! that git shows; this smudges more entries than git, which compares some of them again.
+//!
+//! The conversion settings are read from the configuration of the [`gix::Repository`] passed in:
+//! the files and environment that the options it was opened with let it read. A repository
+//! opened with isolated options reads neither the system nor the global configuration, so it does
+//! not see a `core.autocrlf=true` or a `filter.lfs` there, such as the ones of Git for Windows,
+//! and writes files as git would without them. The system and global attribute files are
+//! checked whatever the options (see below).
+//!
+//! No external program is ever run, neither filter drivers nor git: gix-status and the pipeline
+//! that writes files run on a copy of the repository without `filter` sections in its
+//! configuration. Files to which a filter driver of the configuration applies are refused
+//! instead (see below).
+//!
 //! # Submodules
 //!
 //! Submodules (gitlinks, `160000`) are checked out as git checks them out without
@@ -181,10 +219,44 @@
 //!   the checkout, such as `A` and `a/x`, whatever `core.ignoreCase` says
 //! - sparse checkout, entries marked skip-worktree, sparse indexes, and
 //!   `extensions.compatObjectFormat`
-//! - files whose content would be converted when written: a `filter`, `ident` or
-//!   `working-tree-encoding` attribute, or end-of-line conversion; with `core.symlinks=false`,
-//!   also symbolic links of the index after the checkout to which these apply, since git
-//!   writes them without conversion and compares them with it
+//! - a repository that gix does not fully trust, such as one owned by another user that
+//!   `safe.directory` does not list, also for a checkout without conversions: git refuses to
+//!   work in it, and gix reads only part of its configuration. The trust is the one gix gave the
+//!   repository when it was opened, so a caller that opens a repository with full trust whatever
+//!   its owner gets no such refusal
+//! - a file to write, or with [`Mode::Force`] a touched file to keep, to which a filter driver
+//!   applies: a `filter` attribute naming a driver that the configuration defines
+//!   (`filter.<name>.*`, in any of its files), whatever gix trusts of it
+//! - such a file with a `working-tree-encoding` attribute in any state but unspecified, an
+//!   `ident` attribute with a value (which git does not apply and gix does), or an `ident`
+//!   attribute where its blob has `$Id:` in it (git replaces expanded forms that gix leaves)
+//! - with [`Mode::Force`], a touched file that the target tree has as the index has it, whose
+//!   bytes differ from what git writes again for it, such as a file whose conversion the target
+//!   tree's `.gitattributes` changes
+//! - with `core.symlinks=false`, a symbolic link of the index after the checkout to which a
+//!   conversion applies: git writes it as a regular file without conversion, but compares it
+//!   with it
+//! - a `.gitattributes` that the checkout removes from the worktree, where it writes a file in
+//!   its directory or below: git removes it first, gix would still read it
+//! - a path of the index after the checkout, or a file to remove, whose name a filesystem may
+//!   store as `.gitattributes` (such as `.GITATTRIBUTES`), and a file to write in a directory
+//!   that a filesystem may store as one with a `.gitattributes` under another name, whatever
+//!   `core.ignoreCase` says
+//! - settings that git reads in another way than gix: `core.autocrlf`, `core.safecrlf` or
+//!   `core.eol` without a value, or with a value that gix does not read strictly (such as
+//!   `bogus`, on which git fails, or `INPUT`), in any file of the configuration
+//! - a `.gitattributes` that git reads in another way than gix, among the blobs of the index and
+//!   the target tree and the files of the worktree in the root and the directories of the
+//!   checkout's paths: one with a line of 2048 bytes or more, of 100 MiB or more, with a NUL, or
+//!   starting with a byte order mark
+//! - a system or global attribute file that assigns attributes other than `diff`, `merge`,
+//!   `whitespace`, `conflict-marker-size`, `delta`, `export-ignore`, `export-subst` and
+//!   `linguist-*` ones, assigns them in another form than `name=value` or `-name` (a macro of
+//!   the repository may have their name), defines a macro, or that git reads in another way as
+//!   above. The files are those gix reads (the system file, and `core.attributesFile` or the one
+//!   of `$XDG_CONFIG_HOME`), every `core.attributesFile` of the configuration, and off Windows
+//!   `/etc/gitattributes`, `/usr/local/etc/gitattributes` and `/opt/homebrew/etc/gitattributes`,
+//!   where the system file of git may be; git may have it elsewhere
 //! - an `info/attributes` file, since gix gives it lower precedence than git does
 //! - a `core.sharedRepository` setting other than the default
 //! - on Windows without `core.longPaths`, a file to write or remove, or an entry of a directory
@@ -194,10 +266,11 @@
 //!
 //! The index is locked first, and is kept locked until it is written. With the lock held, the
 //! index and `HEAD` are read again, and the checks run in this order: the repository's
-//! configuration; with Safe, unmerged entries; the entries of `HEAD`, the index and the target
-//! tree; `.gitattributes` links in the worktree; the worktree, path by path, where unsupported
-//! states come before local changes; the index after the checkout; and, on Windows, the length
-//! of the paths to write and remove. Then the files of removed paths are removed, along with
+//! configuration, its trust and the system and global attribute files; with Safe, unmerged
+//! entries; the entries of `HEAD`, the index and the target tree; `.gitattributes` files and
+//! links; the worktree, path by path, where unsupported states come before local changes; the
+//! index after the checkout and the conversions of the files to write; and, on Windows, the
+//! length of the paths to write and remove. Then the files of removed paths are removed, along with
 //! directories that become empty, directories in the way of files are replaced, in the order of
 //! the index, and new and changed files are written. Files that do not change are not touched.
 //! Finally the index is written: entries that are kept keep their file metadata and marks

@@ -1024,12 +1024,12 @@ fn changes_attributes(plan: &Plan, index: &gix::index::State) -> bool {
 }
 
 /// Smudge the kept entries of files that a change of `.gitattributes` may have changed: those
-/// that gix-status found unchanged with outdated metadata, and those that are racy (modified in
-/// or after the second the index was written). They were compared with the attributes from
-/// before the checkout; git compares racy entries with the new attributes when it writes the
-/// index, and leaves the metadata of the others. Smudging makes `git status` compare their
-/// content, so that no change is hidden. Entries of files that are missing, and of
-/// submodules, are left.
+/// that gix-status found unchanged with outdated metadata, and those that are racy (record a
+/// modification time in or after the second the index was written). gix-status compared them
+/// with the attributes from before the checkout; git compares racy entries with the new
+/// attributes when it writes the index, and leaves the metadata of the others. Smudging makes
+/// `git status` compare their content, so that no change is hidden. Entries of files that are
+/// missing, and of submodules, are left.
 fn smudge_kept_entries(
     plan: &mut Plan,
     status: &HashMap<BString, Seen>,
@@ -1041,9 +1041,10 @@ fn smudge_kept_entries(
         if written.contains(path) || entry.mode == EntryMode::COMMIT {
             continue;
         }
+        let racy = i64::from(entry.stat.mtime.secs) >= timestamp;
         let smudge = match status.get(path) {
             Some(Seen::Fresh(_)) => true,
-            None | Some(Seen::Modified { .. }) => i64::from(entry.stat.mtime.secs) >= timestamp,
+            None | Some(Seen::Modified { .. }) => racy,
             _ => false,
         };
         if smudge {
