@@ -30,7 +30,7 @@ impl Current {
     /// Whether the index has `other` at the path. As in git, ids and modes are compared, but an
     /// intent-to-add entry equals nothing (its id is the empty blob; a tree entry with the empty
     /// blob is refused before this matters).
-    fn holds(&self, other: Option<Tree>) -> bool {
+    pub(crate) fn holds(&self, other: Option<Tree>) -> bool {
         !self.intent_to_add && self.entry.is_some() && self.entry == other
     }
 }
@@ -72,6 +72,11 @@ pub(crate) enum Unsupported {
     IntentToAddWithEmptyTarget,
     /// An unmerged path with [`Mode::Safe`], which refuses unmerged indexes before deciding.
     Unmerged,
+    /// With [`Mode::Force`], a file that the target tree has as the index has it, unchanged but
+    /// touched, whose bytes differ from what git writes again with the attributes of the target:
+    /// the conversion changed, or the line endings were swapped at the same size. Found once the
+    /// conversions of the target are known, not by [`decide`].
+    TouchedAndConvertedOtherwise,
 }
 
 /// What to do with a path.

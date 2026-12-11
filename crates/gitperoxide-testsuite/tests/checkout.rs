@@ -800,22 +800,26 @@ fn unmerged_gitlinks_are_not_supported_with_force() {
     }
 }
 
-/// gix #1783: a delayed process filter lost the executable bit. Filters are not supported, so
-/// such a checkout changes nothing.
+/// gix #1783: a delayed process filter lost the executable bit. Filter drivers are not supported,
+/// so such a checkout changes nothing.
 #[cfg(unix)]
 #[test]
 fn executable_files_with_a_filter_are_not_supported() {
-    unsupported("the 'filter' attribute of 'new'", |format| {
-        Repo::new(
-            format,
-            BASE,
-            &[
-                (File, ".gitattributes", "new filter=anything\n"),
-                (File, "a", "a\n"),
-                (Executable, "new", "new\n"),
-            ],
-        )
-    });
+    unsupported(
+        "'new', to which the filter driver 'anything' applies",
+        |format| {
+            Repo::configured(
+                format,
+                &[("filter.anything.process", "false")],
+                BASE,
+                &[
+                    (File, ".gitattributes", "new filter=anything\n"),
+                    (File, "a", "a\n"),
+                    (Executable, "new", "new\n"),
+                ],
+            )
+        },
+    );
 }
 
 /// git does not read these files through a symbolic link, and gix may.
@@ -1245,43 +1249,48 @@ fn compat_object_formats_are_not_supported() {
     }
 }
 
+/// Conversions that gitperoxide does not make as git does. Scenarios with local changes check
+/// the conversions that it makes (`co6_*`).
 #[test]
 fn conversions_are_not_supported() {
-    for (attributes, reason) in [
-        ("new text eol=crlf\n", "'new' would be converted"),
-        ("new ident\n", "the 'ident' attribute of 'new'"),
+    for (attributes, config, reason) in [
+        (
+            "new ident\n",
+            &[][..],
+            "the 'ident' attribute of 'new', whose blob has '$Id:' in it",
+        ),
+        (
+            "new ident=x\n",
+            &[],
+            "the 'ident' attribute of 'new' with a value",
+        ),
         (
             "new working-tree-encoding=UTF-16\n",
+            &[],
             "the 'working-tree-encoding' attribute of 'new'",
         ),
-        ("new filter=anything\n", "the 'filter' attribute of 'new'"),
+        (
+            "new filter=anything\n",
+            &[("filter.anything.smudge", "cat")],
+            "'new', to which the filter driver 'anything' applies",
+        ),
+        (
+            "new filter=anything\n",
+            &[("filter.anything.required", "true")],
+            "'new', to which the filter driver 'anything' applies",
+        ),
     ] {
         unsupported(reason, |format| {
-            Repo::new(
+            Repo::configured(
                 format,
+                config,
                 BASE,
                 &[
                     (File, ".gitattributes", attributes),
                     (File, "a", "a\n"),
-                    (File, "new", "new\nlines\n"),
+                    (File, "new", "new $Id: abc $\n"),
                 ],
             )
-        });
-    }
-    unsupported("'a' would be converted", |format| {
-        let repo = Repo::new(format, BASE, &[(File, "a", "a\nchanged\n")]);
-        repo.git(&["config", "core.autocrlf", "true"]);
-        repo
-    });
-    // git reads `.gitattributes` files of the worktree that the index does not have.
-    for ignored in [false, true] {
-        unsupported("'new' would be converted", |format| {
-            let repo = Repo::new(format, BASE, &[(File, "a", "a\n"), (File, "new", "new\n")]);
-            repo.write(".gitattributes", "* text eol=crlf\n");
-            if ignored {
-                repo.write(".git/info/exclude", ".gitattributes\n");
-            }
-            repo
         });
     }
 }
@@ -1375,19 +1384,24 @@ fn files_in_another_case_of_a_directory_with_gitattributes_are_not_supported() {
     }
 }
 
-/// The worktree still has the file while the checkout is checked, but git writes without it.
+/// The worktree still has the file while the checkout is checked, but git writes without it. A
+/// removal with writes elsewhere only is checked by `co6_remove_dir_attributes_outside`.
 #[test]
-fn removing_gitattributes_while_writing_is_not_supported() {
-    unsupported("removing 'dir/.gitattributes'", |format| {
-        Repo::new(
-            format,
-            &[
-                (File, "a", "a\n"),
-                (File, "dir/.gitattributes", "* -text\n"),
-            ],
-            &[(File, "a", "a\nchanged\n")],
-        )
-    });
+fn removing_gitattributes_while_writing_below_is_not_supported() {
+    unsupported(
+        "removing 'dir/.gitattributes' while writing 'dir/b'",
+        |format| {
+            Repo::new(
+                format,
+                &[
+                    (File, "a", "a\n"),
+                    (File, "dir/b", "b\n"),
+                    (File, "dir/.gitattributes", "* -text\n"),
+                ],
+                &[(File, "a", "a\n"), (File, "dir/b", "b\nchanged\n")],
+            )
+        },
+    );
 }
 
 /// gix gives `info/attributes` lower precedence than `.gitattributes` files, unlike git.

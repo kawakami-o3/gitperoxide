@@ -217,6 +217,7 @@
 //! fails it at once, before any file is written; git stops there too, after writing the files
 //! that come before it.
 
+mod convert;
 mod decision;
 mod engine;
 mod error;
