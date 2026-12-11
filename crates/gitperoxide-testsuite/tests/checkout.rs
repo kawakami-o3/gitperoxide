@@ -1726,9 +1726,21 @@ fn stops(context: &str, git: &Run, ours: &Run) {
         "{context}: git, {:?}",
         git.result
     );
+    // git: "error: cannot unlink 'd/r/u': Permission denied"; gitperoxide fails at the same
+    // entry.
+    let unlinked = match &git.result {
+        CheckoutResult::Error(message) => message
+            .split("cannot unlink '")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .map(str::to_owned),
+        _ => None,
+    }
+    .unwrap_or_else(|| panic!("{context}: git names no path, {:?}", git.result));
     assert!(
-        matches!(&ours.result, CheckoutResult::WriteFailed { failed, .. } if !failed.is_empty()),
-        "{context}: gitperoxide, {:?}",
+        matches!(&ours.result, CheckoutResult::WriteFailed { failed, .. }
+            if failed.contains(&unlinked)),
+        "{context}: gitperoxide, {:?}, git failed at '{unlinked}'",
         ours.result
     );
     for (run, name) in [(git, "git"), (ours, "gitperoxide")] {
@@ -2182,6 +2194,8 @@ scenarios! {
     // The directory becomes empty once its files are removed, and is removed with them.
     df_dir_to_file: "df_dir_to_file" => ok(), ok();
     df_nested_dir_to_file: "df_nested_dir_to_file" => ok(), ok();
+    df_dir_to_file_in_dir: "df_dir_to_file_in_dir" => ok(), ok();
+    df_nested_dir_to_file_in_dir: "df_nested_dir_to_file_in_dir" => ok(), ok();
     df_dir_to_file_modified: "df_dir_to_file_modified" => both_refuse(NotUpToDate, "d/x"), ok();
     df_dir_to_file_untracked: "df_dir_to_file_untracked" =>
         both_refuse(WouldLoseUntrackedFiles, "d"), ok();
@@ -2424,6 +2438,11 @@ fn all_local_changes_are_reported_in_order() {
     assert_eq!(
         all("df_order_file_to_dir_dot"),
         changes(&[(NotUpToDate, "a"), (NotUpToDate, "a.txt")])
+    );
+    // A staged entry below the directory is reported for itself, not as an untracked file.
+    assert_eq!(
+        all("df_staged_addition_dir_to_file"),
+        changes(&[(WouldOverwrite, "d/y")])
     );
     assert_eq!(
         all("df_intent_to_add_dir_to_file"),

@@ -413,10 +413,7 @@ impl Plan {
                     // Before Safe refuses, as an entry that is not one may look like a
                     // directory, and the directory like an empty one.
                     check_listed_kinds(&listing)?;
-                    let has_files = listing
-                        .items
-                        .iter()
-                        .any(|item| loses(item, paths, &decisions));
+                    let has_files = listing.items.iter().any(|item| untracked(item, paths));
                     listings.insert(path, listing);
                     if mode == Mode::Safe {
                         keep_staged_deletions_below(path, paths, &mut decisions);
@@ -555,6 +552,23 @@ impl Plan {
             writes,
             result,
         })
+    }
+}
+
+/// Whether the listed `item` in a directory at a new file's path is something that removing the
+/// directory would lose and that git reports as such: anything but a directory and the file of
+/// a staged entry that is not intent-to-add. Staged entries there are refused by
+/// [`refuse_files_over_kept_paths`] for themselves, and [`loses`] checks again what is removed.
+fn untracked(item: &Listed, paths: &Paths<'_>) -> bool {
+    match item.kind {
+        ListedKind::Directory => is_git_dir_name(split_parent(item.path.as_bstr()).1),
+        _ => {
+            let path = item.path.as_bstr();
+            !paths.is_staged(path)
+                || paths
+                    .current(path)
+                    .is_some_and(|current| current.intent_to_add)
+        }
     }
 }
 
@@ -1917,19 +1931,22 @@ fn check_listed_kinds(listing: &Listing) -> Result<(), Error> {
 /// The worktree may have changed since it was listed, so the parents are checked again with
 /// `lstat` from the root, and each directory is read again before anything in it is removed: its
 /// names must be the listed ones in the listed order, leaving out those that are gone (files of
-/// removed paths, and directories that became empty and were removed with them), and each must
-/// be of the listed kind. Otherwise nothing in that directory is removed. Gone directories are
-/// not entered. If the directory itself is gone, there is nothing to do.
+/// removed paths, and directories that became empty and were removed with them). Otherwise
+/// nothing in that directory is removed. Each entry must still be of the listed kind right
+/// before it is removed or entered. Gone directories are not entered. If the directory itself or
+/// one of its parents is gone, there is nothing to do; a parent that is not a directory stops.
 ///
 /// git removes the same entries in the order it reads them when it writes the file, and stops at
 /// the first it cannot remove. Reading again and comparing makes this stop where git stops, or
 /// before: what is removed is never more than git removes.
 fn empty_directory(workdir: &Path, listing: &Listing) -> Result<(), PathError> {
     let dir = listing.path.as_bstr();
-    for (name, is_dir) in path_and_parents(dir) {
+    for (name, _) in path_and_parents(dir) {
         match std::fs::symlink_metadata(absolute(workdir, name)?) {
             Ok(metadata) if metadata.is_dir() => {}
-            Err(err) if !is_dir && err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // Gone with the directories that the removal of files left empty, or never there:
+            // writing the file creates its parents again.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Ok(_) => return Err(changed(name)),
             Err(error) => {
                 return Err(PathError {
@@ -1976,16 +1993,14 @@ fn remove_listed(
     {
         return Err(changed(dir));
     }
-    for item in &present {
+    for item in present {
         let path = item.path.as_bstr();
+        // Right before the entry is removed or entered, as git checks it.
         let same_kind = std::fs::symlink_metadata(absolute(workdir, path)?)
             .is_ok_and(|metadata| listed_kind(&metadata) == item.kind);
         if !same_kind {
             return Err(changed(path));
         }
-    }
-    for item in present {
-        let path = item.path.as_bstr();
         let result = if item.kind == ListedKind::Directory {
             remove_listed(workdir, path, children)?;
             std::fs::remove_dir(absolute(workdir, path)?)
@@ -2172,6 +2187,23 @@ mod tests {
         empty_directory(&workdir, &listing).expect("emptied");
         assert!(!workdir.join("d").exists());
         empty_directory(&workdir, &listing).expect("nothing to do");
+        std::fs::remove_dir_all(&root).expect("remove the temporary directory");
+    }
+
+    /// A parent of the listed directory that is gone, as the removal of the files of removed
+    /// paths leaves `q` of `q/d/x` gone, leaves nothing to do; one that is a file stops.
+    #[cfg(unix)]
+    #[test]
+    fn listed_directories_below_parents_that_are_gone_are_skipped() {
+        let (root, workdir, _) = worktree_and_outside("parent-gone");
+        std::fs::create_dir(workdir.join("q")).expect("create directory");
+        std::fs::rename(workdir.join("d"), workdir.join("q/d")).expect("move directory");
+        let listing = list_directory(&workdir, "q/d".into()).expect("listed");
+        std::fs::remove_dir_all(workdir.join("q")).expect("remove directory");
+        empty_directory(&workdir, &listing).expect("nothing to do");
+        std::fs::write(workdir.join("q"), "q\n").expect("write file");
+        let err = empty_directory(&workdir, &listing).expect_err("a file at the parent");
+        assert_eq!(err.path, "q");
         std::fs::remove_dir_all(&root).expect("remove the temporary directory");
     }
 

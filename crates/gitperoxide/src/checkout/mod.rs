@@ -138,9 +138,10 @@
 //! states come before local changes; the index after the checkout; and, on Windows, the length
 //! of the paths to write and remove. Then the files of removed paths are removed, along with
 //! directories that become empty, directories in the way of files are replaced, in the order of
-//! the index, and new and changed files are written. Files that do not change are not touched. Finally the index is written: entries that are kept keep their file
-//! metadata and marks (refreshed where the file is unchanged), entries taken from the target
-//! tree get the metadata of the written file (of a symbolic link itself, not of its target).
+//! the index, and new and changed files are written. Files that do not change are not touched.
+//! Finally the index is written: entries that are kept keep their file metadata and marks
+//! (refreshed where the file is unchanged), entries taken from the target tree get the metadata
+//! of the written file (of a symbolic link itself, not of its target).
 //! Kept entries keep their mode, also where the file's executable bit differs with
 //! `core.fileMode=false`.
 //!

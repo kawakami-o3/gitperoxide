@@ -1127,6 +1127,12 @@ pub fn all() -> Vec<Scenario> {
             &["d/x A - A A", "d/y A - A A", "d - B - -"],
         ),
         s("df_nested_dir_to_file", &["d/e/x A - A A", "d - B - -"]),
+        // Below a directory that becomes empty and is removed with the files of removed paths.
+        s("df_dir_to_file_in_dir", &["q/d/x A - A A", "q/d - B - -"]),
+        s(
+            "df_nested_dir_to_file_in_dir",
+            &["q/d/e/x A - A A", "q/d - B - -"],
+        ),
         s("df_dir_to_file_modified", &["d/x A - A C", "d - B - -"]),
         s("df_dir_to_file_untracked", &["d/x A - A A", "d - B - -"]).then(untracked_d_u),
         s(
