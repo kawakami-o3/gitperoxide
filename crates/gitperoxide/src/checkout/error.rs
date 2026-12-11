@@ -20,7 +20,8 @@ pub struct PathError {
 pub struct LocalChange {
     /// The path relative to the root of the worktree, with `/` as separator. For a file or
     /// symbolic link that is in the way of a parent directory of a new path, this is the path of
-    /// that file or symbolic link.
+    /// that file or symbolic link. For [`LocalChangeKind::WouldLoseUntracked`], this is the path
+    /// of the directory, as `HEAD`, the index or the target tree name it.
     pub path: BString,
     /// Why the change would be lost.
     pub kind: LocalChangeKind,
@@ -48,6 +49,10 @@ pub enum LocalChangeKind {
     /// staged and that the target tree also removes. git: "Untracked working tree file 'P' would
     /// be removed by merge."
     UntrackedWouldBeRemoved,
+    /// A directory is at a path where the target tree has a file, or at a path of `HEAD` or the
+    /// index that the target tree removes, and files in it that are not tracked, or ignored,
+    /// would be lost. git: "Updating 'P' would lose untracked files in it".
+    WouldLoseUntracked,
 }
 
 impl fmt::Display for LocalChangeKind {
@@ -57,6 +62,7 @@ impl fmt::Display for LocalChangeKind {
             LocalChangeKind::WouldOverwrite => "has staged changes",
             LocalChangeKind::UntrackedWouldBeOverwritten => "untracked file would be overwritten",
             LocalChangeKind::UntrackedWouldBeRemoved => "untracked file would be removed",
+            LocalChangeKind::WouldLoseUntracked => "untracked files in the directory would be lost",
         })
     }
 }
@@ -90,12 +96,18 @@ pub enum Error {
     NotATree(gix::ObjectId),
     /// The checkout was interrupted before it changed anything.
     Interrupted,
-    /// Some files could not be written. The other deletions and writes were carried out, but the
-    /// index was not written, so it still describes the previous tree; `git status` shows the
-    /// files that were changed as modifications.
+    /// Some files could not be written, or a directory in the way of a file could not be
+    /// emptied. The index was not written, so it still describes the previous tree; `git status`
+    /// shows the files that were changed as modifications.
+    ///
+    /// Where a file could not be written, the other deletions and writes were carried out.
+    /// Where a directory could not be emptied, or changed since it was checked, the checkout
+    /// stopped there: the files of removed paths were removed, but no file was written, and
+    /// directories after it were not touched.
     #[non_exhaustive]
     Write {
-        /// The files that could not be written, or could not be removed to be written again.
+        /// The files that could not be written, or could not be removed to be written again, or
+        /// the entry of a directory in the way of a file that could not be removed.
         failed: Vec<PathError>,
         /// The files of the previous tree that could not be removed.
         not_removed: Vec<PathError>,

@@ -49,9 +49,15 @@ pub(crate) enum Worktree {
     /// For a path the index does not have: a file or symbolic link is at the path or at one of
     /// its parents.
     Untracked,
-    /// For a path of the index or of `HEAD`: something other than a file or, on Unix, a
-    /// symbolic link is at the path, or something other than a directory at one of its parents.
-    /// For a path of the target tree only: a directory is at the path.
+    /// A directory (not a symbolic link) is at the path, and its parents are directories.
+    /// `has_files` tells whether something other than directories is in it that the checkout
+    /// would lose: for a new path of the target tree, anything but the files of index entries
+    /// that the checkout removes or refuses to change; for a path of the index or of `HEAD`,
+    /// anything but directories.
+    Directory { has_files: bool },
+    /// For a path of the index or of `HEAD`: something other than a file, a directory or, on
+    /// Unix, a symbolic link is at the path, or something other than a directory at one of its
+    /// parents.
     Blocked,
 }
 
@@ -60,8 +66,6 @@ pub(crate) enum Worktree {
 pub(crate) enum Unsupported {
     /// The path of `HEAD` or the index is blocked in the worktree ([`Worktree::Blocked`]).
     Blocked,
-    /// A directory is at a path the target tree adds as a file.
-    UntrackedDirectory,
     /// An intent-to-add entry where `HEAD` has the empty blob.
     IntentToAddWithEmptyHead,
     /// An intent-to-add entry where the target tree has the empty blob.
@@ -95,11 +99,7 @@ pub(crate) fn decide(
     target: Option<Tree>,
 ) -> Decision {
     if worktree == Worktree::Blocked {
-        return Decision::Unsupported(if head.is_some() || current.is_some() {
-            Unsupported::Blocked
-        } else {
-            Unsupported::UntrackedDirectory
-        });
+        return Decision::Unsupported(Unsupported::Blocked);
     }
     if current.is_some_and(|current| current.intent_to_add) {
         let has_empty_blob = |tree: Option<Tree>| tree.is_some_and(|tree| tree.id.is_empty_blob());
@@ -126,10 +126,19 @@ fn two_way_merge(
         return match (head, target) {
             (Some(head), Some(target)) if head == target => Decision::Keep,
             (Some(_), Some(_)) => Decision::Refuse(LocalChangeKind::WouldOverwrite),
-            (None, Some(_)) if worktree == Worktree::Missing => Decision::Write,
-            (None, Some(_)) => Decision::Refuse(LocalChangeKind::UntrackedWouldBeOverwritten),
-            (Some(_), None) if worktree == Worktree::Missing => Decision::Keep,
-            (Some(_), None) => Decision::Refuse(LocalChangeKind::UntrackedWouldBeRemoved),
+            // A directory without files is replaced, as git does; the files in it are lost.
+            (None, Some(_)) => match worktree {
+                Worktree::Missing | Worktree::Directory { has_files: false } => Decision::Write,
+                Worktree::Directory { has_files: true } => lose_untracked(),
+                _ => Decision::Refuse(LocalChangeKind::UntrackedWouldBeOverwritten),
+            },
+            // A staged deletion whose path is a directory: it is left as it is, as git does,
+            // unless git would lose the files in it.
+            (Some(_), None) => match worktree {
+                Worktree::Missing | Worktree::Directory { has_files: false } => Decision::Keep,
+                Worktree::Directory { has_files: true } => lose_untracked(),
+                _ => Decision::Refuse(LocalChangeKind::UntrackedWouldBeRemoved),
+            },
             (None, None) => Decision::Keep,
         };
     };
@@ -149,6 +158,9 @@ fn two_way_merge(
         match worktree {
             Worktree::Unchanged | Worktree::Missing if target.is_some() => Decision::Write,
             Worktree::Unchanged | Worktree::Missing => Decision::Remove,
+            // git says it would lose the files in the directory where the target removes the
+            // path, and that the path is not up to date otherwise.
+            Worktree::Directory { has_files: true } if target.is_none() => lose_untracked(),
             _ => Decision::Refuse(LocalChangeKind::NotUpToDate),
         }
     } else {
@@ -156,7 +168,17 @@ fn two_way_merge(
     }
 }
 
+fn lose_untracked() -> Decision {
+    Decision::Refuse(LocalChangeKind::WouldLoseUntracked)
+}
+
+/// A directory at a path of the index counts as a modification: the target's file replaces it,
+/// and a removal leaves it, as git does.
 fn reset(current: Option<Current>, worktree: Worktree, target: Option<Tree>) -> Decision {
+    let worktree = match worktree {
+        Worktree::Directory { .. } => Worktree::Modified,
+        other => other,
+    };
     let Some(current) = current else {
         return match target {
             Some(_) => Decision::Write,
@@ -584,10 +606,14 @@ mod tests {
         );
     }
 
+    /// A directory at a new file's path: replaced if it holds no files (7i, where an ignored
+    /// directory counts as holding files), refused with Safe otherwise (7d).
     #[test]
     fn rows_7d_7i() {
-        let unsupported = Decision::Unsupported(Unsupported::UntrackedDirectory);
-        check(None, None, Blocked, b(), unsupported, unsupported);
+        let full = Directory { has_files: true };
+        let empty = Directory { has_files: false };
+        check(None, None, full, b(), Refuse(WouldLoseUntracked), Write);
+        check(None, None, empty, b(), Write, Write);
     }
 
     /// A file in the way of a parent directory of a new path.
@@ -722,6 +748,46 @@ mod tests {
             // `HEAD` and the target agree: a change of the mode in the worktree is kept.
             check(changed, index(changed), Modified, changed, Keep, Write);
         }
+    }
+
+    // Directories at paths of the index or of `HEAD`.
+
+    #[test]
+    fn directories_at_tracked_paths() {
+        for has_files in [false, true] {
+            let dir = Directory { has_files };
+            check(a(), index(a()), dir, a(), Keep, Write);
+            check(a(), index(a()), dir, c(), Refuse(NotUpToDate), Write);
+            check(a(), index(b()), dir, c(), Refuse(WouldOverwrite), Write);
+        }
+        check(
+            a(),
+            index(a()),
+            Directory { has_files: false },
+            None,
+            Refuse(NotUpToDate),
+            Remove,
+        );
+        check(
+            a(),
+            index(a()),
+            Directory { has_files: true },
+            None,
+            Refuse(WouldLoseUntracked),
+            Remove,
+        );
+    }
+
+    #[test]
+    fn directories_at_staged_deletions() {
+        let (empty, full) = (
+            Directory { has_files: false },
+            Directory { has_files: true },
+        );
+        check(a(), None, empty, None, Keep, Keep);
+        check(a(), None, full, None, Refuse(WouldLoseUntracked), Keep);
+        check(a(), None, full, a(), Keep, Write);
+        check(a(), None, full, c(), Refuse(WouldOverwrite), Write);
     }
 
     // Paths that are blocked in the worktree.

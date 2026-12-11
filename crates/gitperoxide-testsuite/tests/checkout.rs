@@ -530,17 +530,107 @@ fn files_that_cannot_be_removed() {
 
 // Scenarios that gitperoxide refuses with `Error::Unsupported`.
 
-/// git checks this out, but gitperoxide only accepts files renamed to another case.
+/// A file replaced by a directory whose name differs in case, or the other way round. git's
+/// result depends on `core.ignoreCase`; gitperoxide refuses both directions with either
+/// setting, also where the filesystem distinguishes case.
 #[test]
 fn a_directory_replaced_by_a_file_of_another_case_is_not_supported() {
-    unsupported("'FOO' changes between a file and a directory", |format| {
-        Repo::configured(
-            format,
-            &[("core.ignoreCase", "true")],
-            &[(File, "a", "a\n"), (File, "foo/bar", "bar\n")],
-            &[(File, "a", "a\n"), (File, "FOO", "foo\n")],
-        )
-    });
+    for ignore_case in ["true", "false"] {
+        let config = [("core.ignoreCase", ignore_case)];
+        unsupported("'FOO' changes between a file and a directory", |format| {
+            Repo::configured(
+                format,
+                &config,
+                &[(File, "a", "a\n"), (File, "foo/bar", "bar\n")],
+                &[(File, "a", "a\n"), (File, "FOO", "foo\n")],
+            )
+        });
+        unsupported("'foo' changes between a file and a directory", |format| {
+            Repo::configured(
+                format,
+                &config,
+                &[(File, "a", "a\n"), (File, "Foo", "foo\n")],
+                &[(File, "a", "a\n"), (File, "foo/bar", "bar\n")],
+            )
+        });
+    }
+}
+
+/// With Force, a change between a file and a directory where the index has unmerged entries is
+/// not supported. Safe refuses the unmerged index before.
+#[test]
+fn changes_between_files_and_directories_with_unmerged_entries_are_not_supported() {
+    for format in Format::ALL {
+        for (head, target) in [("a", "a/x"), ("a/x", "a")] {
+            let repo = Repo::new(
+                format,
+                &[(File, "keep", "keep\n"), (File, head, "a\n")],
+                &[(File, "keep", "keep\n"), (File, target, "x\n")],
+            );
+            let id = repo.git(&["rev-parse", &format!("HEAD:{head}")]);
+            let stages: String = (1..=3)
+                .map(|stage| format!("100644 {id} {stage}\t{head}\n"))
+                .collect();
+            repo.git(&["update-index", "--force-remove", head]);
+            git::run_with(
+                &repo.path,
+                &["update-index", "--index-info"],
+                stages.as_bytes(),
+                &[],
+            );
+            refused(&repo, &repo.target_commit, Mode::Safe, false, |err| {
+                matches!(err, checkout::Error::Unmerged)
+            });
+            refused(&repo, &repo.target_commit, Mode::Force, false, |err| {
+                matches!(err, checkout::Error::Unsupported(message)
+                    if message.contains("'a' changes between a file and a directory, and the \
+                                         index has unmerged entries"))
+            });
+        }
+    }
+}
+
+/// A directory in the way of a file that cannot be read is not taken for an empty one: the
+/// checkout fails with `Error::Worktree` before anything is changed, in both modes.
+#[cfg(unix)]
+#[test]
+fn unreadable_directories_in_the_way_of_a_file_fail_the_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for format in Format::ALL {
+        for mode in Mode::ALL {
+            let repo = Repo::new(
+                format,
+                &[(File, "keep", "keep\n"), (File, "d/x", "x\n")],
+                &[(File, "keep", "keep\n"), (File, "d", "d\n")],
+            );
+            repo.write("d/r/u", "untracked\n");
+            let index_before = std::fs::read(repo.index_path()).expect("readable index");
+            let before = Snapshot::take(&repo.path);
+            let unreadable = repo.path.join("d/r");
+            let set = |mode| {
+                std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(mode))
+                    .expect("change the permissions");
+            };
+            set(0o000);
+            let result = checkout_with_gitperoxide(&repo.path, &repo.target_commit, mode, false);
+            set(0o755);
+            assert!(
+                matches!(result, Err(checkout::Error::Worktree(_))),
+                "{format:?} {mode:?}: {result:?}"
+            );
+            assert_eq!(
+                std::fs::read(repo.index_path()).expect("readable index"),
+                index_before,
+                "{format:?} {mode:?}: the index changed"
+            );
+            assert_eq!(
+                Snapshot::take(&repo.path),
+                before,
+                "{format:?} {mode:?}: the repository changed"
+            );
+        }
+    }
 }
 
 /// git checks these out, but in the worktree one path overwrites the other.
@@ -698,31 +788,46 @@ fn gitattributes_links_in_the_worktree_are_not_supported() {
     }
 }
 
-/// The target tree has a symbolic link `A` out of the worktree and a file `a/x`. On a
-/// filesystem that ignores case, writing `a/x` after `A` would go through the link, even with
-/// `core.ignoreCase` false. git checks the parents of each file it writes.
+/// The target tree has a symbolic link out of the worktree and a file whose directory a
+/// filesystem may store under the link's name: `A` and `a/x`, or `s` and `\u{17f}/x`, which APFS
+/// folds together. Writing the file after the link would go through the link, even with
+/// `core.ignoreCase` false. git checks the parents of each file it writes. `A` and `a` are
+/// refused as a change between a file and a directory already; `\u{17f}` is not lowercased to
+/// `s`, so only the check of written links refuses it.
 #[cfg(unix)]
 #[test]
 fn links_that_may_be_the_directory_of_another_path_are_not_supported() {
-    for format in Format::ALL {
-        for mode in Mode::ALL {
-            let repo = Repo::configured(
-                format,
-                &[("core.ignoreCase", "false")],
-                &[(File, "keep", "keep\n")],
-                &[
-                    (File, "keep", "keep\n"),
-                    (Symlink, "A", "../outside"),
-                    (File, "a/x", "x\n"),
-                ],
-            );
-            let outside = repo.path.with_file_name("outside");
-            std::fs::create_dir(&outside).expect("create the directory outside");
-            refused(&repo, &repo.target_commit, mode, false, |err| {
-                matches!(err, checkout::Error::Unsupported(message)
-                    if message.contains("the symbolic link 'A' and the directory 'a'"))
-            });
-            assert_eq!(snapshot::worktree(&outside), Vec::new());
+    for (link, file, reason) in [
+        ("A", "a/x", "'A' changes between a file and a directory"),
+        (
+            "s",
+            "\u{17f}/x",
+            "the symbolic link 's' and the directory '\u{17f}'",
+        ),
+    ] {
+        for format in Format::ALL {
+            for mode in Mode::ALL {
+                let repo = Repo::configured(
+                    format,
+                    &[("core.ignoreCase", "false")],
+                    &[(File, "keep", "keep\n")],
+                    &[
+                        (File, "keep", "keep\n"),
+                        (Symlink, link, "../outside"),
+                        (File, file, "x\n"),
+                    ],
+                );
+                let outside = repo.path.with_file_name("outside");
+                std::fs::create_dir(&outside).expect("create the directory outside");
+                refused(
+                    &repo,
+                    &repo.target_commit,
+                    mode,
+                    false,
+                    |err| matches!(err, checkout::Error::Unsupported(message) if message.contains(reason)),
+                );
+                assert_eq!(snapshot::worktree(&outside), Vec::new());
+            }
         }
     }
 }
@@ -883,13 +988,79 @@ fn real_links_in_the_worktree_are_not_supported_on_windows() {
 }
 
 #[test]
-fn changes_between_files_and_directories_are_not_supported() {
-    unsupported("'a' changes between a file and a directory", |format| {
-        Repo::new(format, BASE, &[(File, "a/inside", "a\n")])
-    });
-    unsupported("'dir' changes between a file and a directory", |format| {
-        Repo::new(format, BASE, &[(File, "a", "a\n"), (File, "dir", "d\n")])
-    });
+fn changes_between_files_and_directories() {
+    compare_success(|format| Repo::new(format, BASE, &[(File, "a/inside", "a\n")]));
+    compare_success(|format| Repo::new(format, BASE, &[(File, "a", "a\n"), (File, "dir", "d\n")]));
+}
+
+/// Off Unix, a symbolic link in a directory at a new file's path is not supported, in both
+/// modes, and the directory it points to is unchanged. Where symbolic links cannot be created,
+/// the scenario is skipped.
+#[cfg(windows)]
+#[test]
+fn links_in_directories_in_the_way_of_a_file_are_not_supported_on_windows() {
+    let config: &[(&str, &str)] = &[("core.symlinks", "false")];
+    let target: &[Entry<'_>] = &[(File, "a", "a\n"), (File, "new", "new\n")];
+    for format in Format::ALL {
+        for mode in Mode::ALL {
+            let repo = Repo::configured(format, config, BASE, target);
+            let outside = repo.path.with_file_name("outside");
+            std::fs::create_dir_all(&outside).expect("create the directory outside");
+            std::fs::write(outside.join("f"), "outside\n").expect("write outside");
+            std::fs::create_dir(repo.path.join("new")).expect("create directory");
+            let link = repo.path.join("new").join("l");
+            if std::os::windows::fs::symlink_dir(&outside, &link).is_err() {
+                eprintln!("skipped: symbolic links cannot be created here");
+                return;
+            }
+            let outside_before = snapshot::worktree(&outside);
+            refused(&repo, &repo.target_commit, mode, false, |err| {
+                matches!(err, checkout::Error::Unsupported(message)
+                    if message.contains("the symbolic link 'new/l'"))
+            });
+            assert_eq!(
+                snapshot::worktree(&outside),
+                outside_before,
+                "{format:?} {mode:?}: the directory outside the worktree changed"
+            );
+        }
+    }
+}
+
+/// Without `core.longPaths`, a directory at a new file's path with entries whose paths Git for
+/// Windows cannot use is not supported, also with Safe, which would remove it if it holds
+/// directories only. The worktree is compared with the standard library, which reaches such
+/// paths, rather than with git.
+#[cfg(windows)]
+#[test]
+fn long_paths_in_directories_in_the_way_of_a_file_are_not_supported_on_windows() {
+    let long = ["d", "e", "f", "g", "h"]
+        .map(|name| name.repeat(60))
+        .join("/");
+    let target: &[Entry<'_>] = &[(File, "a", "a\n"), (File, "new", "new\n")];
+    for format in Format::ALL {
+        for mode in Mode::ALL {
+            let repo = Repo::new(format, BASE, target);
+            let deep = repo.path.join("new").join(&long);
+            std::fs::create_dir_all(&deep).expect("create directories");
+            let index_before = std::fs::read(repo.index_path()).expect("readable index");
+            let result = checkout_with_gitperoxide(&repo.path, &repo.target_commit, mode, false);
+            assert!(
+                matches!(&result, Err(checkout::Error::Unsupported(message))
+                    if message.contains("too long for Windows without core.longPaths")),
+                "{format:?} {mode:?}: {result:?}"
+            );
+            assert!(
+                deep.is_dir(),
+                "{format:?} {mode:?}: the directory was removed"
+            );
+            assert_eq!(
+                std::fs::read(repo.index_path()).expect("readable index"),
+                index_before,
+                "{format:?} {mode:?}: the index changed"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1267,16 +1438,27 @@ fn an_interrupted_checkout_changes_nothing() {
     }
 }
 
+/// Safe refuses to lose the untracked file in the directory, as git does; Force removes it.
 #[test]
-fn untracked_directories_at_new_file_paths_are_not_supported() {
-    unsupported(
-        "'new' is a directory in the worktree, where the target tree has a file",
-        |format| {
-            let repo = Repo::new(format, BASE, &[(File, "a", "a\n"), (File, "new", "new\n")]);
-            repo.write("new/inside", "untracked\n");
-            repo
-        },
-    );
+fn untracked_directories_at_new_file_paths() {
+    let setup = |format| {
+        let repo = Repo::new(format, BASE, &[(File, "a", "a\n"), (File, "new", "new\n")]);
+        repo.write("new/inside", "untracked\n");
+        repo
+    };
+    for format in Format::ALL {
+        let target = |repo: &Repo| repo.target_commit.clone();
+        assert_eq!(
+            compare(format, Mode::Safe, setup, target),
+            CheckoutResult::LocalChanges(vec![(WouldLoseUntrackedFiles, "new".to_owned())])
+        );
+        assert_eq!(
+            compare(format, Mode::Force, setup, target),
+            CheckoutResult::Ok {
+                not_removed: Vec::new()
+            }
+        );
+    }
 }
 
 /// A staged file that is kept, and a new path of the target that the filesystem treats as the
@@ -1314,6 +1496,8 @@ enum Seen {
     Unmerged,
     /// gitperoxide only.
     Unsupported,
+    /// Failed while changing the worktree, or while examining it.
+    Failed,
 }
 
 fn seen(result: &CheckoutResult) -> Seen {
@@ -1325,7 +1509,7 @@ fn seen(result: &CheckoutResult) -> Seen {
         }
         CheckoutResult::Unmerged => Seen::Unmerged,
         CheckoutResult::Unsupported(_) => Seen::Unsupported,
-        other => panic!("unexpected result {other:?}"),
+        CheckoutResult::Error(_) | CheckoutResult::WriteFailed { .. } => Seen::Failed,
     }
 }
 
@@ -1340,6 +1524,12 @@ enum Expect {
     /// An intended difference: git has the first outcome, gitperoxide the second. gitperoxide
     /// refuses more than git, or loses nothing where git refuses.
     Differ(Seen, Seen),
+    /// Both stop at an entry of a directory in the way of a file that cannot be removed. git has
+    /// written the files before that directory in the order of the index; gitperoxide writes
+    /// none, and removes nothing that git does not remove. The scenarios need permissions that
+    /// only Unix has.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Stops,
 }
 
 /// What a checkout left behind, captured in an order that does not change the index: the index
@@ -1356,8 +1546,8 @@ struct Run {
     smudged: Vec<String>,
     identities_before: std::collections::BTreeMap<String, snapshot::FileIdentity>,
     identities_after: std::collections::BTreeMap<String, snapshot::FileIdentity>,
-    outside_before: Vec<snapshot::Item>,
-    outside_after: Vec<snapshot::Item>,
+    outside_before: (Vec<snapshot::Item>, std::collections::BTreeMap<String, u64>),
+    outside_after: (Vec<snapshot::Item>, std::collections::BTreeMap<String, u64>),
     /// For a checkout that succeeded: whether `git diff` finds the worktree matches the index.
     worktree_matches_index: bool,
     /// For a checkout that succeeded: `git write-tree`.
@@ -1371,7 +1561,13 @@ fn run_scenario(driver: &dyn Driver, id: &str, format: Format, mode: Mode) -> Ru
     let index_before = read_index();
     let before = Snapshot::take(&repo.path);
     let identities_before = snapshot::file_identities(&repo.path);
-    let outside_before = snapshot::worktree(&repo.outside);
+    let outside = || {
+        (
+            snapshot::worktree(&repo.outside),
+            snapshot::inodes(&repo.outside),
+        )
+    };
+    let outside_before = outside();
 
     let result = driver.checkout_tree(&repo.path, &repo.target_commit, mode);
 
@@ -1383,7 +1579,7 @@ fn run_scenario(driver: &dyn Driver, id: &str, format: Format, mode: Mode) -> Ru
     let stat_mismatches = snapshot::stat_mismatches_of_unchanged_files(&repo.path);
     let smudged = snapshot::smudged_entries(&repo.path);
     let identities_after = snapshot::file_identities(&repo.path);
-    let outside_after = snapshot::worktree(&repo.outside);
+    let outside_after = outside();
     let succeeded = matches!(result, CheckoutResult::Ok { .. });
     let worktree_matches_index = succeeded
         && git::output(&repo.path, &["--no-optional-locks", "diff", "--quiet"])
@@ -1512,12 +1708,74 @@ fn local(id: &str, safe: Expect, force: Expect) {
                     } else {
                         ours.unchanged(&format!("{context} gitperoxide"));
                     }
-                    if seen_git != Seen::Ok {
+                    // git may stop halfway; what it left is not compared.
+                    if seen_git != Seen::Ok && seen_git != Seen::Failed {
                         git.unchanged(&format!("{context} git"));
                     }
                 }
+                Expect::Stops => stops(&context, &git, &ours),
             }
         }
+    }
+}
+
+/// Check what [`Expect::Stops`] says.
+fn stops(context: &str, git: &Run, ours: &Run) {
+    assert!(
+        matches!(&git.result, CheckoutResult::Error(message) if message.contains("cannot unlink")),
+        "{context}: git, {:?}",
+        git.result
+    );
+    assert!(
+        matches!(&ours.result, CheckoutResult::WriteFailed { failed, .. } if !failed.is_empty()),
+        "{context}: gitperoxide, {:?}",
+        ours.result
+    );
+    for (run, name) in [(git, "git"), (ours, "gitperoxide")] {
+        assert!(
+            !run.lock_left,
+            "{context} {name}: the index lock was left behind"
+        );
+        assert_eq!(
+            run.index_after, run.index_before,
+            "{context} {name}: the index changed"
+        );
+    }
+    for item in &ours.after.worktree {
+        assert!(
+            ours.before.worktree.contains(item),
+            "{context}: gitperoxide wrote {item:?}"
+        );
+    }
+    // Entries of the worktree that are gone or changed: a directory that git replaced by a
+    // file is gone, as is a file that git wrote again.
+    let removed = |run: &Run| -> Vec<snapshot::Item> {
+        run.before
+            .worktree
+            .iter()
+            .filter(|item| !run.after.worktree.contains(item))
+            .cloned()
+            .collect()
+    };
+    let (removed_by_git, removed_by_ours) = (removed(git), removed(ours));
+    for item in &removed_by_ours {
+        assert!(
+            removed_by_git.contains(item),
+            "{context}: gitperoxide removed {item:?}, which git left"
+        );
+    }
+    // The files of the paths the target removes come first, and are gone after both.
+    let gone = |run: &Run, path: &str| !run.after.worktree.iter().any(|item| item.path == path);
+    let tracked = git
+        .before
+        .index
+        .lines()
+        .filter_map(|line| line.split_once('\t').map(|(_, path)| path));
+    for path in tracked.filter(|path| gone(git, path)) {
+        assert!(
+            gone(ours, path),
+            "{context}: gitperoxide did not remove '{path}'"
+        );
     }
 }
 
@@ -1534,6 +1792,17 @@ fn ok() -> Expect {
 
 fn both_refuse(kind: Refusal, path: &str) -> Expect {
     Both(refusal(kind, path))
+}
+
+/// `expect` where the filesystem folds case, as APFS folds `\u{17f}` and `s`, and success
+/// elsewhere, where the names are different.
+#[cfg(unix)]
+fn on_folding(expect: Expect) -> Expect {
+    if filesystem_ignores_case() {
+        expect
+    } else {
+        ok()
+    }
 }
 
 /// Tests for scenarios, by id, with the expectation for Safe and for Force.
@@ -1631,17 +1900,15 @@ scenarios! {
     // Intended difference: git overwrites an ignored file; gitperoxide refuses as for
     // untracked files.
     row_7c: "7c" => Differ(Seen::Ok, refusal(UntrackedWouldBeOverwritten, "n")), ok();
-    // Intended difference: an untracked directory at a new file's path is not supported; git
-    // refuses with Safe and removes it with Force.
-    row_7d: "7d" =>
-        Differ(refusal(WouldLoseUntrackedFiles, "n"), Unsupported),
-        Differ(Seen::Ok, Unsupported);
+    // A directory at a new file's path: Safe refuses to lose the file in it, Force removes it.
+    row_7d: "7d" => both_refuse(WouldLoseUntrackedFiles, "n"), ok();
     row_7e: "7e" => ok(), ok();
     row_7f: "7f" => ok(), ok();
     row_7g: "7g" => ok(), ok();
     row_7h: "7h" => both_refuse(UntrackedWouldBeOverwritten, "n"), ok();
-    // Intended difference: as 7d, for an ignored directory, which git removes in both modes.
-    row_7i: "7i" => Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+    // Intended difference: as 7d, for an ignored file in the directory, which git removes in
+    // both modes; gitperoxide refuses it with Safe as for untracked files.
+    row_7i: "7i" => Differ(Seen::Ok, refusal(WouldLoseUntrackedFiles, "n")), ok();
     row_7j: "7j" => ok(), ok();
     // 8. Unmerged paths.
     row_8a: "8a" => Both(Seen::Unmerged), ok();
@@ -1668,23 +1935,24 @@ scenarios! {
     // 12. The file metadata of kept entries.
     row_12a: "12a" => ok(), ok();
 
-    // Intended differences: changes between files and directories involving staged entries are
-    // not supported. git drops or keeps the staged entries with Safe, and removes untracked
-    // files in the way with Force.
+    // Intended differences: with Safe, git drops a staged file where the target has a
+    // directory of the same name, and staged files below a directory where the target has a
+    // file; gitperoxide refuses to lose them. Force discards them, as git does.
     // With Safe, git refuses it instead where `core.ignorecase` is false.
     staged_file_target_dir: "staged_file_target_dir" =>
         if filesystem_ignores_case() {
-            Differ(Seen::Ok, Unsupported)
+            Differ(Seen::Ok, refusal(WouldOverwrite, "s"))
         } else {
-            Differ(refusal(UntrackedWouldBeOverwritten, "s"), Unsupported)
+            Differ(refusal(UntrackedWouldBeOverwritten, "s"), refusal(WouldOverwrite, "s"))
         },
-        Differ(Seen::Ok, Unsupported);
+        ok();
     staged_dir_target_file: "staged_dir_target_file" =>
-        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+        Differ(Seen::Ok, refusal(WouldOverwrite, "s/x")), ok();
     staged_dir_target_file_untracked: "staged_dir_target_file_untracked" =>
-        Differ(refusal(WouldLoseUntrackedFiles, "s"), Unsupported), Differ(Seen::Ok, Unsupported);
-    staged_dir_head_file: "staged_dir_head_file" =>
-        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+        Differ(refusal(WouldLoseUntrackedFiles, "s"), refusal(WouldOverwrite, "s/x")), ok();
+    // The index already has a staged change between a file and a directory, which the target
+    // does not touch: Safe keeps it, Force goes back to the target.
+    staged_dir_head_file: "staged_dir_head_file" => ok(), ok();
 
     // Intended differences: git takes an intent-to-add entry as equal to the empty blob of a
     // tree; gitperoxide does not support that case.
@@ -1717,18 +1985,19 @@ scenarios! {
     // `n.txt` sorts before `n/y`, so it comes first although `n` is the reported path of `n/y`.
     order: "order" => both_refuse(UntrackedWouldBeOverwritten, "n.txt"), ok();
 
-    // Intended differences: tracked paths blocked by a file at a parent or by a directory are
-    // not supported; git refuses some of them with Safe and handles them with Force.
+    // Intended differences: tracked paths blocked by a file at a parent are not supported; git
+    // refuses them with Safe and handles them with Force.
     file_at_parent_target_changes: "file_at_parent_target_changes" =>
         Differ(refusal(NotUpToDate, "d/f"), Unsupported), Differ(Seen::Ok, Unsupported);
     file_at_parent_target_removes: "file_at_parent_target_removes" =>
         Differ(refusal(NotUpToDate, "d/f"), Unsupported), Differ(Seen::Ok, Unsupported);
+    // A directory at a tracked file's path. Force replaces it with the target's file, or leaves
+    // it where the target removes the path, reporting the path as not removed.
     dir_at_file_target_changes: "dir_at_file_target_changes" =>
-        Differ(refusal(NotUpToDate, "g"), Unsupported), Differ(Seen::Ok, Unsupported);
+        both_refuse(NotUpToDate, "g"), ok();
     dir_at_file_target_removes: "dir_at_file_target_removes" =>
-        Differ(refusal(WouldLoseUntrackedFiles, "g"), Unsupported), Differ(Seen::Ok, Unsupported);
-    dir_at_file_target_same: "dir_at_file_target_same" =>
-        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
+        both_refuse(WouldLoseUntrackedFiles, "g"), ok();
+    dir_at_file_target_same: "dir_at_file_target_same" => ok(), ok();
     unmerged_dir_target_changes: "unmerged_dir_target_changes" =>
         Both(Seen::Unmerged), Differ(Seen::Ok, Unsupported);
     unmerged_dir_target_removes: "unmerged_dir_target_removes" =>
@@ -1899,6 +2168,188 @@ scenarios! {
     symlinks_off_real_link_head_same: "symlinks_off_real_link_head_same" => ok(), ok();
     #[cfg(unix)]
     symlinks_off_real_link_modified: "symlinks_off_real_link_modified" => both_refuse(NotUpToDate, "l"), ok();
+
+    // Changes between files and directories, between HEAD and the target.
+    df_file_to_dir: "df_file_to_dir" => ok(), ok();
+    df_file_to_dir_modified: "df_file_to_dir_modified" => both_refuse(NotUpToDate, "a"), ok();
+    df_file_to_dir_missing: "df_file_to_dir_missing" => ok(), ok();
+    // Intended difference: a tracked file that is a directory in the worktree, where the target
+    // adds a path below it, is not supported. git refuses it with Safe; with Force, it leaves
+    // the directory and overwrites the files in it that the target has.
+    df_file_to_dir_already_dir: "df_file_to_dir_already_dir" =>
+        Differ(refusal(WouldLoseUntrackedFiles, "a"), Unsupported), Differ(Seen::Ok, Unsupported);
+    df_file_to_deep_dir: "df_file_to_deep_dir" => ok(), ok();
+    // The directory becomes empty once its files are removed, and is removed with them.
+    df_dir_to_file: "df_dir_to_file" => ok(), ok();
+    df_nested_dir_to_file: "df_nested_dir_to_file" => ok(), ok();
+    df_dir_to_file_modified: "df_dir_to_file_modified" => both_refuse(NotUpToDate, "d/x"), ok();
+    df_dir_to_file_untracked: "df_dir_to_file_untracked" =>
+        both_refuse(WouldLoseUntrackedFiles, "d"), ok();
+    df_dir_to_file_untracked_nested: "df_dir_to_file_untracked_nested" =>
+        both_refuse(WouldLoseUntrackedFiles, "d"), ok();
+    // Intended differences: git removes ignored files in the directory with Safe; gitperoxide
+    // refuses as for untracked files.
+    df_dir_to_file_ignored: "df_dir_to_file_ignored" =>
+        Differ(Seen::Ok, refusal(WouldLoseUntrackedFiles, "d")), ok();
+    df_dir_to_file_ignored_directory: "df_dir_to_file_ignored_directory" =>
+        Differ(Seen::Ok, refusal(WouldLoseUntrackedFiles, "d")), ok();
+    df_dir_to_file_ignored_and_untracked: "df_dir_to_file_ignored_and_untracked" =>
+        both_refuse(WouldLoseUntrackedFiles, "d"), ok();
+    df_dir_to_file_empty_dir: "df_dir_to_file_empty_dir" => ok(), ok();
+    df_dir_to_file_missing: "df_dir_to_file_missing" => ok(), ok();
+    df_dir_to_file_missing_dir: "df_dir_to_file_missing_dir" => ok(), ok();
+    // Intended difference: a file at the directory of tracked files is not supported; git
+    // refuses it with Safe and replaces it with Force.
+    df_dir_to_file_file: "df_dir_to_file_file" =>
+        Differ(refusal(UntrackedWouldBeOverwritten, "d"), Unsupported),
+        Differ(Seen::Ok, Unsupported);
+    // Intended difference: with Force, git removes a repository in the directory, with its
+    // history; gitperoxide does not support it.
+    df_dir_to_file_nested_repo: "df_dir_to_file_nested_repo" =>
+        both_refuse(WouldLoseUntrackedFiles, "d"), Differ(Seen::Ok, Unsupported);
+
+    // With the index.
+    df_staged_change_file_to_dir: "df_staged_change_file_to_dir" =>
+        both_refuse(WouldOverwrite, "a"), ok();
+    df_staged_deletion_file_to_dir: "df_staged_deletion_file_to_dir" =>
+        both_refuse(UntrackedWouldBeRemoved, "a"), ok();
+    // Intended differences: with Safe, git drops staged changes and additions below the
+    // directory, with their files.
+    df_staged_change_dir_to_file: "df_staged_change_dir_to_file" =>
+        Differ(Seen::Ok, refusal(WouldOverwrite, "d/x")), ok();
+    df_staged_addition_dir_to_file: "df_staged_addition_dir_to_file" =>
+        Differ(Seen::Ok, refusal(WouldOverwrite, "d/y")), ok();
+    df_intent_to_add_dir_to_file: "df_intent_to_add_dir_to_file" =>
+        both_refuse(NotUpToDate, "d/y"), ok();
+    df_staged_deletion_dir_to_file: "df_staged_deletion_dir_to_file" =>
+        both_refuse(WouldLoseUntrackedFiles, "d"), ok();
+    df_index_has_the_target_dir: "df_index_has_the_target_dir" => ok(), ok();
+    df_staged_file_head_dir: "df_staged_file_head_dir" => ok(), ok();
+
+    // A directory at a new file's path.
+    df_new_file_dir_ignored_and_untracked: "df_new_file_dir_ignored_and_untracked" =>
+        both_refuse(WouldLoseUntrackedFiles, "n"), ok();
+    // Intended difference: as `df_dir_to_file_ignored`.
+    df_new_file_dir_ignored_deep: "df_new_file_dir_ignored_deep" =>
+        Differ(Seen::Ok, refusal(WouldLoseUntrackedFiles, "n")), ok();
+    df_new_file_dir_empty: "df_new_file_dir_empty" => ok(), ok();
+    // Intended difference: as `df_dir_to_file_nested_repo`.
+    df_new_file_dir_nested_repo: "df_new_file_dir_nested_repo" =>
+        both_refuse(WouldLoseUntrackedFiles, "n"), Differ(Seen::Ok, Unsupported);
+
+    // A directory at a tracked file's path that the target removes: Force leaves it.
+    df_tracked_dir_target_removes_empty: "df_tracked_dir_target_removes_empty" =>
+        both_refuse(NotUpToDate, "g"), ok();
+    // Intended differences in the kind only: git says the path is not up to date.
+    df_tracked_dir_target_removes_ignored: "df_tracked_dir_target_removes_ignored" =>
+        Differ(refusal(NotUpToDate, "g"), refusal(WouldLoseUntrackedFiles, "g")), ok();
+    df_tracked_dir_below_new_file: "df_tracked_dir_below_new_file" =>
+        Differ(refusal(NotUpToDate, "d/x"), refusal(WouldLoseUntrackedFiles, "d/x")), ok();
+
+    // A directory at a path whose deletion is staged.
+    df_staged_deletion_dir_target_removes: "df_staged_deletion_dir_target_removes" => ok(), ok();
+    df_staged_deletion_dir_untracked_target_removes:
+        "df_staged_deletion_dir_untracked_target_removes" =>
+        both_refuse(WouldLoseUntrackedFiles, "s"), ok();
+    df_staged_deletion_dir_untracked_target_same:
+        "df_staged_deletion_dir_untracked_target_same" => ok(), ok();
+    df_staged_deletion_dir_untracked_target_changes:
+        "df_staged_deletion_dir_untracked_target_changes" =>
+        both_refuse(WouldOverwrite, "s"), ok();
+
+    // The order of refusals.
+    df_order_changed_and_untracked: "df_order_changed_and_untracked" =>
+        both_refuse(NotUpToDate, "d/x"), ok();
+    df_order_untracked_dot: "df_order_untracked_dot" =>
+        both_refuse(WouldLoseUntrackedFiles, "d"), ok();
+    df_order_untracked_dash: "df_order_untracked_dash" =>
+        both_refuse(WouldLoseUntrackedFiles, "d"), ok();
+    df_order_untracked_zero: "df_order_untracked_zero" =>
+        both_refuse(WouldLoseUntrackedFiles, "d"), ok();
+    df_order_changed_dot: "df_order_changed_dot" => both_refuse(NotUpToDate, "d/x"), ok();
+    df_order_new_file_dir_dot: "df_order_new_file_dir_dot" =>
+        both_refuse(WouldLoseUntrackedFiles, "n"), ok();
+    df_order_file_to_dir_dot: "df_order_file_to_dir_dot" => both_refuse(NotUpToDate, "a"), ok();
+    df_order_staged_deletion_file_to_dir_dot: "df_order_staged_deletion_file_to_dir_dot" =>
+        both_refuse(UntrackedWouldBeRemoved, "a"), ok();
+
+    // Symbolic links. The directory outside the worktree is unchanged.
+    // Intended difference: with Force, a symbolic link at a tracked file where the target has a
+    // directory is not supported, as gix would read attributes through it.
+    #[cfg(unix)]
+    df_file_to_dir_link_outside: "df_file_to_dir_link_outside" =>
+        both_refuse(NotUpToDate, "a"), Differ(Seen::Ok, Unsupported);
+    #[cfg(unix)]
+    df_dir_to_file_untracked_link: "df_dir_to_file_untracked_link" =>
+        both_refuse(WouldLoseUntrackedFiles, "d"), ok();
+    #[cfg(unix)]
+    df_dir_to_file_tracked_link: "df_dir_to_file_tracked_link" => ok(), ok();
+    // Intended difference: a symbolic link at the directory of tracked files is not supported.
+    #[cfg(unix)]
+    df_dir_to_file_link_outside: "df_dir_to_file_link_outside" =>
+        Differ(refusal(UntrackedWouldBeOverwritten, "d"), Unsupported),
+        Differ(Seen::Ok, Unsupported);
+    #[cfg(unix)]
+    df_new_file_dir_untracked_link: "df_new_file_dir_untracked_link" =>
+        both_refuse(WouldLoseUntrackedFiles, "n"), ok();
+    // Intended difference: as `df_dir_to_file_ignored`.
+    #[cfg(unix)]
+    df_new_file_dir_ignored_link: "df_new_file_dir_ignored_link" =>
+        Differ(Seen::Ok, refusal(WouldLoseUntrackedFiles, "n")), ok();
+
+    // A directory that cannot be emptied. With Safe, git refuses as gitperoxide does, except
+    // where the directory holds ignored files only: git stops there as with Force.
+    #[cfg(unix)]
+    df_fail_one: "df_fail_one" => both_refuse(WouldLoseUntrackedFiles, "d"), Expect::Stops;
+    #[cfg(unix)]
+    df_fail_first_of_two: "df_fail_first_of_two" =>
+        both_refuse(WouldLoseUntrackedFiles, "d"), Expect::Stops;
+    #[cfg(unix)]
+    df_fail_second_of_two: "df_fail_second_of_two" =>
+        both_refuse(WouldLoseUntrackedFiles, "d"), Expect::Stops;
+    #[cfg(unix)]
+    df_fail_ignored: "df_fail_ignored" =>
+        Differ(Seen::Failed, refusal(WouldLoseUntrackedFiles, "n")), Expect::Stops;
+
+    // Names that APFS folds together and gitperoxide takes for different ones, as git does
+    // whatever `core.ignoreCase` says. Where the filesystem distinguishes case, they are
+    // different names for both.
+    #[cfg(unix)]
+    fold_long_s_to_dir: "fold_long_s_to_dir" =>
+        on_folding(both_refuse(UntrackedWouldBeOverwritten, "s")), ok();
+    #[cfg(unix)]
+    fold_dir_to_long_s: "fold_dir_to_long_s" =>
+        on_folding(both_refuse(WouldLoseUntrackedFiles, "\u{17f}")), ok();
+    #[cfg(unix)]
+    fold_dir_to_long_s_untracked: "fold_dir_to_long_s_untracked" =>
+        on_folding(both_refuse(WouldLoseUntrackedFiles, "\u{17f}")), ok();
+    #[cfg(unix)]
+    fold_new_long_s_over_dir: "fold_new_long_s_over_dir" =>
+        on_folding(both_refuse(WouldLoseUntrackedFiles, "\u{17f}")), ok();
+    #[cfg(unix)]
+    fold_sharp_s_to_dir: "fold_sharp_s_to_dir" =>
+        on_folding(both_refuse(UntrackedWouldBeOverwritten, "ss")), ok();
+    #[cfg(unix)]
+    fold_dir_to_sharp_s_untracked: "fold_dir_to_sharp_s_untracked" =>
+        on_folding(both_refuse(WouldLoseUntrackedFiles, "\u{df}")), ok();
+    #[cfg(unix)]
+    fold_long_s_to_dir_case_off: "fold_long_s_to_dir_case_off" =>
+        on_folding(both_refuse(UntrackedWouldBeOverwritten, "s")), ok();
+    #[cfg(unix)]
+    fold_dir_to_long_s_case_off: "fold_dir_to_long_s_case_off" =>
+        on_folding(both_refuse(WouldLoseUntrackedFiles, "\u{17f}")), ok();
+    #[cfg(unix)]
+    fold_dir_to_long_s_untracked_case_off: "fold_dir_to_long_s_untracked_case_off" =>
+        on_folding(both_refuse(WouldLoseUntrackedFiles, "\u{17f}")), ok();
+    #[cfg(unix)]
+    fold_new_long_s_over_dir_case_off: "fold_new_long_s_over_dir_case_off" =>
+        on_folding(both_refuse(WouldLoseUntrackedFiles, "\u{17f}")), ok();
+    #[cfg(unix)]
+    fold_sharp_s_to_dir_case_off: "fold_sharp_s_to_dir_case_off" =>
+        on_folding(both_refuse(UntrackedWouldBeOverwritten, "ss")), ok();
+    #[cfg(unix)]
+    fold_dir_to_sharp_s_untracked_case_off: "fold_dir_to_sharp_s_untracked_case_off" =>
+        on_folding(both_refuse(WouldLoseUntrackedFiles, "\u{df}")), ok();
 }
 
 /// gitperoxide reports every path that would lose a local change, in the order git checks them,
@@ -1933,6 +2384,53 @@ fn all_local_changes_are_reported_in_order() {
         changes(&[
             (UntrackedWouldBeOverwritten, "n.txt"),
             (UntrackedWouldBeOverwritten, "n"),
+        ])
+    );
+    // A name that is a file on one side and a directory on the other comes with the paths
+    // below it, at its place, after them.
+    assert_eq!(
+        all("df_order_changed_and_untracked"),
+        changes(&[(NotUpToDate, "d/x"), (WouldLoseUntrackedFiles, "d")])
+    );
+    assert_eq!(
+        all("df_order_untracked_dot"),
+        changes(&[(WouldLoseUntrackedFiles, "d"), (NotUpToDate, "d.txt")])
+    );
+    assert_eq!(
+        all("df_order_untracked_dash"),
+        changes(&[(WouldLoseUntrackedFiles, "d"), (NotUpToDate, "d-x")])
+    );
+    assert_eq!(
+        all("df_order_changed_dot"),
+        changes(&[(NotUpToDate, "d/x"), (NotUpToDate, "d.txt")])
+    );
+    assert_eq!(
+        all("df_order_new_file_dir_dot"),
+        changes(&[(WouldLoseUntrackedFiles, "n"), (NotUpToDate, "n.txt")])
+    );
+    assert_eq!(
+        all("df_order_staged_deletion_file_to_dir_dot"),
+        changes(&[
+            (UntrackedWouldBeRemoved, "a"),
+            (UntrackedWouldBeOverwritten, "a"),
+            (NotUpToDate, "a.txt"),
+        ])
+    );
+    // A file of the index in the way of a new path is reported for its own change only.
+    assert_eq!(
+        all("df_file_to_dir_modified"),
+        changes(&[(NotUpToDate, "a")])
+    );
+    assert_eq!(
+        all("df_order_file_to_dir_dot"),
+        changes(&[(NotUpToDate, "a"), (NotUpToDate, "a.txt")])
+    );
+    assert_eq!(
+        all("df_intent_to_add_dir_to_file"),
+        changes(&[
+            (NotUpToDate, "d/y"),
+            (WouldLoseUntrackedFiles, "d"),
+            (NotUpToDate, "z"),
         ])
     );
 }
