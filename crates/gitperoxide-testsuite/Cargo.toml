@@ -17,3 +17,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 # The progress tree collects the remote's messages for comparison.
 gix = { workspace = true, features = ["progress-tree"] }
+
+# The umask is set through libc in the test binary that checks out under one.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

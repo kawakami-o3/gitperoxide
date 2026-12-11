@@ -27,28 +27,61 @@
 //!
 //! Unlike git, Safe refuses ignored files in the way as it refuses files that are not tracked.
 //!
+//! # Executable files and symbolic links
+//!
+//! Regular files (`100644`), executable files (`100755`) and symbolic links (`120000`) are
+//! checked out. Entries are equal if their ids and modes are, so a change of the mode alone is a
+//! change like any other. In the worktree, a file whose owner's executable bit differs from the
+//! entry, a symbolic link where the entry has a file, and a file where it has a symbolic link,
+//! are modifications. `core.fileMode` and `core.symlinks` apply as they do for git: without the
+//! first, executable bits are not compared; without the second, a regular file with the link's
+//! target as its content is an unchanged symbolic link, and so is a symbolic link to the same
+//! target.
+//!
+//! Files are written as git writes them: what is at the path is removed and a new file is
+//! created, also when only the mode changes, so other hard links keep their content and
+//! permissions. Executable files are created with the permissions `0777` and other files with
+//! `0666`, both reduced by the umask, whatever `core.fileMode` says. Symbolic links are created
+//! with the blob as their target, or, with `core.symlinks=false`, written as regular files with
+//! that content, without conversion. Symbolic links in the worktree are never followed, neither
+//! when writing nor when removing.
+//!
 //! # What is not supported
 //!
 //! The following are refused with [`Error::Unsupported`] before anything is changed, in both
 //! modes:
 //!
-//! - a tracked path (of `HEAD` or the index) whose worktree has a directory, a symbolic link or
-//!   anything else than a regular file at it, or something other than a directory at one of its
-//!   parents
-//! - a directory at a path where the target tree adds a file
+//! - a tracked path (of `HEAD` or the index) whose worktree has a directory or anything else
+//!   than a regular file or a symbolic link at it (off Unix, anything else than a regular file),
+//!   or something other than a directory at one of its parents
+//! - a directory at a path where the target tree adds a file; with [`Mode::Force`], a symbolic
+//!   link to a directory in the way of a parent of such a path; off Unix, a symbolic link at
+//!   such a path or in the way of a parent
 //! - an intent-to-add entry at a path where `HEAD` or the target tree has an empty file
 //! - with `core.ignoreCase`, paths of the target tree whose directory exists in another case, or
 //!   that differ only in case from a path that exists, other than a file renamed to a name that
 //!   differs only in case; with `core.ignoreCase` or `core.precomposeUnicode`, paths of the
 //!   target tree, or of the index after the checkout, that the filesystem would treat as the same
 //!   path
-//! - modes other than `100644` (executable files, symbolic links, submodules) in `HEAD`, the
-//!   index or the target tree, and paths that are a file in one of them and a directory in
-//!   another
+//! - submodules and other modes than `100644`, `100755` and `120000` in `HEAD`, the index or the
+//!   target tree, and paths that are a file in one of them and a directory in another
+//! - off Unix, executable files unless `core.fileMode` is false, and symbolic links unless
+//!   `core.symlinks` is set to false: gix reads no executable bits there, and creates symbolic
+//!   links in two ways that git does not
+//! - symbolic links in `HEAD`, the index or the target tree whose name starts with `.` or has
+//!   `~` or characters other than ASCII, which covers `.gitattributes`, `.gitignore`,
+//!   `.mailmap` and the names a filesystem may take for them: git does not read those files
+//!   through a symbolic link, and gix may
+//! - a `.gitattributes` in the worktree that is a symbolic link, in the root or in a directory of
+//!   a path of the checkout, for the same reason
+//! - a symbolic link to write whose path a filesystem may take for a directory of another path of
+//!   the checkout, such as `A` and `a/x`, whatever `core.ignoreCase` says
 //! - sparse checkout, entries marked skip-worktree, sparse indexes, and
 //!   `extensions.compatObjectFormat`
 //! - files whose content would be converted when written: a `filter`, `ident` or
-//!   `working-tree-encoding` attribute, or end-of-line conversion
+//!   `working-tree-encoding` attribute, or end-of-line conversion; with `core.symlinks=false`,
+//!   also symbolic links of the index after the checkout to which these apply, since git
+//!   writes them without conversion and compares them with it
 //! - an `info/attributes` file, since gix gives it lower precedence than git does
 //! - a `core.sharedRepository` setting other than the default
 //! - on Windows without `core.longPaths`, a file to write or remove whose absolute path has 248
@@ -59,12 +92,15 @@
 //! The index is locked first, and is kept locked until it is written. With the lock held, the
 //! index and `HEAD` are read again, and the checks run in this order: the repository's
 //! configuration; with Safe, unmerged entries; the entries of `HEAD`, the index and the target
-//! tree; the worktree, path by path, where unsupported states come before local changes; the
-//! index after the checkout; and, on Windows, the length of the paths to write and remove. Then
-//! the files of removed paths are removed, along with directories that become empty, and new and
-//! changed files are written. Files that do not change are not touched. Finally the index is
-//! written: entries that are kept keep their file metadata and marks (refreshed where the file
-//! is unchanged), entries taken from the target tree get the metadata of the written file.
+//! tree; `.gitattributes` links in the worktree; the worktree, path by path, where unsupported
+//! states come before local changes; the index after the checkout; and, on Windows, the length
+//! of the paths to write and remove. Then the files of removed paths are removed, along with
+//! directories that become empty, and new and changed files are written. Files that do not
+//! change are not touched. Finally the index is written: entries that are kept keep their file
+//! metadata and marks (refreshed where the file is unchanged), entries taken from the target
+//! tree get the metadata of the written file (of a symbolic link itself, not of its target).
+//! Kept entries keep their mode, also where the file's executable bit differs with
+//! `core.fileMode=false`.
 //!
 //! The index is written in version 2 (or 3, if an entry needs it) and without extensions, which
 //! git recreates when it needs them.
@@ -173,6 +209,7 @@ impl Prepare<'_> {
                 Error::Objects(err.into())
             }
         })?;
+        check_symlinked_gitmodules(&target)?;
 
         engine::update(
             engine::Update {
@@ -190,6 +227,37 @@ impl Prepare<'_> {
             should_interrupt,
         )
     }
+}
+
+/// Refuse a symbolic link of the target tree whose name a filesystem may take for `.gitmodules`,
+/// as git does. gix validates the names of the target tree without their mode, which leaves out
+/// this check of git's.
+///
+/// The protections for HFS+ and NTFS are applied whatever `core.protectHFS` and
+/// `core.protectNTFS` say, since the repository's settings are not available here; this refuses
+/// more names than git does on some platforms.
+fn check_symlinked_gitmodules(target: &gix::index::State) -> Result<(), Error> {
+    use gix::bstr::ByteSlice;
+    use gix::validate::path::component;
+
+    let options = component::Options {
+        protect_windows: false,
+        protect_hfs: true,
+        protect_ntfs: true,
+    };
+    for entry in target.entries() {
+        if entry.mode != gix::index::entry::Mode::SYMLINK {
+            continue;
+        }
+        let path = entry.path(target);
+        let name = path.rsplit_str("/").next().unwrap_or_default().as_bstr();
+        if let Err(err @ component::Error::SymlinkedGitModules) =
+            gix::validate::path::component(name, Some(component::Mode::Symlink), options)
+        {
+            return Err(Error::InvalidPath(format!("'{path}': {err}").into()));
+        }
+    }
+    Ok(())
 }
 
 fn peel_to_tree(repo: &gix::Repository, id: gix::ObjectId) -> Result<gix::ObjectId, Error> {

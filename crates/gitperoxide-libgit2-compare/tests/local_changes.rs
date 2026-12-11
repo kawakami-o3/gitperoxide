@@ -139,13 +139,56 @@ const DIFFERENCES: &[(&str, Shows)] = &[
         "symlink_at_new_parent_with_file_outside force",
         Shows::CaseSensitive,
     ),
+    ("symlinks_off_target_changes safe", Shows::Everywhere),
+    ("symlinks_off_link_removed safe", Shows::Everywhere),
+    ("symlinks_off_converted safe", Shows::Everywhere),
+    ("executable_bits_of_others safe", Shows::CaseSensitive),
+    ("executable_bits_of_others force", Shows::CaseSensitive),
+    ("link_target_changes_in_worktree safe", Shows::Everywhere),
+    ("untracked_link_at_new_file force", Shows::CaseSensitive),
+    (
+        "staged_deletion_link_target_removes force",
+        Shows::Everywhere,
+    ),
+    (
+        "staged_deletion_link_target_same force",
+        Shows::CaseSensitive,
+    ),
+    (
+        "staged_deletion_link_target_changes force",
+        Shows::CaseSensitive,
+    ),
+    ("unmerged_link_target_changes force", Shows::CaseSensitive),
 ];
 
 /// The recorded differences that show on this platform.
+///
+/// Scenarios that need what a platform lacks (symbolic links, executable bits) are only defined
+/// where they can run, so differences of scenarios that `local_changes::all()` does not have
+/// here are left out: the scenario list already says where each scenario runs, which a
+/// platform condition here would repeat.
 fn expected_differences() -> Vec<&'static str> {
     let case_sensitive = filesystem_distinguishes_case();
+    let scenarios: Vec<&str> = local_changes::all()
+        .iter()
+        .map(|scenario| scenario.id)
+        .collect();
+    // Every scenario is defined on Unix, so there a recorded difference whose scenario is
+    // missing is a misspelt or outdated record, not one of another platform.
+    #[cfg(unix)]
+    for (run, _) in DIFFERENCES {
+        let (id, _mode) = run.rsplit_once(' ').expect("an id and a mode");
+        assert!(
+            scenarios.contains(&id),
+            "the recorded difference '{run}' names no scenario"
+        );
+    }
     DIFFERENCES
         .iter()
+        .filter(|(run, _)| {
+            let (id, _mode) = run.rsplit_once(' ').expect("an id and a mode");
+            scenarios.contains(&id)
+        })
         .filter(|(_, shows)| match shows {
             Shows::Everywhere => true,
             Shows::CaseSensitive => case_sensitive,

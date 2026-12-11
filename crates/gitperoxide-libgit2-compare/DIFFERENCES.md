@@ -40,6 +40,9 @@ in `local_changes.rs`. In every repository, `HEAD` has the file `keep`, which no
 | `staged_dir_target_file` | Staged addition of `s/x`; the target adds the file `s`. | Succeeds: the staged entry is dropped and `s` is written. gitperoxide refuses it as unsupported. | Fails; nothing changes. |
 | `intent_to_add_empty_target`, `intent_to_add_empty_target_head_file` | An intent-to-add entry where the target has an empty file. | Succeeds and keeps the intent-to-add entry. gitperoxide refuses it as unsupported. | Fails; nothing changes. |
 | `dir_at_file_target_removes` | A tracked file replaced by a directory with a file in it; the target removes the path. | Refuses: the untracked files in the directory would be lost. gitperoxide refuses it as unsupported. | Succeeds, but leaves the index entry of the removed path. |
+| `symlinks_off_target_changes`, `symlinks_off_link_removed` | With `core.symlinks=false`, a symbolic link that git wrote as a regular file with the link's target; the target changes (`symlinks_off_target_changes`) or removes (`symlinks_off_link_removed`) the link. | Succeeds: the file is unchanged, so it is replaced or removed. | Fails; nothing changes. |
+| `symlinks_off_converted` | As `symlinks_off_target_changes`, with an `ident` attribute for the link's path. | Succeeds. gitperoxide refuses it as unsupported. | Fails; nothing changes. |
+| `link_target_changes_in_worktree` | A symbolic link pointed to the target's link target in the worktree; the target changes the link. | Refuses: the link is not up to date. | Succeeds: the index takes the target's entry. |
 
 ## Force
 
@@ -54,19 +57,25 @@ in `local_changes.rs`. In every repository, `HEAD` has the file `keep`, which no
 | `assume_unchanged_touched` | As `9b`, with the file only touched. | git refuses. gitperoxide succeeds, as git2 does. | Succeeds and writes the target's file. |
 | `file_at_parent_target_removes` | The directory of a tracked file replaced by an untracked file; the target removes the tracked file. | git succeeds and leaves the untracked file. gitperoxide refuses it as unsupported. | Succeeds and removes the untracked file. |
 | `dir_at_file_target_removes` | A tracked file replaced by a directory with a file in it; the target removes the path. | git succeeds, removes the entry and leaves the directory. gitperoxide refuses it as unsupported. | Succeeds, but leaves the index entry of the removed path. |
+| `staged_deletion_link_target_removes` | Staged deletion, a symbolic link out of the worktree left at the path; the target removes it. | The link stays, untracked. | The link is removed. |
 
 ## Differences that depend on the platform
 
 - **Filesystems that distinguish case** (Linux here): `git init` sets `core.ignorecase` to false,
-  and git2 differs from git in more scenarios with `force()`. The same differences show on macOS
-  when `core.ignorecase` is set to false, so they follow that setting rather than the platform.
+  and git2 differs from git in more scenarios, mostly with `force()`. The same differences show
+  on macOS when `core.ignorecase` is set to false, so they follow that setting rather than the
+  platform.
 
   | Scenario | Local state | git | git2 `force()` |
   |---|---|---|---|
   | `order` | An untracked file `n` where the target adds `n/y`, and a staged `n.txt` that the target changes. | Succeeds: the untracked file is replaced by the directory. | Fails: the untracked file `n` stays, and the index has neither `n.txt` nor `n/y`. |
   | `symlink_parent_target_same`, `symlink_parent_target_changes`, `staged_deletion_symlink_parent_target_same`, `staged_deletion_symlink_parent_target_changes`, `unmerged_symlink_parent_target_changes` | The directory of a tracked file replaced by a symbolic link to a directory outside the worktree. | Succeeds: the link is replaced by a directory with the target's files. | Succeeds, but the link stays and the target's file is not in the worktree. |
   | `symlink_at_tracked_path_target_same`, `symlink_at_tracked_path_target_changes` | A tracked file replaced by a symbolic link. | Succeeds: the link is replaced by the target's file. | Fails; the link stays. |
-  | `symlink_at_new_parent`, `symlink_at_new_parent_with_file_outside` | An untracked symbolic link where the target adds a file under it. | Succeeds: the link is replaced by a directory with the target's file. | Succeeds, but the link stays and the target's file is not in the worktree. |
+  | `symlink_at_new_parent`, `symlink_at_new_parent_with_file_outside` | An untracked symbolic link where the target adds a file under it. | Succeeds: the link is replaced by a directory with the target's file. gitperoxide refuses it as unsupported, as the link points to a directory. | Succeeds, but the link stays and the target's file is not in the worktree. |
+  | `executable_bits_of_others` (also with `safe()`) | Files whose group and others have the executable bit (`0654`); the target changes one of them. | Succeeds: the changed file is created again, with the permissions `0644`. | Succeeds, but keeps the permissions `0654` of the changed file. |
+  | `untracked_link_at_new_file` | An untracked symbolic link out of the worktree where the target adds a file. | Succeeds: the link is replaced by the target's file. | Succeeds, but the link stays and the target's file is not in the worktree. |
+  | `staged_deletion_link_target_same`, `staged_deletion_link_target_changes` | Staged deletion, a symbolic link out of the worktree left at the path; the target has the path. | Succeeds: the link is replaced by the target's file. | Fails; the link stays and the index stays without the entry. |
+  | `unmerged_link_target_changes` | An unmerged path replaced by a symbolic link out of the worktree; the target has the path. | Succeeds: the link is replaced by the target's file. | Fails; the link and the unmerged entries stay. |
 
   The comparison looks at the worktree only, not at the directory outside it.
 

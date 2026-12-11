@@ -580,6 +580,7 @@ version = "0.1.0"
 dependencies = [
  "gitperoxide",
  "gix",
+ "libc",
  "rcgen",
  "reqwest",
  "rustls",
