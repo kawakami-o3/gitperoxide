@@ -2227,9 +2227,7 @@ fn remove_files(
         let result = if *gitlink {
             remove_gitlink(workdir, path.as_bstr())
         } else {
-            worktree_path(workdir, path.as_bstr())
-                .map_err(|_| std::io::Error::other("path is not valid on this platform"))
-                .and_then(std::fs::remove_file)
+            remove_file(workdir, path.as_bstr())
         };
         match result {
             Ok(()) => outcome.files_removed += 1,
@@ -2289,6 +2287,25 @@ fn remove_empty_directory(workdir: &Path, path: &BStr) -> std::io::Result<()> {
         }
     }
     std::fs::remove_dir(worktree_path(workdir, path).map_err(invalid)?)
+}
+
+/// Remove the file, symbolic link or other non-directory at `path`.
+///
+/// The parents are checked again with `lstat` from the root right before, as git checks them
+/// before it unlinks: if one of them is gone or no longer a real directory (a symbolic link, or
+/// a junction or another reparse point on Windows), nothing is removed and the path counts as
+/// absent (`NotADirectory`), as git leaves it without a warning. The file found through such a
+/// parent may be outside the worktree.
+fn remove_file(workdir: &Path, path: &BStr) -> std::io::Result<()> {
+    let invalid = |_| std::io::Error::other("path is not valid on this platform");
+    for (name, _) in path_and_parents(path).filter(|(_, is_dir)| *is_dir) {
+        match std::fs::symlink_metadata(worktree_path(workdir, name).map_err(invalid)?) {
+            Ok(metadata) if listed_kind(&metadata) == ListedKind::Directory => {}
+            Ok(_) => return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory)),
+            Err(err) => return Err(err),
+        }
+    }
+    std::fs::remove_file(worktree_path(workdir, path).map_err(invalid)?)
 }
 
 fn changed_since_checked(name: &BStr) -> std::io::Error {
@@ -2999,7 +3016,7 @@ mod tests {
     }
 
     /// A link to a directory where an empty directory is removed, or at one of its parents, is
-    /// left, and so is the empty directory it points to. On Windows, `std::fs::remove_dir`
+    /// left, and so is the empty directory it points to, and a file found through it. On Windows, `std::fs::remove_dir`
     /// removes a link to a directory; the link here is a junction, which needs no privilege.
     #[test]
     fn links_to_empty_directories_are_not_removed() {
@@ -3025,6 +3042,13 @@ mod tests {
             outside.join("x").is_dir(),
             "the directory the link points to"
         );
+
+        // Nor is a file removed through a link at a parent.
+        std::fs::write(outside.join("x/f"), "outside\n").expect("write outside");
+        let err = remove_file(&workdir, "p/x/f".into()).expect_err("a link at a parent");
+        assert!(is_absent(&err), "{err}");
+        assert!(outside.join("x/f").is_file(), "the file the link leads to");
+        std::fs::remove_file(outside.join("x/f")).expect("remove the outside file");
 
         std::fs::remove_dir(outside.join("x")).expect("remove the outside directory");
         std::fs::create_dir(workdir.join("e")).expect("create an empty directory");
