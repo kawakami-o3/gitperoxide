@@ -3159,6 +3159,7 @@ fn set_file_mtime(repo: &Repo, path: &str, time: std::time::SystemTime) {
 
 /// A repository whose tracked file `k`, which the target does not change, has the filter
 /// `rec`, with the entry of `k` racily clean (`racy`) or touched. Each test defines `rec`.
+#[cfg(unix)]
 fn repo_with_filtered_file(format: Format, racy: bool) -> Repo {
     let files = |a: &'static str| -> Vec<Entry<'static>> {
         vec![
