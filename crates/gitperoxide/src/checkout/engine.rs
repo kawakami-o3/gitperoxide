@@ -2214,7 +2214,8 @@ fn is_below(path: &BStr, dir: &BStr) -> bool {
 /// Failures are recorded in `outcome` and do not stop the checkout. Directories that cannot be
 /// removed, because something remains in them or for another reason, are left. So is a
 /// submodule's directory with anything in it, and a file or symbolic link at a submodule's path,
-/// as git leaves them.
+/// as git leaves them. A directory is not removed if it, or one of its parents, is a link
+/// (a symbolic link, or a junction on Windows); see [`remove_empty_directory`].
 fn remove_files(
     workdir: &Path,
     plan: &Plan,
@@ -2248,33 +2249,50 @@ fn remove_files(
     }
     // Deepest directories first, so that a parent becomes empty before it is removed.
     for (_, dir) in dirs.iter().rev() {
-        if let Ok(dir) = worktree_path(workdir, dir.as_bstr()) {
-            std::fs::remove_dir(dir).ok();
-        }
+        remove_empty_directory(workdir, dir.as_bstr()).ok();
     }
 }
 
 /// Remove the directory of the submodule `path` if it is empty, as git does, without looking into
 /// it: `rmdir` fails on a directory with anything in it, and on a file or symbolic link, which
-/// it does not follow.
-///
-/// The parents are checked again with `lstat` from the root right before, as git checks them: if
-/// one of them is no longer a directory, nothing is removed, since the directory found through it
-/// may be outside the worktree. A parent that is gone leaves nothing to remove.
+/// it does not follow. [`remove_empty_directory`] says how.
 fn remove_gitlink(workdir: &Path, path: &BStr) -> std::io::Result<()> {
+    remove_empty_directory(workdir, path)
+}
+
+/// Remove the directory `path` if it is empty, as `rmdir` does on Unix.
+///
+/// Each level is checked again with `lstat` from the root right before, as git checks the parents
+/// of what it removes. If a parent is no longer a directory, nothing is removed, since the
+/// directory found through it may be outside the worktree; a parent that is gone leaves nothing
+/// to remove (`NotFound`). Only a directory itself is removed: a symbolic link, a junction or
+/// another reparse point at `path` is left with a "not a directory" error. On Windows,
+/// `std::fs::remove_dir` removes a link to a directory, where `rmdir` on Unix fails on it. Git
+/// for Windows refuses a symbolic link there; it treats a junction as a directory and removes it
+/// when empty, so leaving a junction removes less than git.
+fn remove_empty_directory(workdir: &Path, path: &BStr) -> std::io::Result<()> {
     let invalid = |_| std::io::Error::other("path is not valid on this platform");
-    for (dir, _) in path_and_parents(path).filter(|(_, is_dir)| *is_dir) {
-        match std::fs::symlink_metadata(worktree_path(workdir, dir).map_err(invalid)?) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(err),
-            _ => {
-                return Err(std::io::Error::other(format!(
-                    "'{dir}' changed since the worktree was checked"
-                )));
-            }
+    for (name, is_parent) in path_and_parents(path) {
+        let metadata =
+            match std::fs::symlink_metadata(worktree_path(workdir, name).map_err(invalid)?) {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(err),
+                Err(err) if !is_parent => return Err(err),
+                Err(_) => return Err(changed_since_checked(name)),
+            };
+        if listed_kind(&metadata) != ListedKind::Directory {
+            return Err(if is_parent {
+                changed_since_checked(name)
+            } else {
+                std::io::Error::from(std::io::ErrorKind::NotADirectory)
+            });
         }
     }
     std::fs::remove_dir(worktree_path(workdir, path).map_err(invalid)?)
+}
+
+fn changed_since_checked(name: &BStr) -> std::io::Error {
+    std::io::Error::other(format!("'{name}' changed since the worktree was checked"))
 }
 
 /// Write the new and modified files, and return the metadata of the files written, and the
@@ -2978,6 +2996,58 @@ mod tests {
             "outside\n"
         );
         std::fs::remove_dir_all(&root).expect("remove the temporary directory");
+    }
+
+    /// A link to a directory where an empty directory is removed, or at one of its parents, is
+    /// left, and so is the empty directory it points to. On Windows, `std::fs::remove_dir`
+    /// removes a link to a directory; the link here is a junction, which needs no privilege.
+    #[test]
+    fn links_to_empty_directories_are_not_removed() {
+        let root = std::env::temp_dir().join(format!(
+            "gitperoxide-engine-rmdir-link-{}",
+            std::process::id()
+        ));
+        let (workdir, outside) = (root.join("work"), root.join("outside"));
+        std::fs::create_dir_all(&workdir).expect("create worktree");
+        std::fs::create_dir_all(outside.join("x")).expect("create outside");
+        link_directory(&outside, &workdir.join("sub"));
+        link_directory(&outside, &workdir.join("p"));
+
+        let err = remove_empty_directory(&workdir, "sub".into()).expect_err("a link at the path");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
+        remove_gitlink(&workdir, "sub".into()).expect_err("a link at the submodule's path");
+        remove_empty_directory(&workdir, "p/x".into()).expect_err("a link at a parent");
+        for link in ["sub", "p"] {
+            let metadata = std::fs::symlink_metadata(workdir.join(link)).expect("still there");
+            assert_ne!(listed_kind(&metadata), ListedKind::Directory, "{link}");
+        }
+        assert!(
+            outside.join("x").is_dir(),
+            "the directory the link points to"
+        );
+
+        std::fs::remove_dir(outside.join("x")).expect("remove the outside directory");
+        std::fs::create_dir(workdir.join("e")).expect("create an empty directory");
+        remove_empty_directory(&workdir, "e".into()).expect("a directory is removed");
+        assert!(!workdir.join("e").exists());
+        std::fs::remove_dir_all(&root).expect("remove the temporary directory");
+    }
+
+    #[cfg(unix)]
+    fn link_directory(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("create link");
+    }
+
+    #[cfg(windows)]
+    fn link_directory(target: &Path, link: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "create junction");
     }
 
     /// A worktree `work` with the directory `d` (`d/f`, `d/e/g`), next to a directory `outside`
