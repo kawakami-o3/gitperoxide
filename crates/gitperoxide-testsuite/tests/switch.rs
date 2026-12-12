@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use gitperoxide::gix::bstr::ByteSlice;
 
 use gitperoxide_testsuite::driver::{CheckoutResult, Mode, Refusal};
@@ -876,6 +877,7 @@ fn committer_dates() {
 
 /// The last line of the reflog of `HEAD` after `op` with `driver`, in a repository made by
 /// `setup`, which must succeed.
+#[cfg(unix)]
 fn last_reflog_line(
     driver: &dyn SwitchDriver,
     setup: &Setup,
@@ -899,6 +901,8 @@ fn last_reflog_line(
 
 /// Without `GIT_COMMITTER_DATE`, both write the current time with the offset of the local time
 /// zone. The seconds differ between the runs and are left out; the offset is compared.
+/// Unix only: the `TZ` values are IANA and POSIX names, which Windows does not read.
+#[cfg(unix)]
 #[test]
 fn reflog_lines_have_the_local_time() {
     let helper = GitperoxideSwitch {
@@ -938,6 +942,8 @@ fn reflog_lines_have_the_local_time() {
 
 /// git writes the names of branches as their bytes, also where they are not UTF-8. The branch
 /// is only in `packed-refs`, where any filesystem keeps the name.
+/// Unix only: on Windows a ref name that is not UTF-8 has no path.
+#[cfg(unix)]
 #[test]
 fn names_that_are_not_utf8_are_written_as_they_are() {
     let helper = GitperoxideSwitch {

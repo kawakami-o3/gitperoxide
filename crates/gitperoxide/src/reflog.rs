@@ -170,8 +170,7 @@ impl IdentityConfig {
             if section_name == "user" {
                 // git reads every value of it as a boolean, and fails on one that is not.
                 for value in body.values("useConfigOnly") {
-                    if !value.is_empty() && gix::config::Boolean::try_from(value.as_bstr()).is_err()
-                    {
+                    if !value.is_empty() && !is_git_bool(value.as_bstr()) {
                         return Err(format!(
                             "a value of user.useConfigOnly that git does not read: {value}"
                         ));
@@ -422,6 +421,20 @@ pub(crate) fn append(path: &Path, create: bool, line: &[u8]) -> std::io::Result<
     Ok(true)
 }
 
+/// Whether git reads `value` as a boolean: a word it knows, or a number (with an optional `k`,
+/// `m` or `g`) that fits in an `int`, as `git_config_bool` reads it.
+fn is_git_bool(value: &gix::bstr::BStr) -> bool {
+    if gix::config::Boolean::try_from(value).is_err() {
+        return false;
+    }
+    match gix::config::Integer::try_from(value) {
+        Ok(number) => number
+            .to_decimal()
+            .is_some_and(|number| i32::try_from(number).is_ok()),
+        Err(_) => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,6 +639,8 @@ mod tests {
     fn values_of_use_config_only_that_git_does_not_read_are_refused() {
         for config in [
             "[user]\n\tuseConfigOnly = maybe\n",
+            "[user]\n\tuseConfigOnly = 3000000000\n",
+            "[user]\n\tuseConfigOnly = 2g\n",
             "[USER]\n\tuseconfigonly = maybe\n\tuseConfigOnly = true\n",
         ] {
             assert!(identity(config).is_err(), "{config:?}");
@@ -635,6 +650,8 @@ mod tests {
             "[user]\n\tuseConfigOnly =\n",
             "[user]\n\tuseConfigOnly = yes\n",
             "[user]\n\tuseConfigOnly = false\n",
+            "[user]\n\tuseConfigOnly = 2147483647\n",
+            "[user]\n\tuseConfigOnly = 1k\n",
             "[author]\n\tuseConfigOnly = maybe\n",
         ] {
             assert!(identity(config).is_ok(), "{config:?}");
