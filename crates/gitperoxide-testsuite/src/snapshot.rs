@@ -471,3 +471,82 @@ pub fn smudged_entries(dir: &Path) -> Vec<String> {
         .map(|entry| entry.path(&index).to_string())
         .collect()
 }
+
+/// What `switch` and `detach` change in the git directory of a worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDir {
+    /// The bytes of `HEAD`.
+    pub head: Vec<u8>,
+    /// The reflogs below `logs` of the worktree's git directory, and of the common directory
+    /// (`common/logs/...`) if it is another one, by path: the bytes of files, and directories and
+    /// other entries by kind.
+    pub reflogs: BTreeMap<String, String>,
+    /// The names of the entries in the git directory, such as `MERGE_MSG` or `HEAD.lock`, and of
+    /// the entries of its directories other than `objects`, `refs` and `logs`, such as
+    /// `rebase-merge/head-name`.
+    pub files: Vec<String>,
+}
+
+/// The [`GitDir`] of the worktree at `worktree`.
+pub fn git_dir(worktree: &Path) -> GitDir {
+    let path = |args: &[&str]| {
+        let out = git::run(worktree, args);
+        let path = Path::new(&out);
+        if path.is_absolute() {
+            path.to_owned()
+        } else {
+            worktree.join(path)
+        }
+    };
+    let git_dir = path(&["rev-parse", "--absolute-git-dir"]);
+    let common = path(&["rev-parse", "--git-common-dir"]);
+    let mut reflogs = BTreeMap::new();
+    let mut roots = vec![("", git_dir.join("logs"))];
+    let same = |a: &Path, b: &Path| {
+        std::fs::canonicalize(a).ok().is_some()
+            && std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
+    };
+    if !same(&git_dir, &common) {
+        roots.push(("common/", common.join("logs")));
+    }
+    for (prefix, root) in roots {
+        let mut pending = vec![root.clone()];
+        while let Some(path) = pending.pop() {
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let name = format!("{prefix}logs/{}", relative(&root, &path));
+            if metadata.is_dir() {
+                reflogs.insert(name, "<directory>".to_owned());
+                for entry in std::fs::read_dir(&path).expect("readable directory") {
+                    pending.push(entry.expect("readable entry").path());
+                }
+            } else if metadata.is_file() {
+                let content = std::fs::read(&path).expect("readable reflog");
+                reflogs.insert(name, String::from_utf8_lossy(&content).into_owned());
+            } else {
+                reflogs.insert(name, "<other>".to_owned());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&git_dir).expect("readable git directory") {
+        let entry = entry.expect("readable entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && !["objects", "refs", "logs", "worktrees", "modules"].contains(&name.as_str())
+        {
+            for inner in std::fs::read_dir(entry.path()).expect("readable directory") {
+                let inner = inner.expect("readable entry");
+                files.push(format!("{name}/{}", inner.file_name().to_string_lossy()));
+            }
+        }
+        files.push(name);
+    }
+    files.sort();
+    GitDir {
+        head: std::fs::read(git_dir.join("HEAD")).expect("readable HEAD"),
+        reflogs,
+        files,
+    }
+}

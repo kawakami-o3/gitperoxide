@@ -196,6 +196,23 @@ pub enum CheckoutResult {
     Unmerged,
     /// gitperoxide refused the checkout as unsupported, with this message.
     Unsupported(String),
+    /// A switch was refused, as the ref is not a branch.
+    NotABranch,
+    /// A switch or detach was refused, as the target does not lead to a commit.
+    NotACommit,
+    /// A switch or detach was refused, as an operation is in progress: git's word for it
+    /// (`merging`, `am`, `rebasing`, `cherry-picking`, `reverting`), or `sequencer` for
+    /// gitperoxide's [`checkout::Operation::Sequencer`].
+    InProgress(String),
+    /// A switch was refused, as another worktree uses the branch: the root of that worktree.
+    BranchInUse(PathBuf),
+    /// The checkout was refused, as the index is locked.
+    Locked,
+    /// A switch or detach checked out the tree, but did not update `HEAD`.
+    HeadNotUpdated,
+    /// gitperoxide's switch or detach failed on `HEAD` before anything changed
+    /// ([`checkout::Error::Head`]).
+    HeadError,
     /// The checkout failed for another reason, with this message. Messages are not compared
     /// between implementations.
     Error(String),

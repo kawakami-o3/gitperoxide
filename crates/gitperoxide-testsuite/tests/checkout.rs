@@ -1686,6 +1686,7 @@ fn seen(result: &CheckoutResult) -> Seen {
         CheckoutResult::Unmerged => Seen::Unmerged,
         CheckoutResult::Unsupported(_) => Seen::Unsupported,
         CheckoutResult::Error(_) | CheckoutResult::WriteFailed { .. } => Seen::Failed,
+        other => panic!("not a result of checking out a tree: {other:?}"),
     }
 }
 
