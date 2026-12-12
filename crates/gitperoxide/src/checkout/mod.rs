@@ -288,8 +288,10 @@
 //!
 //! - an operation in progress in the worktree, as git does: `MERGE_HEAD`, `CHERRY_PICK_HEAD`,
 //!   `REVERT_HEAD`, `rebase-merge/`, `rebase-apply/` (an am session where it has `applying`) or
-//!   `sequencer/todo` ([`Error::OperationInProgress`]). git lets some of these pass where it
-//!   cannot read them; gitperoxide does not read them. A bisection is no operation in progress.
+//!   `sequencer/todo` ([`Error::OperationInProgress`]). The files are not read, so this refuses
+//!   more than git, which lets an unreadable `CHERRY_PICK_HEAD` or `REVERT_HEAD`, a `MERGE_HEAD`
+//!   that is a dangling symbolic link, and a `sequencer/todo` that does not start with a pick or a
+//!   revert pass. A bisection is no operation in progress.
 //! - for [`switch()`], a branch that another worktree uses ([`Error::BranchInUse`]): where its
 //!   `HEAD` leads, the branch it rebases (`rebase-merge/head-name`, `rebase-apply/head-name`) or
 //!   bisects (`BISECT_START`). The names are compared both as given and after following the
@@ -299,7 +301,14 @@
 //!   refused where another worktree's file has an id, which git compares abbreviated. Worktrees
 //!   whose directory is gone are included, as with git; the main worktree is left out where
 //!   `core.bare` is explicitly true. A branch that the current worktree's `HEAD` already leads
-//!   to is checked too, which git skips.
+//!   to is checked too, which git skips. A worktree whose `HEAD` is a symbolic link, or leads to
+//!   a ref of that worktree (such as below `refs/worktree/`), is refused with
+//!   [`Error::Unsupported`]: git reads them in a way that gitperoxide does not.
+//!
+//! `HEAD` must lead to a commit, or be unborn: one that leads to another object, or through more
+//! symbolic refs than git follows, fails with [`Error::Head`], where git switches from an empty
+//! tree. So does a branch that `HEAD` leads to whose value changed between the checks and the
+//! moment `HEAD` was locked.
 //!
 //! Then `HEAD` is locked and the checkout runs as for [`tree()`]. Once the index is written, a
 //! line is appended to the reflog of `HEAD`, `HEAD` is written, and `MERGE_MSG`, `MERGE_MODE`,
@@ -312,7 +321,8 @@
 //! The reflog line is written as git writes it, where `core.logAllRefUpdates` asks for one or
 //! `logs/HEAD` exists: `checkout: moving from <old> to <new>`, where `<old>` is the short name of
 //! the branch `HEAD` led to, the commit of a detached `HEAD`, or `(invalid)`, and `<new>` the short
-//! name of the branch or the commit as given. The reflog of the branch is not written, as `HEAD`
+//! name of the branch or the commit as given; names are written as their bytes, as git writes
+//! them, whether they are UTF-8 or not. The reflog of the branch is not written, as `HEAD`
 //! refers to it and does not change it. The committer is read as git reads it, from
 //! `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL` and `EMAIL` in the environment of the process,
 //! whatever permissions the repository was opened with, and from `committer.*` and `user.*` in the
@@ -324,8 +334,11 @@
 //!
 //! - a committer that git would make up from the login and host names, or change by removing
 //!   characters (a name or e-mail address that is empty, starts or ends with one of
-//!   `.,:;<>"\'` or a space, or has `<`, `>` or a newline in it), where a reflog line is to be
-//!   written; and a `user.*`, `author.*` or `committer.*` key without a value, on which git fails
+//!   `,:;<>"\'` or a byte up to 0x20, or has `<`, `>` or a newline in it), where a reflog line
+//!   is to be written
+//! - configuration on which git fails as it reads it, whether a reflog line is written or not: a
+//!   `user.*`, `author.*` or `committer.*` name or e-mail key without a value, and a value of
+//!   `user.useConfigOnly` or `core.logAllRefUpdates` that git does not read
 //! - `GIT_COMMITTER_DATE` in any other form, also an empty one
 //! - for [`switch()`] from an unborn branch whose reflog exists, which git removes
 //! - `AUTO_MERGE`, which git removes as a ref, and `MERGE_AUTOSTASH`, which git applies

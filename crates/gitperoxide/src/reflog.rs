@@ -167,6 +167,17 @@ impl IdentityConfig {
                 ));
             }
             let body = section.body();
+            if section_name == "user" {
+                // git reads every value of it as a boolean, and fails on one that is not.
+                for value in body.values("useConfigOnly") {
+                    if !value.is_empty() && gix::config::Boolean::try_from(value.as_bstr()).is_err()
+                    {
+                        return Err(format!(
+                            "a value of user.useConfigOnly that git does not read: {value}"
+                        ));
+                    }
+                }
+            }
             for key in ["name", "email"] {
                 if !body.contains_value_name(key) {
                     continue;
@@ -609,6 +620,25 @@ mod tests {
         }
         assert!(identity("[user]\n\tname =\n[other]\n\tname\n").is_ok());
         assert!(identity("[user \"x\"]\n\tname\n").is_ok());
+    }
+
+    #[test]
+    fn values_of_use_config_only_that_git_does_not_read_are_refused() {
+        for config in [
+            "[user]\n\tuseConfigOnly = maybe\n",
+            "[USER]\n\tuseconfigonly = maybe\n\tuseConfigOnly = true\n",
+        ] {
+            assert!(identity(config).is_err(), "{config:?}");
+        }
+        for config in [
+            "[user]\n\tuseConfigOnly\n",
+            "[user]\n\tuseConfigOnly =\n",
+            "[user]\n\tuseConfigOnly = yes\n",
+            "[user]\n\tuseConfigOnly = false\n",
+            "[author]\n\tuseConfigOnly = maybe\n",
+        ] {
+            assert!(identity(config).is_ok(), "{config:?}");
+        }
     }
 
     #[test]

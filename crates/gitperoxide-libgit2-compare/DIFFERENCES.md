@@ -276,20 +276,29 @@ than git. The scenarios are in `gitperoxide-testsuite` (`tests/switch.rs`):
 - Where a file cannot be written, the index and `HEAD` are left as they were. git writes the index,
   `HEAD` and the reflog all the same.
 - The committer is refused where git would make one up from the login and host names, or remove
-  characters from it; so is a `user.*`, `author.*` or `committer.*` key without a value, on which
-  git fails as well, and a `GIT_COMMITTER_DATE` other than `@<seconds> <offset>`.
+  characters from it, and so is a `GIT_COMMITTER_DATE` other than `@<seconds> <offset>`, an empty
+  one included, for which git takes the current time.
 - A reflog of `HEAD` that is not a regular file, or below a parent that is not a directory, is
   refused. git skips an empty directory there, and fails after the checkout otherwise.
 - `AUTO_MERGE`, which git removes as a ref, `MERGE_AUTOSTASH`, of which git makes a stash entry,
   and, for `switch`, the reflog of an unborn branch that `HEAD` leaves, which git removes, are
   refused.
-- Operation files are refused without being read: git lets an unreadable `MERGE_HEAD`,
-  `CHERRY_PICK_HEAD` or `REVERT_HEAD` pass, and a `sequencer/todo` whose first command is neither
-  a pick nor a revert. A `sequencer/todo` is reported as `Operation::Sequencer`, where git says
-  cherry-picking or reverting from its first command.
+- Operation files are refused without being read: git lets an unreadable `CHERRY_PICK_HEAD` or
+  `REVERT_HEAD` pass, a `MERGE_HEAD` that is a dangling symbolic link, and a `sequencer/todo`
+  whose first command is neither a pick nor a revert. A `sequencer/todo` is reported as
+  `Operation::Sequencer`, where git says cherry-picking or reverting from its first command.
 - A branch is in use by another worktree also where the name it has after following its symbolic
   refs is used, where `BISECT_START` names it without a `BISECT_LOG`, and where the current
   worktree's `HEAD` already leads to it; git compares the name as given, reads `BISECT_START`
   during a bisection only, and skips the check in the last case. The main worktree is left out
   only where `core.bare` is explicitly true in the configuration of the repository; git also
   reads `core.bare` from the main worktree's `config.worktree`.
+- A branch named only with four or more hexadecimal digits is in use where another worktree
+  rebases or bisects from an id, which git compares abbreviated, at a length that depends on the
+  repository.
+- Another worktree whose `HEAD` is a symbolic link, or leads to a ref of that worktree (such as
+  below `refs/worktree/`), is refused as unsupported; git reads them and may find the branch in
+  use.
+- A `HEAD` that leads to an object that is not a commit, or through more symbolic refs than git
+  follows, fails with `Error::Head`; git switches from an empty tree. So does a branch that `HEAD`
+  leads to whose value changed between the checks and the locking of `HEAD`.
