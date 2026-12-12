@@ -3,11 +3,13 @@
 //! Scenarios are written against an implementation-independent [`driver::Driver`]. Push scenarios
 //! run against a [`server::Server`] that serves repositories with `git http-backend`; checkout
 //! scenarios run in local repositories, built by [`local_changes`] where they have local changes.
-//! The state each driver leaves behind is read back with the git CLI and compared.
+//! Switch scenarios run gitperoxide in a helper process ([`switch`]). The state each driver
+//! leaves behind is read back with the git CLI and compared.
 
 pub mod driver;
 pub mod git;
 pub mod local_changes;
 pub mod server;
 pub mod snapshot;
+pub mod switch;
 pub mod tls;

@@ -259,3 +259,37 @@ attribute files that git reads in another way than gix).
 - **Filesystems that distinguish case**, again: `staged_file_target_dir` does not differ with
   `safe()`. With `core.ignorecase` false, git refuses it too ("Untracked working tree file 's'
   would be overwritten"), and git2 fails as in the table. gitperoxide refuses it either way.
+
+## Switching branches
+
+`checkout::switch` and `checkout::detach` check out the index and the worktree with the same code
+as `checkout::tree`, so the tables above hold for them, against git2's `checkout_tree` followed
+by `Repository::set_head` or `set_head_detached`. They are not run with git2 again. What git2
+writes to `HEAD` and its reflog is not compared: `set_head` names the old branch after following
+one symbolic ref only, and writes `unknown` where no identity is configured.
+
+Where gitperoxide differs from `git switch` itself, it refuses where git does not, or writes less
+than git. The scenarios are in `gitperoxide-testsuite` (`tests/switch.rs`):
+
+- A `HEAD.lock` that exists fails the switch before anything changes. git checks out the tree and
+  then fails to update `HEAD`.
+- Where a file cannot be written, the index and `HEAD` are left as they were. git writes the index,
+  `HEAD` and the reflog all the same.
+- The committer is refused where git would make one up from the login and host names, or remove
+  characters from it; so is a `user.*`, `author.*` or `committer.*` key without a value, on which
+  git fails as well, and a `GIT_COMMITTER_DATE` other than `@<seconds> <offset>`.
+- A reflog of `HEAD` that is not a regular file, or below a parent that is not a directory, is
+  refused. git skips an empty directory there, and fails after the checkout otherwise.
+- `AUTO_MERGE`, which git removes as a ref, `MERGE_AUTOSTASH`, of which git makes a stash entry,
+  and, for `switch`, the reflog of an unborn branch that `HEAD` leaves, which git removes, are
+  refused.
+- Operation files are refused without being read: git lets an unreadable `MERGE_HEAD`,
+  `CHERRY_PICK_HEAD` or `REVERT_HEAD` pass, and a `sequencer/todo` whose first command is neither
+  a pick nor a revert. A `sequencer/todo` is reported as `Operation::Sequencer`, where git says
+  cherry-picking or reverting from its first command.
+- A branch is in use by another worktree also where the name it has after following its symbolic
+  refs is used, where `BISECT_START` names it without a `BISECT_LOG`, and where the current
+  worktree's `HEAD` already leads to it; git compares the name as given, reads `BISECT_START`
+  during a bisection only, and skips the check in the last case. The main worktree is left out
+  only where `core.bare` is explicitly true in the configuration of the repository; git also
+  reads `core.bare` from the main worktree's `config.worktree`.
