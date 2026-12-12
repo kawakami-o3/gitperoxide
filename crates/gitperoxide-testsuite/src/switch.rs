@@ -308,6 +308,7 @@ fn encode(result: &Result<checkout::Outcome, checkout::Error>) -> String {
             single("branch_in_use", &worktree.to_string_lossy())
         }
         Err(checkout::Error::Locked) => "locked\n".to_owned(),
+        Err(checkout::Error::Head(_)) => "head_error\n".to_owned(),
         Err(checkout::Error::HeadNotUpdated { source, .. }) => {
             single("head_not_updated", &source.to_string())
         }
@@ -369,6 +370,7 @@ fn decode(text: &str) -> CheckoutResult {
         "branch_in_use" => CheckoutResult::BranchInUse(PathBuf::from(value)),
         "locked" => CheckoutResult::Locked,
         "head_not_updated" => CheckoutResult::HeadNotUpdated,
+        "head_error" => CheckoutResult::HeadError,
         _ => CheckoutResult::Error(value.to_owned()),
     }
 }

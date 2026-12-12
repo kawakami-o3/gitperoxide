@@ -12,6 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
+use gitperoxide::gix::bstr::ByteSlice;
+
 use gitperoxide_testsuite::driver::{CheckoutResult, Mode, Refusal};
 use gitperoxide_testsuite::git::{self, Format};
 use gitperoxide_testsuite::local_changes;
@@ -355,7 +357,8 @@ fn check(
                 ours.result
             );
             match expect {
-                Both(CheckoutResult::Ok { .. }) => {
+                // Where both changed something, they changed the same.
+                Both(result) if !is_refusal(result) => {
                     assert_eq!(ours.after, git.after, "{context}: the states differ");
                     assert_eq!(
                         ours.stat_mismatches, git.stat_mismatches,
@@ -577,6 +580,28 @@ fn symbolic_branches() {
     });
 }
 
+/// git reads at most five refs to resolve one: four symbolic refs before the branch pass, five
+/// do not.
+#[test]
+fn chains_of_symbolic_branches() {
+    let chain = |length: usize| {
+        move |format| {
+            let repo = basic(format);
+            let mut next = "refs/heads/feature".to_owned();
+            for link in (1..=length).rev() {
+                let name = format!("refs/heads/s{link}");
+                repo.git(&["symbolic-ref", &name, &next]);
+                next = name;
+            }
+            repo
+        }
+    };
+    check_both_modes(chain(4), switch("s1"), &[], both_ok);
+    check_both_modes(chain(5), switch("s1"), &[], || {
+        Both(CheckoutResult::NotABranch)
+    });
+}
+
 // Names.
 
 #[test]
@@ -764,11 +789,12 @@ fn committers_that_git_makes_up_or_changes_are_not_supported() {
     }
 }
 
-/// git fails as it reads a key without a value, before it changes anything, also where it writes
-/// no reflog line. The git CLI that reads the state fails on such a key too, so the key is in
-/// the configuration only while the implementation runs.
+/// git fails as it reads a key without a value, or a value it cannot read of a key it reads,
+/// before it changes anything, also where it writes no reflog line or `HEAD` keeps its value.
+/// The git CLI that reads the state fails on such a key too, so the key is in the configuration
+/// only while the implementation runs.
 #[test]
-fn identity_keys_without_a_value_are_not_supported() {
+fn configuration_that_git_fails_on_is_not_supported() {
     let helper = GitperoxideSwitch {
         helper: Path::new(HELPER),
     };
@@ -778,10 +804,22 @@ fn identity_keys_without_a_value_are_not_supported() {
         std::fs::remove_file(repo.git_dir().join("logs/HEAD")).expect("remove the reflog");
         repo
     };
-    let cases: [(&Setup, &MakeOp, &str); 3] = [
+    // A detach to the value `HEAD` has, which removes this file where it succeeds.
+    let detached_with_state = |format| {
+        let repo = detached(format);
+        repo.write_git_file("MERGE_MSG", "state\n");
+        repo
+    };
+    let bogus_log = "[core]\n\tlogAllRefUpdates = bogus\n";
+    let bogus_only = "[user]\n\tuseConfigOnly = maybe\n";
+    let cases: [(&Setup, &MakeOp, &str); 7] = [
         (&basic, &switch("feature"), "[author]\n\tname\n"),
         (&without_reflog, &switch("feature"), "[author]\n\tname\n"),
         (&detached, &detach("main"), "[user]\n\temail\n"),
+        (&basic, &switch("feature"), bogus_log),
+        (&detached_with_state, &detach("main"), bogus_log),
+        (&basic, &switch("feature"), bogus_only),
+        (&detached_with_state, &detach("main"), bogus_only),
     ];
     for (setup, op, key) in cases {
         for format in Format::ALL {
@@ -836,6 +874,97 @@ fn committer_dates() {
     }
 }
 
+/// The last line of the reflog of `HEAD` after `op` with `driver`, in a repository made by
+/// `setup`, which must succeed.
+fn last_reflog_line(
+    driver: &dyn SwitchDriver,
+    setup: &Setup,
+    op: &MakeOp,
+    format: Format,
+    env: Env<'_>,
+) -> Vec<u8> {
+    let repo = setup(format);
+    let op = op(&repo);
+    let result = driver.switch(&repo.path, &op, Mode::Safe, env);
+    assert_eq!(result, ok(), "{}", driver.name());
+    let log = std::fs::read(repo.git_dir().join("logs/HEAD")).expect("read the reflog");
+    let line = log
+        .strip_suffix(b"\n")
+        .expect("a line")
+        .rsplit(|byte| *byte == b'\n')
+        .next()
+        .expect("a line");
+    line.to_vec()
+}
+
+/// Without `GIT_COMMITTER_DATE`, both write the current time with the offset of the local time
+/// zone. The seconds differ between the runs and are left out; the offset is compared.
+#[test]
+fn reflog_lines_have_the_local_time() {
+    let helper = GitperoxideSwitch {
+        helper: Path::new(HELPER),
+    };
+    let without_seconds = |line: Vec<u8>| {
+        let tab = line
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .expect("a message");
+        let (signature, message) = line.split_at(tab);
+        let mut fields: Vec<&[u8]> = signature.rsplitn(3, |byte| *byte == b' ').collect();
+        assert!(
+            fields[1].iter().all(u8::is_ascii_digit),
+            "seconds in {line:?}"
+        );
+        fields[1] = b"<seconds>";
+        fields.reverse();
+        let mut normalized = fields.join(&b' ');
+        normalized.extend_from_slice(message);
+        normalized
+    };
+    let feature: &MakeOp = &switch("feature");
+    for zone in ["UTC", "Asia/Kolkata", "America/St_Johns", "<+0545>-5:45"] {
+        let env: Env<'_> = &[("GIT_COMMITTER_DATE", None), ("TZ", Some(zone))];
+        for format in Format::ALL {
+            let git = last_reflog_line(&GitSwitch, &basic, feature, format, env);
+            let ours = last_reflog_line(&helper, &basic, feature, format, env);
+            assert_eq!(
+                without_seconds(ours).as_bstr(),
+                without_seconds(git).as_bstr(),
+                "{zone} {format:?}"
+            );
+        }
+    }
+}
+
+/// git writes the names of branches as their bytes, also where they are not UTF-8. The branch
+/// is only in `packed-refs`, where any filesystem keeps the name.
+#[test]
+fn names_that_are_not_utf8_are_written_as_they_are() {
+    let helper = GitperoxideSwitch {
+        helper: Path::new(HELPER),
+    };
+    let setup = |format| {
+        let repo = basic(format);
+        let mut packed = repo.rev("main").into_bytes();
+        packed.extend_from_slice(b" refs/heads/caf\xe9\n");
+        std::fs::write(repo.git_dir().join("packed-refs"), packed).expect("write packed-refs");
+        std::fs::write(repo.git_dir().join("HEAD"), b"ref: refs/heads/caf\xe9\n")
+            .expect("write HEAD");
+        repo
+    };
+    let feature: &MakeOp = &switch("feature");
+    for format in Format::ALL {
+        let git = last_reflog_line(&GitSwitch, &setup, feature, format, &[]);
+        let ours = last_reflog_line(&helper, &setup, feature, format, &[]);
+        assert!(
+            git.ends_with(b"\tcheckout: moving from caf\xe9 to feature"),
+            "{:?}",
+            git.as_bstr()
+        );
+        assert_eq!(ours.as_bstr(), git.as_bstr(), "{format:?}");
+    }
+}
+
 // Operations in progress.
 
 #[test]
@@ -865,6 +994,9 @@ fn operations_in_progress_are_refused() {
         repo
     };
     check_both_modes(sequencer, switch("feature"), &[], || {
+        Differ(in_progress("cherry-picking"), in_progress("sequencer"))
+    });
+    check_both_modes(sequencer, detach("feature"), &[], || {
         Differ(in_progress("cherry-picking"), in_progress("sequencer"))
     });
 }
@@ -1014,6 +1146,85 @@ fn branches_that_git_does_not_check_are_refused() {
     check_both_modes(hex, switch("abcd"), &[], || Differ(ok(), in_use("wt")));
 }
 
+/// Worktree administration files made by hand, which git reads as a worktree that uses the
+/// branch.
+#[test]
+fn hand_made_worktree_files() {
+    // `BISECT_START` with an id followed by other characters: git reads the id, abbreviated.
+    let bisect_garbage = |format| {
+        let repo = with_worktree(format, true);
+        let short = repo.git(&["rev-parse", "--short=7", "feature"]);
+        repo.git(&["branch", &short, "feature"]);
+        let dir = worktree_git_dir(&repo);
+        let content = format!("{}xyz\n", repo.rev("feature"));
+        std::fs::write(dir.join("BISECT_START"), content).expect("write");
+        std::fs::write(dir.join("BISECT_LOG"), "").expect("write");
+        repo
+    };
+    let short_name = |repo: &Repo| {
+        let short = repo.git(&["rev-parse", "--short=7", "feature"]);
+        Op::Switch(format!("refs/heads/{short}"))
+    };
+    check_both_modes(bisect_garbage, short_name, &[], || Both(in_use("wt")));
+    // `HEAD` of the other worktree refers to a ref of that worktree, which leads to the branch.
+    let per_worktree = |format| {
+        let repo = with_worktree(format, false);
+        repo.git_in(
+            "wt",
+            &["symbolic-ref", "refs/worktree/x", "refs/heads/feature"],
+        );
+        repo.git_in("wt", &["symbolic-ref", "HEAD", "refs/worktree/x"]);
+        repo
+    };
+    check_both_modes(per_worktree, switch("feature"), &[], || {
+        Differ(in_use("wt"), unsupported())
+    });
+}
+
+/// Symbolic links among the worktree administration files.
+#[cfg(unix)]
+#[test]
+fn symbolic_links_in_worktree_files() {
+    // The administration directory of the other worktree is a link to a directory.
+    let linked_admin = |format| {
+        let repo = with_worktree(format, false);
+        let admin = worktree_git_dir(&repo);
+        let moved = repo.root.join("wtadmin");
+        std::fs::rename(&admin, &moved).expect("move the administration directory");
+        std::os::unix::fs::symlink(&moved, &admin).expect("link it");
+        repo
+    };
+    check_both_modes(linked_admin, switch("feature"), &[], || Both(in_use("wt")));
+    // `HEAD` of the other worktree is a link to the branch, which git reads as a symbolic ref.
+    let linked_head = |format| {
+        let repo = with_worktree(format, false);
+        let head = worktree_git_dir(&repo).join("HEAD");
+        std::fs::remove_file(&head).expect("remove HEAD");
+        std::os::unix::fs::symlink("refs/heads/feature", &head).expect("link HEAD");
+        repo
+    };
+    check_both_modes(linked_head, switch("feature"), &[], || {
+        Differ(in_use("wt"), unsupported())
+    });
+    // The same in the main worktree, from a linked one.
+    let linked_main_head = |format| {
+        let repo = with_worktree(format, false);
+        repo.git(&["switch", "--quiet", "--detach"]);
+        repo.git(&["branch", "other", "main"]);
+        repo.git(&["switch", "--quiet", "other"]);
+        let head = repo.git_dir().join("HEAD");
+        std::fs::remove_file(&head).expect("remove HEAD");
+        std::os::unix::fs::symlink("refs/heads/main", &head).expect("link HEAD");
+        Repo {
+            path: repo.root.join("wt"),
+            ..repo
+        }
+    };
+    check_both_modes(linked_main_head, switch("main"), &[], || {
+        Differ(in_use("repo"), unsupported())
+    });
+}
+
 #[test]
 fn symbolic_branches_used_by_other_worktrees() {
     let setup = |format| {
@@ -1087,17 +1298,35 @@ fn locks_are_respected() {
     check_both_modes(index_locked, switch("feature"), &[], || {
         Both(CheckoutResult::Locked)
     });
-    // git checks out the tree before it fails on `HEAD.lock`; gitperoxide fails first.
+    // git checks out the tree before it fails on `HEAD.lock`; gitperoxide fails first, and
+    // changes nothing.
     let head_locked = |format| {
         let repo = basic(format);
         std::fs::write(repo.git_dir().join("HEAD.lock"), "").expect("write the lock");
         repo
     };
     check_both_modes(head_locked, switch("feature"), &[], || {
-        Differ(
-            CheckoutResult::HeadNotUpdated,
-            CheckoutResult::Error(String::new()),
-        )
+        Differ(CheckoutResult::HeadNotUpdated, CheckoutResult::HeadError)
+    });
+}
+
+/// A reflog that cannot be appended to, found only once the tree is checked out: both leave
+/// `HEAD` as it was, with the index and the worktree switched.
+#[cfg(unix)]
+#[test]
+fn reflogs_that_cannot_be_written_leave_head() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = |format| {
+        let repo = basic(format);
+        repo.write_git_file("MERGE_MSG", "state\n");
+        let log = repo.git_dir().join("logs/HEAD");
+        std::fs::set_permissions(log, std::fs::Permissions::from_mode(0o444))
+            .expect("make the reflog read-only");
+        repo
+    };
+    check_both_modes(setup, switch("feature"), &[], || {
+        Both(CheckoutResult::HeadNotUpdated)
     });
 }
 

@@ -210,6 +210,9 @@ pub enum CheckoutResult {
     Locked,
     /// A switch or detach checked out the tree, but did not update `HEAD`.
     HeadNotUpdated,
+    /// gitperoxide's switch or detach failed on `HEAD` before anything changed
+    /// ([`checkout::Error::Head`]).
+    HeadError,
     /// The checkout failed for another reason, with this message. Messages are not compared
     /// between implementations.
     Error(String),
