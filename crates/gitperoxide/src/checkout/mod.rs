@@ -4,6 +4,12 @@
 //! the two-way merge of `git read-tree -m -u <HEAD> <tree>` ([`Mode::Safe`]) or the reset of
 //! `git read-tree --reset -u <tree>` ([`Mode::Force`]). `HEAD` itself is not changed.
 //!
+//! [`switch()`] and [`detach()`] check out the tree of a commit in the same way, from the tree of
+//! `HEAD` (an empty tree if its branch is unborn), and then make `HEAD` refer to a branch, like
+//! `git switch <branch>`, or set it to the commit, like `git switch --detach <commit>`. With
+//! [`Mode::Force`], they do what `git switch --force` does. See
+//! [Switching branches](#switching-branches).
+//!
 //! # Local changes
 //!
 //! Local changes are differences of the index from `HEAD`, of the worktree from the index, and
@@ -274,6 +280,60 @@
 //! - on Windows without `core.longPaths`, a file to write or remove, or an entry of a directory
 //!   to replace, whose absolute path has 248 UTF-16 units or more, where Git for Windows fails
 //!
+//! # Switching branches
+//!
+//! [`switch()`] takes the full name of a branch below `refs/heads/`, which must lead to a commit
+//! ([`Error::NotABranch`], [`Error::NotACommit`]); [`detach()`] takes a commit, or a tag that
+//! leads to one. Before the index is locked, they refuse in both modes:
+//!
+//! - an operation in progress in the worktree, as git does: `MERGE_HEAD`, `CHERRY_PICK_HEAD`,
+//!   `REVERT_HEAD`, `rebase-merge/`, `rebase-apply/` (an am session where it has `applying`) or
+//!   `sequencer/todo` ([`Error::OperationInProgress`]). git lets some of these pass where it
+//!   cannot read them; gitperoxide does not read them. A bisection is no operation in progress.
+//! - for [`switch()`], a branch that another worktree uses ([`Error::BranchInUse`]): where its
+//!   `HEAD` leads, the branch it rebases (`rebase-merge/head-name`, `rebase-apply/head-name`) or
+//!   bisects (`BISECT_START`). The names are compared both as given and after following the
+//!   branch's symbolic refs, and `BISECT_START` is read whether or not there is a `BISECT_LOG`,
+//!   so this refuses more than git, which compares the name as given and reads `BISECT_START`
+//!   only during a bisection. A branch named only with four or more hexadecimal digits is
+//!   refused where another worktree's file has an id, which git compares abbreviated. Worktrees
+//!   whose directory is gone are included, as with git; the main worktree is left out where
+//!   `core.bare` is explicitly true. A branch that the current worktree's `HEAD` already leads
+//!   to is checked too, which git skips.
+//!
+//! Then `HEAD` is locked and the checkout runs as for [`tree()`]. Once the index is written, a
+//! line is appended to the reflog of `HEAD`, `HEAD` is written, and `MERGE_MSG`, `MERGE_MODE`,
+//! `MERGE_RR` and `SQUASH_MSG` are removed, as git does. If the checkout fails, `HEAD` is not
+//! changed, where git updates it all the same; if only the reflog or `HEAD` cannot be written,
+//! the result is [`Error::HeadNotUpdated`], with the outcome of the checkout. A [`detach()`] at
+//! the commit that a detached `HEAD` has already writes neither `HEAD` nor its reflog, but checks
+//! out the tree and removes the files above, as git does.
+//!
+//! The reflog line is written as git writes it, where `core.logAllRefUpdates` asks for one or
+//! `logs/HEAD` exists: `checkout: moving from <old> to <new>`, where `<old>` is the short name of
+//! the branch `HEAD` led to, the commit of a detached `HEAD`, or `(invalid)`, and `<new>` the short
+//! name of the branch or the commit as given. The reflog of the branch is not written, as `HEAD`
+//! refers to it and does not change it. The committer is read as git reads it, from
+//! `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL` and `EMAIL` in the environment of the process,
+//! whatever permissions the repository was opened with, and from `committer.*` and `user.*` in the
+//! configuration; `author.*` is not used for the committer. The date is the current time with the
+//! local offset, or `GIT_COMMITTER_DATE` in the form `@<seconds> <+hhmm or -hhmm>`.
+//!
+//! These are refused with [`Error::Unsupported`] before anything changes, where git writes
+//! something gitperoxide does not, or makes up what it writes:
+//!
+//! - a committer that git would make up from the login and host names, or change by removing
+//!   characters (a name or e-mail address that is empty, starts or ends with one of
+//!   `.,:;<>"\'` or a space, or has `<`, `>` or a newline in it), where a reflog line is to be
+//!   written; and a `user.*`, `author.*` or `committer.*` key without a value, on which git fails
+//! - `GIT_COMMITTER_DATE` in any other form, also an empty one
+//! - for [`switch()`] from an unborn branch whose reflog exists, which git removes
+//! - `AUTO_MERGE`, which git removes as a ref, and `MERGE_AUTOSTASH`, which git applies
+//! - a reflog of `HEAD` that is not a regular file, or with a parent that is not a directory
+//!
+//! A `HEAD.lock` that exists fails the switch with [`Error::Head`] before anything changes; git
+//! checks out the tree first.
+//!
 //! # How the checkout proceeds
 //!
 //! The index is locked first, and is kept locked until it is written. With the lock held, the
@@ -306,20 +366,24 @@ mod convert;
 mod decision;
 mod engine;
 mod error;
+mod switch;
 
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-pub use error::{Error, LocalChange, LocalChangeKind, PathError};
+pub use error::{Error, LocalChange, LocalChangeKind, Operation, PathError};
 
 /// How to treat local changes. Without local changes, both modes give the same result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Mode {
     /// Keep local changes, and refuse the checkout with [`Error::LocalChanges`] if it would lose
-    /// them, like `git read-tree -m -u <HEAD> <tree>`.
+    /// them, like `git read-tree -m -u <HEAD> <tree>`, or `git switch` for [`switch()`] and
+    /// [`detach()`].
     Safe,
-    /// Discard local changes, like `git read-tree --reset -u <tree>`. Untracked files are kept,
-    /// except where they are in the way of the target tree's files.
+    /// Discard local changes, like `git read-tree --reset -u <tree>`, or `git switch --force`
+    /// for [`switch()`] and [`detach()`]. Untracked files are kept, except where they are in the
+    /// way of the target tree's files.
     Force,
 }
 
@@ -349,7 +413,38 @@ pub struct Outcome {
 pub fn tree(repo: &gix::Repository, tree_ish: impl Into<gix::ObjectId>, mode: Mode) -> Prepare<'_> {
     Prepare {
         repo,
-        tree_ish: tree_ish.into(),
+        target: Target::Tree(tree_ish.into()),
+        mode,
+    }
+}
+
+/// Prepare switching the worktree of `repo` to `branch`, like `git switch <branch>`: check out the
+/// tree of the branch's commit, then make `HEAD` refer to the branch.
+///
+/// `branch` is the full name of a branch, such as `refs/heads/main`. A symbolic ref below
+/// `refs/heads/` is accepted if it leads to a commit; `HEAD` then refers to it, not to where it
+/// leads, as with git. See the [module documentation](self) for what is checked and written.
+pub fn switch<'repo>(
+    repo: &'repo gix::Repository,
+    branch: &gix::refs::FullNameRef,
+    mode: Mode,
+) -> Prepare<'repo> {
+    Prepare {
+        repo,
+        target: Target::Branch(branch.to_owned()),
+        mode,
+    }
+}
+
+/// Prepare detaching `HEAD` of `repo` at `commit`, like `git switch --detach <commit>`: check out
+/// the commit's tree, then set `HEAD` to the commit.
+///
+/// `commit` may be a commit, or a tag that leads to one; `HEAD` is set to the commit. See the
+/// [module documentation](self) for what is checked and written.
+pub fn detach(repo: &gix::Repository, commit: impl Into<gix::ObjectId>, mode: Mode) -> Prepare<'_> {
+    Prepare {
+        repo,
+        target: Target::Detach(commit.into()),
         mode,
     }
 }
@@ -357,12 +452,20 @@ pub fn tree(repo: &gix::Repository, tree_ish: impl Into<gix::ObjectId>, mode: Mo
 /// A checkout that is ready to run with [`Prepare::execute()`].
 pub struct Prepare<'repo> {
     repo: &'repo gix::Repository,
-    tree_ish: gix::ObjectId,
+    target: Target,
     mode: Mode,
 }
 
+/// What a [`Prepare`] checks out.
+enum Target {
+    Tree(gix::ObjectId),
+    Branch(gix::refs::FullName),
+    Detach(gix::ObjectId),
+}
+
 impl Prepare<'_> {
-    /// Check out the tree into the index and the worktree.
+    /// Check out the tree into the index and the worktree, and for [`switch()`] and [`detach()`]
+    /// update `HEAD`.
     ///
     /// `should_interrupt` is checked until the first file is changed; once that happened, the
     /// checkout runs to the end.
@@ -371,62 +474,100 @@ impl Prepare<'_> {
         progress: &mut dyn gix::DynNestedProgress,
         should_interrupt: &AtomicBool,
     ) -> Result<Outcome, Error> {
-        let Prepare {
-            repo,
-            tree_ish,
-            mode,
-        } = self;
-        let workdir = repo.workdir().ok_or(Error::NoWorktree)?.to_owned();
-        let target_tree = peel_to_tree(repo, tree_ish)?;
-
-        let lock = gix::lock::File::acquire_to_update_resource(
-            repo.index_path(),
-            gix::lock::acquire::Fail::Immediately,
-            None,
-            // `core.sharedRepository` other than the default is refused before anything is
-            // written, so the lock gets the permissions of the default policy.
-            Default::default(),
-        )
-        .map_err(|err| {
-            if err.is_retryable() {
-                Error::Locked
-            } else {
-                Error::Lock(err.into())
+        let Prepare { repo, target, mode } = self;
+        match target {
+            Target::Tree(tree_ish) => {
+                let workdir = repo.workdir().ok_or(Error::NoWorktree)?.to_owned();
+                let target_tree = peel_to_tree(repo, tree_ish)?;
+                run_engine(
+                    repo,
+                    &workdir,
+                    None,
+                    target_tree,
+                    mode,
+                    progress,
+                    should_interrupt,
+                )
             }
-        })?;
-
-        // With the lock held, read the index and HEAD again: they may have changed since `repo`
-        // was opened, and nobody else can change the index until it is written.
-        let index = read_index(repo)?;
-        let head_tree = head_tree(repo)?;
-        let head = repo
-            .index_from_tree(&head_tree)
-            .map_err(Error::boxed(Error::Objects))?;
-        let target = repo.index_from_tree(&target_tree).map_err(|err| {
-            if err.is_validation() {
-                Error::InvalidPath(err.into())
-            } else {
-                Error::Objects(err.into())
-            }
-        })?;
-        check_symlinked_gitmodules(&target)?;
-
-        engine::update(
-            engine::Update {
+            Target::Branch(branch) => switch::run(
                 repo,
-                workdir: &workdir,
-                lock,
-                index,
-                rule: match mode {
-                    Mode::Safe => engine::Rule::TwoWayMerge { head: head.into() },
-                    Mode::Force => engine::Rule::Reset { head: head.into() },
-                },
-                target: target.into(),
-            },
-            progress,
-            should_interrupt,
-        )
+                switch::Goal::Branch(branch),
+                mode,
+                progress,
+                should_interrupt,
+            ),
+            Target::Detach(commit) => switch::run(
+                repo,
+                switch::Goal::Detach(commit),
+                mode,
+                progress,
+                should_interrupt,
+            ),
+        }
     }
+}
+
+/// Check out `target_tree` into the index and the worktree with the engine, from `head_tree`, or
+/// if it is `None`, from the tree of `HEAD` as it is once the index is locked.
+fn run_engine(
+    repo: &gix::Repository,
+    workdir: &Path,
+    head_tree: Option<gix::ObjectId>,
+    target_tree: gix::ObjectId,
+    mode: Mode,
+    progress: &mut dyn gix::DynNestedProgress,
+    should_interrupt: &AtomicBool,
+) -> Result<Outcome, Error> {
+    let lock = gix::lock::File::acquire_to_update_resource(
+        repo.index_path(),
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        // `core.sharedRepository` other than the default is refused before anything is
+        // written, so the lock gets the permissions of the default policy.
+        Default::default(),
+    )
+    .map_err(|err| {
+        if err.is_retryable() {
+            Error::Locked
+        } else {
+            Error::Lock(err.into())
+        }
+    })?;
+
+    // With the lock held, read the index and HEAD again: they may have changed since `repo`
+    // was opened, and nobody else can change the index until it is written.
+    let index = read_index(repo)?;
+    let head_tree = match head_tree {
+        Some(tree) => tree,
+        None => self::head_tree(repo)?,
+    };
+    let head = repo
+        .index_from_tree(&head_tree)
+        .map_err(Error::boxed(Error::Objects))?;
+    let target = repo.index_from_tree(&target_tree).map_err(|err| {
+        if err.is_validation() {
+            Error::InvalidPath(err.into())
+        } else {
+            Error::Objects(err.into())
+        }
+    })?;
+    check_symlinked_gitmodules(&target)?;
+
+    engine::update(
+        engine::Update {
+            repo,
+            workdir,
+            lock,
+            index,
+            rule: match mode {
+                Mode::Safe => engine::Rule::TwoWayMerge { head: head.into() },
+                Mode::Force => engine::Rule::Reset { head: head.into() },
+            },
+            target: target.into(),
+        },
+        progress,
+        should_interrupt,
+    )
 }
 
 /// Refuse a symbolic link of the target tree whose name a filesystem may take for `.gitmodules`,

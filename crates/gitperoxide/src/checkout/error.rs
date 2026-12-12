@@ -1,6 +1,9 @@
 use std::fmt;
+use std::path::PathBuf;
 
 use gix::bstr::BString;
+
+use super::Outcome;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -67,11 +70,45 @@ impl fmt::Display for LocalChangeKind {
     }
 }
 
+/// An operation in progress in a worktree, which [`switch()`](super::switch()) and
+/// [`detach()`](super::detach()) refuse to leave, as `git switch` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Operation {
+    /// A merge: `MERGE_HEAD` exists.
+    Merge,
+    /// `git am`: `rebase-apply/applying` exists.
+    Am,
+    /// A rebase: `rebase-merge` or `rebase-apply` exists.
+    Rebase,
+    /// A cherry-pick: `CHERRY_PICK_HEAD` exists.
+    CherryPick,
+    /// A revert: `REVERT_HEAD` exists.
+    Revert,
+    /// A sequence of cherry-picks or reverts: `sequencer/todo` exists. git tells them apart by
+    /// the first command in the file, which is not read.
+    Sequencer,
+}
+
+impl fmt::Display for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Operation::Merge => "a merge",
+            Operation::Am => "an am session",
+            Operation::Rebase => "a rebase",
+            Operation::CherryPick => "a cherry-pick",
+            Operation::Revert => "a revert",
+            Operation::Sequencer => "a cherry-pick or revert",
+        })
+    }
+}
+
 /// A failure of a checkout.
 ///
-/// Unless stated otherwise, neither the index nor the worktree was changed. After
+/// Unless stated otherwise, neither the index nor the worktree was changed, nor, for
+/// [`switch()`](super::switch()) and [`detach()`](super::detach()), `HEAD` and its reflog. After
 /// [`Error::Write`], and after [`Error::Index`] when writing the index failed, the worktree was
-/// changed but the index still describes the previous tree.
+/// changed but the index still describes the previous tree, and `HEAD` was not changed.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -94,6 +131,33 @@ pub enum Error {
     InvalidPath(BoxError),
     /// The given object is not a tree, nor a commit or a tag that leads to one.
     NotATree(gix::ObjectId),
+    /// The ref given to [`switch()`](super::switch()) is not a branch: it is not below
+    /// `refs/heads/`, does not exist, or is a symbolic ref that leads to no ref.
+    NotABranch(gix::refs::FullName),
+    /// The object, or the object of the branch, given to [`switch()`](super::switch()) or
+    /// [`detach()`](super::detach()) is not a commit, nor a tag that leads to one, or is not in
+    /// the repository.
+    NotACommit(gix::ObjectId),
+    /// An operation is in progress in the worktree, which would be left in an inconsistent state.
+    OperationInProgress(Operation),
+    /// The branch given to [`switch()`](super::switch()) is checked out, or being rebased or
+    /// bisected, in another worktree.
+    #[non_exhaustive]
+    BranchInUse {
+        /// The root of the other worktree, which may no longer exist.
+        worktree: PathBuf,
+    },
+    /// [`switch()`](super::switch()) or [`detach()`](super::detach()) checked out the target's
+    /// tree into the index and the worktree, but then failed to append to the reflog of `HEAD`
+    /// or to update `HEAD`, which still has its previous value. If appending succeeded and
+    /// updating `HEAD` failed, the reflog has the line, as with git.
+    #[non_exhaustive]
+    HeadNotUpdated {
+        /// The outcome of the checkout of the tree.
+        outcome: Outcome,
+        /// The error that kept `HEAD` from being updated.
+        source: BoxError,
+    },
     /// The checkout was interrupted before it changed anything.
     Interrupted,
     /// Some files could not be written, or a directory in the way of a file could not be
@@ -114,7 +178,9 @@ pub enum Error {
     },
     /// Acquiring the index lock failed for another reason than an existing lock.
     Lock(BoxError),
-    /// Reading `HEAD` failed.
+    /// Reading `HEAD` failed, or, for [`switch()`](super::switch()) and
+    /// [`detach()`](super::detach()), reading another ref or locking `HEAD`, as when `HEAD.lock`
+    /// exists.
     Head(BoxError),
     /// Reading or writing the index failed.
     Index(BoxError),
@@ -160,6 +226,19 @@ impl fmt::Display for Error {
             }
             Error::InvalidPath(_) => f.write_str("the target tree contains an invalid path"),
             Error::NotATree(id) => write!(f, "{id} does not lead to a tree"),
+            Error::NotABranch(name) => write!(f, "{name} is not a branch"),
+            Error::NotACommit(id) => write!(f, "{id} does not lead to a commit"),
+            Error::OperationInProgress(operation) => {
+                write!(f, "cannot switch while {operation} is in progress")
+            }
+            Error::BranchInUse { worktree } => write!(
+                f,
+                "the branch is used by the worktree at {}",
+                worktree.display()
+            ),
+            Error::HeadNotUpdated { .. } => f.write_str(
+                "the index and the worktree were checked out, but HEAD could not be updated",
+            ),
             Error::Interrupted => f.write_str("interrupted"),
             Error::Write {
                 failed,
@@ -203,7 +282,8 @@ impl std::error::Error for Error {
             | Error::Index(err)
             | Error::Objects(err)
             | Error::Status(err)
-            | Error::Attributes(err) => Some(err.as_ref()),
+            | Error::Attributes(err)
+            | Error::HeadNotUpdated { source: err, .. } => Some(err.as_ref()),
             Error::Worktree(err) => Some(err),
             _ => None,
         }

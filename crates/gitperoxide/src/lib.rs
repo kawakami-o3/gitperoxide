@@ -26,3 +26,4 @@ pub use reqwest;
 pub mod checkout;
 pub mod pull;
 pub mod push;
+mod reflog;
