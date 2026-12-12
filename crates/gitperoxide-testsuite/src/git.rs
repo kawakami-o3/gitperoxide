@@ -40,6 +40,7 @@ const REMOVED_VARS: &[&str] = &[
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_NAMESPACE",
+    "GIT_ATTR_SOURCE",
     "GIT_SSH_COMMAND",
     "GIT_ASKPASS",
     "SSH_ASKPASS",
@@ -59,8 +60,12 @@ pub fn isolate(cmd: &mut Command) {
         cmd.env_remove(var);
     }
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    // The global attributes file is `$XDG_CONFIG_HOME/git/attributes` unless configured.
+    let no_config_home = std::env::temp_dir().join("gitperoxide-testsuite-no-config-home");
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", null)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("XDG_CONFIG_HOME", no_config_home)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .env("GIT_AUTHOR_NAME", NAME)

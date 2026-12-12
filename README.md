@@ -27,13 +27,33 @@ To use another rustls crypto provider (such as ring), enable none of these. Inst
 reqwest 0.13 with its `rustls-no-provider` feature and install the provider with
 `install_default()` before pushing.
 
-## Configuration read on Windows
+## Conversions on checkout
 
+Checkout writes files with the line-ending and `ident` conversions of git (`text`, `eol`,
+`crlf`, `core.autocrlf`, `core.eol`), and never runs an external program. Files to which a
+filter driver of the configuration applies, `working-tree-encoding`, and a few settings and
+attribute files that git reads in another way than gix are refused with `Error::Unsupported`
+before anything is changed; the documentation of the `checkout` module lists them. So is a
+repository that gix does not fully trust, such as one owned by another user that
+`safe.directory` does not list, also for checkouts without conversions; a caller that opens a
+repository with full trust whatever its owner bypasses that refusal.
+
+The conversion settings come from the configuration that the repository was opened with.
 Repositories opened with gix's default options read the system-wide git configuration. On
 Windows, gix finds it by asking the installed git, so on a machine with Git for Windows it reads
-that installation's `etc/gitconfig`, which may set `core.autocrlf=true`; on a machine without
-git it reads none. Checkout refuses with `Error::Unsupported` to write files that line-ending
-conversion would change, so with that setting many checkouts on Windows are refused.
+that installation's `etc/gitconfig`, which may set `core.autocrlf=true`; checkout then converts
+line endings as git does. On a machine without git it reads none. Where Git LFS is installed,
+that configuration may define the `filter.lfs` driver, and checkouts of repositories whose
+`.gitattributes` apply `filter=lfs` to the files they write are refused. Without a `filter.lfs`
+driver, LFS pointer files are written as they are, as git does. Repositories opened with
+isolated options read neither the system nor the global configuration, nor includes and
+configuration from the environment.
+
+System and global attribute files are accepted as long as they assign only attributes that do
+not change what is written, such as `diff=astextplain`, which is what the `etc/gitattributes`
+that Git for Windows installs is expected to hold; the test
+`configuration_of_git_for_windows_is_accepted` checks it on Windows. On Windows, that file is
+checked only where gix reads it: not with isolated options, nor with `GIT_ATTR_NOSYSTEM` set.
 
 ## Acknowledgements
 

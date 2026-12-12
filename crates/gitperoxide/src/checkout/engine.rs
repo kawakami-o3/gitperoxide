@@ -14,6 +14,7 @@ use gix::Progress;
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::index::entry::{Flags, Mode as EntryMode, Stat};
 
+use super::convert::{self, Converter};
 use super::decision::{self, Current, Decision, Tree, Worktree};
 use super::{Error, LocalChange, LocalChangeKind, Mode, Outcome, PathError};
 
@@ -98,10 +99,14 @@ pub(crate) fn update(
     let key = |path: &BStr| fs_key(path, fs.ignore_case, fs.precompose_unicode);
     check_same_names(entry_paths(&target), "the target tree", key)?;
     check_file_directory_changes([&target, &index, head])?;
-    check_attribute_files(workdir, [&target, &index, head])?;
+    check_attribute_files(repo, workdir, [&target, &index])?;
+    check_attribute_links(workdir, [&target, &index, head])?;
 
-    let status = worktree_status(repo, &index, should_interrupt)?;
-    let plan = Plan::new(
+    // Filter drivers are never run: not by gix-status, nor to write files.
+    let drivers = convert::defined_drivers(&repo.config_snapshot());
+    let quiet = convert::without_drivers(repo)?;
+    let status = worktree_status(&quiet, &index, fs.symlink, &drivers, should_interrupt)?;
+    let mut plan = Plan::new(
         &Paths::new(head, &index, &target),
         mode,
         workdir,
@@ -115,8 +120,11 @@ pub(crate) fn update(
         key,
     )?;
     check_written_symlinks(&plan, fs.symlink)?;
-    check_conversions(repo, &plan, fs.symlink)?;
+    let mut converter = check_conversions(&quiet, workdir, &plan, fs.symlink, &drivers)?;
     check_path_lengths(repo, workdir, &plan)?;
+    if changes_attributes(&plan, &index) {
+        smudge_kept_entries(&mut plan, &status, &index);
+    }
 
     if should_interrupt.load(Ordering::Relaxed) {
         return Err(Error::Interrupted);
@@ -141,7 +149,8 @@ pub(crate) fn update(
             });
         }
     }
-    let (written, failed) = write_files(repo, workdir, &plan, fs.symlink, &mut files);
+    let (written, failed) =
+        write_files(repo, &mut converter, workdir, &plan, fs.symlink, &mut files);
     outcome.files_written = written.len();
     if !failed.is_empty() {
         // Dropping the lock leaves the index as it was.
@@ -276,6 +285,17 @@ struct Plan {
     /// The index after the checkout. Entries of written files get their file metadata once they
     /// are written.
     result: gix::index::State,
+    /// With Force, files that the index has as the target tree has them and that are unchanged
+    /// but were touched: their metadata differs from the index, and they are not racy. git
+    /// writes them again, and gitperoxide leaves them only where they have what git would write.
+    touched: Vec<Touched>,
+}
+
+/// A file of [`Plan::touched`].
+struct Touched {
+    path: BString,
+    id: gix::ObjectId,
+    mode: EntryMode,
 }
 
 /// What a path of the index or of `HEAD` was found to be in the worktree: a [`Worktree`] state,
@@ -306,6 +326,7 @@ impl Plan {
         let mut directories: BTreeSet<&BStr> = BTreeSet::new();
         let mut listings: HashMap<&BStr, Listing> = HashMap::new();
         let mut new_paths = Vec::new();
+        let mut touched = Vec::new();
         for &path in &paths.all {
             let current = paths.current(path);
             let head = paths.head.get(path).copied();
@@ -324,7 +345,20 @@ impl Plan {
                     Found::State(at_path(probe(workdir, path)?, Worktree::Modified))
                 }
                 Some(_) => match status.get(path) {
-                    None | Some(Seen::Fresh(_)) => Found::State(Worktree::Unchanged),
+                    None => Found::State(Worktree::Unchanged),
+                    Some(Seen::Fresh(fresh)) => {
+                        let same_as_target = current.is_some_and(|current| current.holds(target));
+                        let (state, is_touched) = classify_fresh(fresh, mode, same_as_target);
+                        if is_touched {
+                            let entry = paths.index[path].expect("a stage 0 entry");
+                            touched.push(Touched {
+                                path: path.to_owned(),
+                                id: entry.id,
+                                mode: entry.mode,
+                            });
+                        }
+                        Found::State(state)
+                    }
                     Some(Seen::Modified { .. } | Seen::IntentToAdd) => {
                         Found::State(Worktree::Modified)
                     }
@@ -525,6 +559,10 @@ impl Plan {
             return Err(Error::LocalChanges(changes));
         }
 
+        let decisions_kept: HashMap<BString, Decision> = decisions
+            .iter()
+            .map(|(path, (decision, _))| ((*path).to_owned(), *decision))
+            .collect();
         let mut result = gix::index::State::new(index.object_hash());
         let mut removals = Vec::new();
         let mut writes = Vec::new();
@@ -584,11 +622,19 @@ impl Plan {
             }
         }
         result.sort_entries();
+        // Only files that stay as they are need checking.
+        touched.retain(|touched: &Touched| {
+            matches!(
+                decisions_kept.get(touched.path.as_bstr()),
+                Some(Decision::Keep)
+            )
+        });
         Ok(Plan {
             removals,
             replacements,
             writes,
             result,
+            touched,
         })
     }
 }
@@ -910,20 +956,122 @@ impl<'a> RefusalOrder<'a> {
     }
 }
 
+/// How a file that gix-status found unchanged ([`Seen::Fresh`]) counts for the decision of its
+/// path, and whether it is a touched file ([`Plan::touched`]) to check once the conversions of
+/// the checkout are known. `same_as_target` tells whether the target tree has the path as the
+/// index has it.
+///
+/// - With [`Mode::Force`] and the path the same in the target tree: unchanged, as git compares
+///   the content of a racy file and keeps it, and writes a file whose metadata changed again;
+///   gitperoxide keeps such a touched file only if git would write the same bytes.
+/// - Otherwise: unchanged if the file can be made again from its blob, changed if not.
+fn classify_fresh(fresh: &Fresh, mode: Mode, same_as_target: bool) -> (Worktree, bool) {
+    if mode == Mode::Force && same_as_target {
+        (Worktree::Unchanged, !fresh.racy)
+    } else if fresh.reproducible {
+        (Worktree::Unchanged, false)
+    } else {
+        (Worktree::Modified, false)
+    }
+}
+
 /// The file metadata of a kept entry: refreshed if the file is unchanged but the metadata is
 /// outdated, and with the size set to zero ("smudged", as git does) if the file was changed in
 /// a way the metadata does not show, so that `git status` keeps showing the change after the new
 /// index is written. Entries marked assume-unchanged keep outdated metadata, as with git, but
 /// are smudged all the same: git smudges them too, and without it a later checkout would not
 /// see the change once the mark is cleared.
+///
+/// A file that is unchanged only once converted, such as one whose line endings were changed,
+/// keeps its outdated metadata, so that `git status`, which compares the metadata first, keeps
+/// showing it as git does. A racy file that cannot be made again from its blob, such as one to
+/// which a filter driver applies, is smudged: gix-status compared it without the conversion that
+/// makes it so, which git applies. Where the checkout changes `.gitattributes`, kept entries may
+/// be smudged on top of this ([`smudge_kept_entries`]).
 fn kept_stat(entry: &gix::index::Entry, seen: Option<&Seen>) -> Stat {
     match seen {
         Some(Seen::Modified { smudge: true }) => Stat {
             size: 0,
             ..entry.stat
         },
-        Some(Seen::Fresh(stat)) if !entry.flags.contains(Flags::ASSUME_VALID) => *stat,
+        // gix-status compared the file without what makes it not reproducible (a filter
+        // driver, `working-tree-encoding`, an expanded `$Id$`), which git applies when it
+        // compares a racy entry and smudges it if the file differs. Without the size, `git
+        // status` compares the content once the entry is no longer racy.
+        Some(Seen::Fresh(fresh)) if fresh.racy && !fresh.reproducible => Stat {
+            size: 0,
+            ..entry.stat
+        },
+        Some(Seen::Fresh(fresh))
+            if fresh.reproducible && !entry.flags.contains(Flags::ASSUME_VALID) =>
+        {
+            fresh.stat
+        }
         _ => entry.stat,
+    }
+}
+
+/// Whether the checkout writes, removes or replaces a `.gitattributes`, which may change how the
+/// files it keeps are converted: the index after the checkout has other `.gitattributes`
+/// entries (path and id) than the current index, or one is among the files removed, written or
+/// cleared out of the way, or in a directory that is replaced.
+fn changes_attributes(plan: &Plan, index: &gix::index::State) -> bool {
+    let is_attributes = |path: &BStr| split_parent(path).1 == ".gitattributes";
+    let entries = |state: &gix::index::State| -> BTreeSet<(BString, gix::ObjectId)> {
+        state
+            .entries()
+            .iter()
+            .filter(|entry| is_attributes(entry.path(state)))
+            .map(|entry| (entry.path(state).to_owned(), entry.id))
+            .collect()
+    };
+    entries(index) != entries(&plan.result)
+        || plan
+            .removals
+            .iter()
+            .any(|removal| is_attributes(removal.path.as_bstr()))
+        || plan.writes.iter().any(|write| {
+            is_attributes(write.path.as_bstr())
+                || write
+                    .clear
+                    .as_ref()
+                    .is_some_and(|clear| is_attributes(clear.as_bstr()))
+        })
+        || plan.replacements.iter().any(|listing| {
+            listing
+                .items
+                .iter()
+                .any(|item| is_attributes(item.path.as_bstr()))
+        })
+}
+
+/// Smudge the kept entries of files that a change of `.gitattributes` may have changed: those
+/// that gix-status found unchanged with outdated metadata, and those that are racy (record a
+/// modification time in or after the second the index was written). gix-status compared them
+/// with the attributes from before the checkout; git compares racy entries with the new
+/// attributes when it writes the index, and leaves the metadata of the others. Smudging makes
+/// `git status` compare their content, so that no change is hidden. Entries of files that are
+/// missing, and of submodules, are left.
+fn smudge_kept_entries(
+    plan: &mut Plan,
+    status: &HashMap<BString, Seen>,
+    index: &gix::index::State,
+) {
+    let written: HashSet<BString> = plan.writes.iter().map(|write| write.path.clone()).collect();
+    let timestamp = index.timestamp().unix_seconds();
+    for (entry, path) in plan.result.entries_mut_with_paths() {
+        if written.contains(path) || entry.mode == EntryMode::COMMIT {
+            continue;
+        }
+        let racy = i64::from(entry.stat.mtime.secs) >= timestamp;
+        let smudge = match status.get(path) {
+            Some(Seen::Fresh(_)) => true,
+            None | Some(Seen::Modified { .. }) => racy,
+            _ => false,
+        };
+        if smudge {
+            entry.stat.size = 0;
+        }
     }
 }
 
@@ -941,12 +1089,23 @@ fn unsupported_reason(path: &BStr, reason: decision::Unsupported) -> String {
             "'{path}' is added with intent-to-add, and the target tree has it as an empty file"
         ),
         U::Unmerged => format!("the unmerged path '{path}'"),
+        U::TouchedAndConvertedOtherwise => format!(
+            "'{path}', which is unchanged but was touched, so that git writes it again, has other \
+             bytes than git would write"
+        ),
     }
 }
 
-/// Refuse repository configuration that the checkout does not handle.
+/// Refuse repository configuration that the checkout does not handle: a repository that gix
+/// does not fully trust, conversion settings and system or global attribute files that git reads
+/// in another way than gix, and states of the repository that are not supported.
 fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
+    convert::check_trust(repo)?;
     let config = repo.config_snapshot();
+    convert::check_conversion_settings(&config)?;
+    convert::check_attribute_tree(&config)?;
+    convert::check_attribute_source_variable(std::env::var_os("GIT_ATTR_SOURCE").as_deref())?;
+    convert::check_global_attribute_files(repo)?;
     if config.string("extensions.compatObjectFormat").is_some() {
         return Err(Error::Unsupported(
             "repositories with extensions.compatObjectFormat".into(),
@@ -1130,10 +1289,86 @@ fn is_plain_link_name(path: &BStr) -> bool {
     !name.starts_with(b".") && !name.contains(&b'~') && name.is_ascii()
 }
 
+/// Refuse `.gitattributes` files that git reads in another way than gix
+/// ([`convert::content_problem`]): the blobs of `states` (the target tree and the index), and the
+/// files in the worktree, in the root and in each parent directory of a path of `states`, whether
+/// the index has a `.gitattributes` there or not. They decide how the files to write are
+/// converted, and whether files are changed.
+fn check_attribute_files(
+    repo: &gix::Repository,
+    workdir: &Path,
+    states: [&gix::index::State; 2],
+) -> Result<(), Error> {
+    let mut blobs: BTreeMap<&BStr, BTreeSet<gix::ObjectId>> = BTreeMap::new();
+    let mut dirs: BTreeSet<&BStr> = BTreeSet::new();
+    dirs.insert("".into());
+    for state in states {
+        for entry in state.entries() {
+            let path = entry.path(state);
+            dirs.extend(
+                path_and_parents(path)
+                    .filter(|(_, is_dir)| *is_dir)
+                    .map(|(dir, _)| dir),
+            );
+            let regular = matches!(entry.mode, EntryMode::FILE | EntryMode::FILE_EXECUTABLE);
+            if regular && split_parent(path).1 == ".gitattributes" {
+                blobs.entry(path).or_default().insert(entry.id);
+            }
+        }
+    }
+    let refuse = |what: String, problem: &str| Error::Unsupported(format!("{what} {problem}"));
+    for (path, ids) in blobs {
+        for id in ids {
+            let header = repo.find_header(id).map_err(Error::boxed(Error::Objects))?;
+            let problem = match convert::size_problem(header.size()) {
+                Some(problem) => Some(problem),
+                None => convert::content_problem(
+                    &repo
+                        .find_blob(id)
+                        .map_err(Error::boxed(Error::Objects))?
+                        .data,
+                ),
+            };
+            if let Some(problem) = problem {
+                return Err(refuse(format!("the blob of '{path}'"), problem));
+            }
+        }
+    }
+    for dir in dirs {
+        let name = attributes_path(dir);
+        let file = worktree_path(workdir, name.as_bstr())?;
+        let metadata = match std::fs::symlink_metadata(&file) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => continue,
+            Err(err) if is_absent(&err) => continue,
+            Err(err) => return Err(Error::Worktree(err)),
+        };
+        let problem = match convert::size_problem(metadata.len()) {
+            Some(problem) => Some(problem),
+            None => convert::content_problem(&std::fs::read(&file).map_err(Error::Worktree)?),
+        };
+        if let Some(problem) = problem {
+            return Err(refuse(format!("'{name}' in the worktree"), problem));
+        }
+    }
+    Ok(())
+}
+
+/// The path of the `.gitattributes` in the directory `dir` (the root if empty).
+fn attributes_path(dir: &BStr) -> BString {
+    if dir.is_empty() {
+        BString::from(".gitattributes")
+    } else {
+        let mut name = BString::from(dir);
+        name.extend_from_slice(b"/.gitattributes");
+        name
+    }
+}
+
 /// Refuse a `.gitattributes` in the worktree that is a symbolic link, in the root or in a parent
 /// directory of a path of `states`. gix reads attributes through it, git does not, so the two
 /// would differ on whether a file is converted or changed.
-fn check_attribute_files(workdir: &Path, states: [&gix::index::State; 3]) -> Result<(), Error> {
+fn check_attribute_links(workdir: &Path, states: [&gix::index::State; 3]) -> Result<(), Error> {
     let mut dirs: BTreeSet<&BStr> = BTreeSet::new();
     dirs.insert("".into());
     for state in states {
@@ -1146,13 +1381,7 @@ fn check_attribute_files(workdir: &Path, states: [&gix::index::State; 3]) -> Res
         }
     }
     for dir in dirs {
-        let name = if dir.is_empty() {
-            BString::from(".gitattributes")
-        } else {
-            let mut name = BString::from(dir);
-            name.extend_from_slice(b"/.gitattributes");
-            name
-        };
+        let name = attributes_path(dir);
         match std::fs::symlink_metadata(worktree_path(workdir, name.as_bstr())?) {
             Ok(metadata) if metadata.is_symlink() => {
                 return Err(Error::Unsupported(format!(
@@ -1348,8 +1577,9 @@ fn path_and_parents(path: &BStr) -> impl Iterator<Item = (&BStr, bool)> {
 
 /// What gix-status found for an entry of the index.
 enum Seen {
-    /// The file is unchanged, but its recorded metadata is outdated.
-    Fresh(Stat),
+    /// The file is unchanged as gix-status compares it (after converting it as git would to
+    /// store it), but its recorded metadata is outdated, or the entry is racy.
+    Fresh(Fresh),
     /// The file was changed. With `smudge`, the recorded metadata matches the file, and the
     /// entry is racily clean.
     Modified { smudge: bool },
@@ -1364,13 +1594,34 @@ enum Seen {
     Other,
 }
 
-/// Compare the index with the worktree. Entries without changes are left out.
+/// A file of [`Seen::Fresh`].
+struct Fresh {
+    /// The metadata of the file.
+    stat: Stat,
+    /// The metadata matches what the index records, as gix compares it: the entry is racy, which
+    /// is why its content was compared.
+    racy: bool,
+    /// The file has the bytes of the blob, or of the blob converted for the worktree with the
+    /// attributes gix-status used, so that the blob can make it again. Converting both to what
+    /// git stores is not enough: a file whose line endings were swapped at the same size is
+    /// unchanged that way, and could not be made again. Files to which a filter driver,
+    /// `working-tree-encoding` or `ident` for a blob with `$Id:` applies are never reproducible,
+    /// as gitperoxide does not convert them as git does. Symbolic links that `core.symlinks`
+    /// keeps links are.
+    reproducible: bool,
+}
+
+/// Compare the index with the worktree. Entries without changes are left out. `repo` must have
+/// no filter drivers ([`convert::without_drivers`]), `symlinks` is `core.symlinks` and
+/// `drivers` are the names of the drivers of the configuration.
 ///
 /// gix-status skips entries marked assume-unchanged, so it looks at a copy of the index without
 /// that mark.
 fn worktree_status(
     repo: &gix::Repository,
     index: &gix::index::State,
+    symlinks: bool,
+    drivers: &HashSet<BString>,
     should_interrupt: &AtomicBool,
 ) -> Result<HashMap<BString, Seen>, Error> {
     use gix::status::plumbing::index_as_worktree::{Change, EntryStatus, traits::FastEq};
@@ -1396,16 +1647,70 @@ fn worktree_status(
         return Err(Error::Interrupted);
     }
 
+    let workdir = repo.workdir().ok_or(Error::NoWorktree)?;
+    let stat_options = repo.stat_options().map_err(Error::boxed(Error::Status))?;
+    // With the attributes gix-status used: the worktree's `.gitattributes` first.
+    let mut converter: Option<Converter<'_>> = None;
     let mut seen = HashMap::new();
     for record in recorder.records {
         let Entry::Modification {
-            rela_path, status, ..
+            entry,
+            rela_path,
+            status,
+            ..
         } = record
         else {
             continue;
         };
         let state = match status {
-            EntryStatus::NeedsUpdate(stat) => Seen::Fresh(stat),
+            EntryStatus::NeedsUpdate(stat) => {
+                let racy = stat.matches(&entry.stat, stat_options);
+                let file = worktree_path(workdir, rela_path)?;
+                let metadata = std::fs::symlink_metadata(&file).map_err(Error::Worktree)?;
+                // A symbolic link is compared by its target, also with `core.symlinks=false`.
+                let link_as_file = entry.mode == EntryMode::SYMLINK && !symlinks;
+                let reproducible = if entry.mode.is_submodule()
+                    || (entry.mode == EntryMode::SYMLINK && !link_as_file)
+                    || (link_as_file && metadata.is_symlink())
+                {
+                    true
+                } else if !metadata.is_file() {
+                    false
+                } else {
+                    let converter = match &mut converter {
+                        Some(converter) => converter,
+                        None => converter.insert(Converter::new(
+                            repo,
+                            index,
+                            gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+                        )?),
+                    };
+                    let blob = repo
+                        .find_blob(entry.id)
+                        .map_err(Error::boxed(Error::Objects))?;
+                    let expected = if link_as_file {
+                        Some(blob.data.clone())
+                    } else {
+                        let has_id = || Ok(blob.data.find(b"$Id:").is_some());
+                        match converter.refusal(rela_path, drivers, has_id)? {
+                            Some(_) => None,
+                            None => Some(converter.convert_to_worktree(&blob.data, rela_path)?.0),
+                        }
+                    };
+                    match expected {
+                        None => false,
+                        Some(expected) => {
+                            let data = std::fs::read(&file).map_err(Error::Worktree)?;
+                            data == blob.data || data == expected
+                        }
+                    }
+                };
+                Seen::Fresh(Fresh {
+                    stat,
+                    racy,
+                    reproducible,
+                })
+            }
             EntryStatus::Change(Change::Removed) => Seen::Removed,
             EntryStatus::Change(Change::Modification {
                 set_entry_stat_size_zero,
@@ -1725,131 +2030,182 @@ fn upper_key(name: &BStr, precompose_unicode: bool) -> BString {
     }
 }
 
-/// Refuse writes that would convert the content of a file.
+/// Check how the files of the checkout are converted, and return the converter that writes them.
 ///
 /// Attributes come from the index after the checkout, as git reads them from the index it checks
 /// out, and from `.gitattributes` files in the worktree where that index has none, as git also
-/// reads those. The worktree still has the `.gitattributes` files that the checkout removes,
-/// which git no longer sees when it writes, so removing one is refused.
+/// reads those. `repo` must have no filter drivers ([`convert::without_drivers`]), and `drivers`
+/// are the names of the drivers of its configuration. Refused before anything is changed:
 ///
-/// The regular and executable files written are checked. Symbolic links are never converted:
-/// with `symlinks` (`core.symlinks`), they are not checked. Without it, git writes them as
-/// regular files without conversion, but compares those files with the index after converting
-/// them, as gix-status does; every symbolic link of the index after the checkout is checked
-/// then, so that none of them is converted when compared.
-fn check_conversions(repo: &gix::Repository, plan: &Plan, symlinks: bool) -> Result<(), Error> {
-    use gix::filter::plumbing::pipeline::convert::ToWorktreeOutcome;
+/// - a regular or executable file to write to which a defined filter driver,
+///   `working-tree-encoding`, or `ident` with a value or for a blob with `$Id:` in it applies:
+///   gitperoxide does not convert these as git does.
+/// - a `.gitattributes` that the checkout removes from the worktree, where a file is written in
+///   its directory or below: git removes it before writing, gix would still read it.
+/// - a path of the index after the checkout, or a file to remove, whose name a filesystem may
+///   store as `.gitattributes`, and a written file in a directory that a filesystem may store as
+///   one with a `.gitattributes` under another name.
+/// - without `symlinks` (`core.symlinks`), a symbolic link of the index after the checkout to
+///   which a conversion applies: git writes it as a regular file without conversion, but
+///   compares it after converting it, as gix-status does.
+/// - with Force, a touched file ([`Plan::touched`]) whose bytes differ from what git writes
+///   again, or to which one of the conversions above applies.
+fn check_conversions<'repo>(
+    repo: &'repo gix::Repository,
+    workdir: &Path,
+    plan: &Plan,
+    symlinks: bool,
+    drivers: &HashSet<BString>,
+) -> Result<Converter<'repo>, Error> {
     use gix::worktree::stack::state::attributes::Source;
 
     let result = &plan.result;
-    let mut checked: Vec<(&BStr, gix::ObjectId, EntryMode)> = plan
+    let written: Vec<&Write> = plan
         .writes
         .iter()
         .filter(|write| write.mode != EntryMode::SYMLINK && write.mode != EntryMode::COMMIT)
-        .map(|write| (write.path.as_bstr(), write.id, write.mode))
         .collect();
-    if !symlinks {
-        checked.extend(
-            result
-                .entries()
-                .iter()
-                .filter(|entry| entry.mode == EntryMode::SYMLINK)
-                .map(|entry| (entry.path(result), entry.id, entry.mode)),
-        );
-    }
-    if checked.is_empty() {
-        return Ok(());
-    }
+    let links: Vec<(&BStr, gix::ObjectId)> = if symlinks {
+        Vec::new()
+    } else {
+        result
+            .entries()
+            .iter()
+            .filter(|entry| entry.mode == EntryMode::SYMLINK)
+            .map(|entry| (entry.path(result), entry.id))
+            .collect()
+    };
+    // The files whose attributes matter.
+    let checked: Vec<&BStr> = written
+        .iter()
+        .map(|write| write.path.as_bstr())
+        .chain(links.iter().map(|(path, _)| *path))
+        .chain(plan.touched.iter().map(|touched| touched.path.as_bstr()))
+        .collect();
     // A filesystem that ignores case reads a tracked `.GITATTRIBUTES` as `.gitattributes`, so
     // the worktree may give its content before the checkout; such names are refused, whatever
     // `core.ignoreCase` says.
     let file_name = |path: &BStr| path.rsplit_str("/").next().unwrap_or_default().to_owned();
-    let paths =
-        || entry_paths(result).chain(plan.removals.iter().map(|removal| removal.path.as_bstr()));
-    if let Some(path) = paths().find(|path| {
-        let name = file_name(path);
-        name != b".gitattributes".as_slice() && may_be_gitattributes(name.as_bstr())
-    }) {
-        return Err(Error::Unsupported(format!(
-            "'{path}', which a filesystem may store as .gitattributes"
-        )));
-    }
-    // For the same reason, a written file must not be in a directory that a filesystem may store
-    // as one that holds a tracked `.gitattributes` under another name, whatever `core.ignoreCase`
-    // and `core.precomposeUnicode` say. Names with characters other than ASCII are assumed to
-    // match, as filesystems fold their case and composition in different ways.
-    let attribute_dirs: Vec<&BStr> = paths()
-        .filter(|path| file_name(path) == b".gitattributes".as_slice())
-        .map(|path| path[..path.len() - b".gitattributes".len()].as_bstr())
-        .map(|dir| dir.strip_suffix(b"/").unwrap_or(dir).as_bstr())
-        .collect();
-    for (path, ..) in &checked {
-        let dirs = path_and_parents(path)
-            .filter(|(_, is_dir)| *is_dir)
-            .map(|(dir, _)| dir);
-        for dir in dirs {
-            if let Some(attribute_dir) = attribute_dirs
-                .iter()
-                .find(|attribute_dir| **attribute_dir != dir && may_be_same_dir(attribute_dir, dir))
-            {
-                return Err(Error::Unsupported(format!(
-                    "'{path}' is in a directory that a filesystem may store as '{attribute_dir}', \
-                     which has a .gitattributes file"
-                )));
-            }
-        }
-    }
-    if let Some(Removal { path, .. }) = plan
-        .removals
-        .iter()
-        .find(|removal| file_name(removal.path.as_bstr()) == b".gitattributes".as_slice())
-    {
-        return Err(Error::Unsupported(format!(
-            "removing '{path}' while writing files"
-        )));
-    }
-    let mut attributes = repo
-        .attributes_only(result, Source::IdMappingThenWorktree)
-        .map_err(Error::boxed(Error::Attributes))?;
-    let mut matches =
-        attributes.selected_attribute_matches(["filter", "ident", "working-tree-encoding"]);
-    let mut pipeline = gix::filter::Pipeline::new(
-        repo,
-        repo.attributes_only(result, Source::IdMappingThenWorktree)
-            .map_err(Error::boxed(Error::Attributes))?
-            .detach(),
-    )
-    .map_err(Error::boxed(Error::Attributes))?;
-
-    for (path, id, mode) in &checked {
-        matches.reset();
-        attributes
-            .at_entry(*path, Some(*mode))
-            .map_err(Error::boxed(Error::Attributes))?
-            .matching_attributes(&mut matches);
-        for found in matches.iter_selected() {
-            if matches!(
-                found.assignment.state,
-                gix::attrs::StateRef::Set | gix::attrs::StateRef::Value(_)
-            ) {
-                return Err(Error::Unsupported(format!(
-                    "the '{}' attribute of '{path}'",
-                    found.assignment.name.as_str()
-                )));
-            }
-        }
-
-        let blob = repo.find_blob(*id).map_err(Error::boxed(Error::Objects))?;
-        let converted = pipeline
-            .convert_to_worktree(&blob.data, path, Default::default())
-            .map_err(Error::boxed(Error::Attributes))?;
-        if !matches!(converted, ToWorktreeOutcome::Unchanged(_)) {
+    if !checked.is_empty() {
+        let paths = || {
+            entry_paths(result).chain(plan.removals.iter().map(|removal| removal.path.as_bstr()))
+        };
+        if let Some(path) = paths().find(|path| {
+            let name = file_name(path);
+            name != b".gitattributes".as_slice() && may_be_gitattributes(name.as_bstr())
+        }) {
             return Err(Error::Unsupported(format!(
-                "'{path}' would be converted when written to the worktree"
+                "'{path}', which a filesystem may store as .gitattributes"
+            )));
+        }
+        // For the same reason, a written file must not be in a directory that a filesystem may
+        // store as one that holds a tracked `.gitattributes` under another name, whatever
+        // `core.ignoreCase` and `core.precomposeUnicode` say. Names with characters other than
+        // ASCII are assumed to match, as filesystems fold their case and composition in
+        // different ways.
+        let attribute_dirs: Vec<&BStr> = paths()
+            .filter(|path| file_name(path) == b".gitattributes".as_slice())
+            .map(attributes_dir)
+            .collect();
+        for path in &checked {
+            let dirs = path_and_parents(path)
+                .filter(|(_, is_dir)| *is_dir)
+                .map(|(dir, _)| dir);
+            for dir in dirs {
+                if let Some(attribute_dir) = attribute_dirs.iter().find(|attribute_dir| {
+                    **attribute_dir != dir && may_be_same_dir(attribute_dir, dir)
+                }) {
+                    return Err(Error::Unsupported(format!(
+                        "'{path}' is in a directory that a filesystem may store as \
+                         '{attribute_dir}', which has a .gitattributes file"
+                    )));
+                }
+            }
+        }
+    }
+    // A `.gitattributes` removed from the worktree applies to the files below its directory
+    // until it is gone.
+    for removal in &plan.removals {
+        if file_name(removal.path.as_bstr()) != b".gitattributes".as_slice() {
+            continue;
+        }
+        let dir = attributes_dir(removal.path.as_bstr());
+        if let Some(path) = checked.iter().find(|path| is_below(path, dir)) {
+            return Err(Error::Unsupported(format!(
+                "removing '{}' while writing '{path}', to which it applies until it is removed",
+                removal.path
             )));
         }
     }
-    Ok(())
+
+    let mut converter = Converter::new(repo, result, Source::IdMappingThenWorktree)?;
+    let find_blob = |id: gix::ObjectId| repo.find_blob(id).map_err(Error::boxed(Error::Objects));
+    for write in &written {
+        let path = write.path.as_bstr();
+        // The blob is read here only to find `$Id:` in what `ident` applies to.
+        let has_id = || Ok(find_blob(write.id)?.data.find(b"$Id:").is_some());
+        if let Some(refusal) = converter.refusal(path, drivers, has_id)? {
+            return Err(Error::Unsupported(refusal.describe(path)));
+        }
+    }
+    for (path, id) in &links {
+        let converted = converter.has_conversion_attributes(path)?
+            || converter
+                .convert_to_worktree(&find_blob(*id)?.data, path)?
+                .1;
+        if converted {
+            return Err(Error::Unsupported(format!(
+                "the symbolic link '{path}' with core.symlinks=false, which would be converted \
+                 when compared with the index"
+            )));
+        }
+    }
+    for Touched { path, id, mode } in &plan.touched {
+        let path = path.as_bstr();
+        let blob = find_blob(*id)?;
+        let expected = if *mode == EntryMode::SYMLINK {
+            if symlinks {
+                continue;
+            }
+            blob.data.clone()
+        } else {
+            let has_id = || Ok(blob.data.find(b"$Id:").is_some());
+            if let Some(refusal) = converter.refusal(path, drivers, has_id)? {
+                return Err(Error::Unsupported(format!(
+                    "{}, which is unchanged but was touched, so that git writes it again",
+                    refusal.describe(path)
+                )));
+            }
+            converter.convert_to_worktree(&blob.data, path)?.0
+        };
+        let file = worktree_path(workdir, path)?;
+        // A symbolic link was compared by its target, and is left as it is.
+        if std::fs::symlink_metadata(&file)
+            .map_err(Error::Worktree)?
+            .is_symlink()
+        {
+            continue;
+        }
+        let data = std::fs::read(&file).map_err(Error::Worktree)?;
+        if data != expected {
+            return Err(Error::Unsupported(unsupported_reason(
+                path,
+                decision::Unsupported::TouchedAndConvertedOtherwise,
+            )));
+        }
+    }
+    Ok(converter)
+}
+
+/// The directory of the `.gitattributes` at `path`, without a trailing `/`.
+fn attributes_dir(path: &BStr) -> &BStr {
+    let dir = &path[..path.len() - b".gitattributes".len()];
+    dir.strip_suffix(b"/").unwrap_or(dir).as_bstr()
+}
+
+/// Whether `path` is below the directory `dir` (the root if empty).
+fn is_below(path: &BStr, dir: &BStr) -> bool {
+    dir.is_empty() || (path.starts_with(dir) && path.get(dir.len()) == Some(&b'/'))
 }
 
 /// Remove the files of removed paths, and the directories of removed submodules if they are
@@ -1925,6 +2281,7 @@ fn remove_gitlink(workdir: &Path, path: &BStr) -> std::io::Result<()> {
 /// files that could not be written.
 fn write_files(
     repo: &gix::Repository,
+    converter: &mut Converter<'_>,
     workdir: &Path,
     plan: &Plan,
     symlinks: bool,
@@ -1938,7 +2295,15 @@ fn write_files(
         } else {
             repo.find_blob(write.id)
                 .map_err(std::io::Error::other)
-                .and_then(|blob| write_file(workdir, write, &blob.data, symlinks))
+                .and_then(|blob| {
+                    if write.mode == EntryMode::SYMLINK {
+                        return write_file(workdir, write, &blob.data, symlinks);
+                    }
+                    let (data, _) = converter
+                        .convert_to_worktree(&blob.data, write.path.as_bstr())
+                        .map_err(std::io::Error::other)?;
+                    write_file(workdir, write, &data, symlinks)
+                })
                 .map(Some)
         };
         match result {
@@ -1959,8 +2324,9 @@ fn write_files(
 /// Write `data` as the file of `write`: a regular file, created with the permissions git gives
 /// it (`0777` for an executable file, `0666` otherwise, both reduced by the umask), or, for a
 /// symbolic link with `symlinks` (`core.symlinks`), a link to `data`. Without `symlinks`, a
-/// symbolic link is written as a regular file with `data`, as git does. Content is never
-/// converted here; conversions are refused before.
+/// symbolic link is written as a regular file with `data`, as git does. `data` is what to write:
+/// the blob of a regular or executable file converted for the worktree, and the blob of a
+/// symbolic link as it is.
 ///
 /// Like git, whatever is at the path is removed first, and the file is created anew rather than
 /// changed in place, also when only the mode changes: other hard links to the file keep their
@@ -2476,6 +2842,90 @@ fn is_absent(err: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decision and the kept metadata for each kind of file that gix-status found unchanged
+    /// ([`Seen::Fresh`]): reproducible or not, racy or touched, in both modes, with the target
+    /// tree having the path as the index has it or not.
+    #[test]
+    fn files_found_unchanged_are_classified_and_kept() {
+        use gix::index::entry::Stat;
+
+        let recorded = Stat {
+            size: 4,
+            ..Default::default()
+        };
+        let fresh_stat = Stat {
+            size: 4,
+            ino: 9,
+            ..Default::default()
+        };
+        let mut state = gix::index::State::new(gix::hash::Kind::Sha1);
+        state.dangerously_push_entry(
+            recorded,
+            gix::ObjectId::null(gix::hash::Kind::Sha1),
+            Flags::empty(),
+            EntryMode::FILE,
+            "k".into(),
+        );
+        let entry = &state.entries()[0];
+        #[derive(Debug, PartialEq)]
+        enum Kept {
+            Refreshed,
+            Outdated,
+            Smudged,
+        }
+        // reproducible, racy, mode, same as target => state, touched, kept stat
+        #[rustfmt::skip]
+        let table = [
+            (true, false, Mode::Safe, true, Worktree::Unchanged, false, Kept::Refreshed),
+            (true, false, Mode::Safe, false, Worktree::Unchanged, false, Kept::Refreshed),
+            (true, true, Mode::Safe, true, Worktree::Unchanged, false, Kept::Refreshed),
+            (false, false, Mode::Safe, true, Worktree::Modified, false, Kept::Outdated),
+            (false, false, Mode::Safe, false, Worktree::Modified, false, Kept::Outdated),
+            // A racy file that a filter driver changes, as in
+            // `racy_files_that_a_clean_driver_changes_stay_shown_as_changed`.
+            (false, true, Mode::Safe, true, Worktree::Modified, false, Kept::Smudged),
+            (false, true, Mode::Safe, false, Worktree::Modified, false, Kept::Smudged),
+            (true, false, Mode::Force, true, Worktree::Unchanged, true, Kept::Refreshed),
+            (true, false, Mode::Force, false, Worktree::Unchanged, false, Kept::Refreshed),
+            (true, true, Mode::Force, true, Worktree::Unchanged, false, Kept::Refreshed),
+            (false, false, Mode::Force, true, Worktree::Unchanged, true, Kept::Outdated),
+            (false, false, Mode::Force, false, Worktree::Modified, false, Kept::Outdated),
+            (false, true, Mode::Force, true, Worktree::Unchanged, false, Kept::Smudged),
+            (false, true, Mode::Force, false, Worktree::Modified, false, Kept::Smudged),
+        ];
+        for (reproducible, racy, mode, same_as_target, state, touched, kept) in table {
+            let context =
+                format!("reproducible={reproducible} racy={racy} {mode:?} same={same_as_target}");
+            let fresh = Fresh {
+                stat: fresh_stat,
+                racy,
+                reproducible,
+            };
+            assert_eq!(
+                classify_fresh(&fresh, mode, same_as_target),
+                (state, touched),
+                "{context}"
+            );
+            let seen = Seen::Fresh(fresh);
+            let stat = kept_stat(entry, Some(&seen));
+            let actual = if stat == fresh_stat {
+                Kept::Refreshed
+            } else if stat == recorded {
+                Kept::Outdated
+            } else if stat
+                == (Stat {
+                    size: 0,
+                    ..recorded
+                })
+            {
+                Kept::Smudged
+            } else {
+                panic!("{context}: {stat:?}")
+            };
+            assert_eq!(actual, kept, "{context}");
+        }
+    }
 
     /// A parent directory that was replaced by a symbolic link after the checks is not followed:
     /// the file is not written, and the directory the link points to is unchanged.

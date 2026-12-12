@@ -21,8 +21,10 @@ use std::time::{Duration, SystemTime};
 
 use crate::git::{self, EntryKind, Format};
 
-/// The content of a file in a scenario. All contents differ in size, except [`Content::Bx`],
-/// which has the size of [`Content::A`].
+/// The content of a file in a scenario. The contents `A` to `D` differ in size, and [`Content::Bx`]
+/// has the size of [`Content::A`]. The contents with line endings and `$Id$`
+/// (`tasks/2026-12-06-design/checkout6-investigation.md`) and the `.gitattributes` contents are
+/// blobs as they are, without conversion; a checkout may write them converted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Content {
     /// `a\n`
@@ -47,6 +49,34 @@ pub enum Content {
     Gitmodules,
     /// For a gitlink: the commit S1, S2 or S3 (1 to 3) of the submodule's repository.
     Commit(u8),
+    /// `l1\nl2\n`
+    Lines,
+    /// `l1\r\nl2\r\n`: [`Content::Lines`] with CRLF.
+    LinesCrlf,
+    /// `l1\r\nl2\n`: mixed line endings.
+    LinesMixed,
+    /// `l1\nl2\r\n`: the other mixed line endings, of the size of [`Content::LinesMixed`].
+    LinesMixed2,
+    /// `a\r\n`: [`Content::A`] with CRLF.
+    ACrlf,
+    /// `$Id$\n`
+    Id,
+    /// `$Id: abc $\n`: an expanded `$Id$`.
+    IdExpanded,
+    /// `$Id: foo bar $\n`: an expanded `$Id$` with a space.
+    IdExpandedSpace,
+    /// `a\0\r\n`: binary content with CRLF.
+    Nul,
+    /// A `.gitattributes`: the lines of the token after `T:`, separated by `;`, with `,` for
+    /// spaces, as `T:*,text,eol=crlf;k,-text`.
+    Attributes(&'static str),
+    /// A `.gitattributes` with `* text eol=crlf` and then a comment line of this length in bytes,
+    /// without its line ending, which is CRLF if the flag is set: `W2047`, `W2048`, `W2048c`.
+    LongLine(usize, bool),
+    /// A `.gitattributes` with a NUL in a comment and then `* text eol=crlf`.
+    AttributesNul,
+    /// A `.gitattributes` with `* text eol=crlf` after a byte order mark.
+    AttributesBom,
 }
 
 impl Content {
@@ -63,10 +93,41 @@ impl Content {
             Content::OutsideFile => "../outside/f\n",
             Content::Gitmodules => "[submodule \"sub\"]\n\tpath = sub\n\turl = ../src\n",
             Content::Commit(_) => panic!("a gitlink has no content"),
+            Content::Lines => "l1\nl2\n",
+            Content::LinesCrlf => "l1\r\nl2\r\n",
+            Content::LinesMixed => "l1\r\nl2\n",
+            Content::LinesMixed2 => "l1\nl2\r\n",
+            Content::ACrlf => "a\r\n",
+            Content::Id => "$Id$\n",
+            Content::IdExpanded => "$Id: abc $\n",
+            Content::IdExpandedSpace => "$Id: foo bar $\n",
+            Content::Nul => "a\0\r\n",
+            Content::Attributes(lines) => {
+                let mut text = lines.replace(',', " ").replace(';', "\n");
+                text.push('\n');
+                leak(text)
+            }
+            Content::LongLine(len, crlf) => leak(format!(
+                "* text eol=crlf\n#{}{}",
+                "x".repeat(len - 1),
+                if crlf { "\r\n" } else { "\n" }
+            )),
+            Content::AttributesNul => "#x\0\n* text eol=crlf\n",
+            Content::AttributesBom => "\u{feff}* text eol=crlf\n",
         }
     }
 
-    fn parse(token: &str) -> Content {
+    fn parse(token: &'static str) -> Content {
+        if let Some(lines) = token.strip_prefix("T:") {
+            return Content::Attributes(lines);
+        }
+        if let Some(len) = token.strip_prefix('W') {
+            let (len, crlf) = match len.strip_suffix('c') {
+                Some(len) => (len, true),
+                None => (len, false),
+            };
+            return Content::LongLine(len.parse().expect("a line length"), crlf);
+        }
         match token {
             "A" => Content::A,
             "B" => Content::B,
@@ -77,9 +138,25 @@ impl Content {
             "O" => Content::Outside,
             "Of" => Content::OutsideFile,
             "GM" => Content::Gitmodules,
+            "L" => Content::Lines,
+            "Lc" => Content::LinesCrlf,
+            "Lm" => Content::LinesMixed,
+            "Lm2" => Content::LinesMixed2,
+            "Ac" => Content::ACrlf,
+            "Id" => Content::Id,
+            "Ide" => Content::IdExpanded,
+            "Ids" => Content::IdExpandedSpace,
+            "Nul" => Content::Nul,
+            "Tnul" => Content::AttributesNul,
+            "Tbom" => Content::AttributesBom,
             other => panic!("unknown content {other:?}"),
         }
     }
+}
+
+/// Keep `text` for the rest of the test run, for contents made from a token.
+fn leak(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
 }
 
 /// What kind of file an [`Item`] is.
@@ -111,7 +188,7 @@ impl Item {
     /// Parse a content token with an optional suffix: `*` for an executable file, `@` for a
     /// symbolic link, `%` for a regular file with the link's content. `G1`, `G2` and `G3` are
     /// gitlinks to the commits S1, S2 and S3 of the submodule's repository.
-    fn parse(token: &str) -> Option<Item> {
+    fn parse(token: &'static str) -> Option<Item> {
         if token == "-" {
             return None;
         }
@@ -197,15 +274,15 @@ struct PathSpec {
 }
 
 impl PathSpec {
-    /// Parse `"<path> <HEAD> <target> <index> <worktree>"`, where each state is an item or `-`
-    /// for absent. An item is a content (`A`, `B`, `C`, `D`, `Bx`, `E` for empty, `O` and `Of`
-    /// for paths outside the worktree), followed by `*` for an executable file, `@` for a
-    /// symbolic link to the content without its newline, or `%` for a regular file with that
-    /// link's content, or a gitlink `G1` to `G3` (not in the worktree). The index may also be
-    /// `ITA` (intent-to-add) and the worktree `DIR` (a directory with a file), `EMPTY` (a
-    /// directory, as git leaves it at a gitlink's path), `SUB1` to `SUB3` (a clone of the
-    /// submodule) or `GF1` (a clone with a `.git` file). `-` in the worktree of a path that `HEAD`
-    /// or the index has as a gitlink removes the empty directory git left there.
+    /// Parse `"<path> <HEAD> <target> <index> <worktree>"`, where each state is an item or `-` for
+    /// absent. An item is a content (`A`, `B`, `C`, `D`, `Bx`, `E` for empty, `O` and `Of` for
+    /// paths outside the worktree, and the tokens of [`Content::parse`]), followed by `*` for an
+    /// executable file, `@` for a symbolic link to the content without its newline, or `%` for a
+    /// regular file with that link's content, or a gitlink `G1` to `G3` (not in the worktree). The
+    /// index may also be `ITA` (intent-to-add) and the worktree `DIR` (a directory with a file),
+    /// `EMPTY` (a directory, as git leaves it at a gitlink's path), `SUB1` to `SUB3` (a clone of
+    /// the submodule) or `GF1` (a clone with a `.git` file). `-` in the worktree of a path that
+    /// `HEAD` or the index has as a gitlink removes the empty directory git left there.
     fn parse(spec: &'static str) -> PathSpec {
         let tokens: Vec<&'static str> = spec.split(' ').collect();
         let [path, head, target, index, worktree] = tokens[..] else {
@@ -283,6 +360,7 @@ pub struct Scenario {
     config: &'static [(&'static str, &'static str)],
     hook: Option<Hook>,
     refresh: bool,
+    settle: bool,
 }
 
 impl Scenario {
@@ -293,6 +371,7 @@ impl Scenario {
             config: &[],
             hook: None,
             refresh: true,
+            settle: false,
         }
     }
 
@@ -312,6 +391,7 @@ impl Scenario {
             config: &[],
             hook: None,
             refresh: true,
+            settle: false,
         }
     }
 
@@ -329,6 +409,14 @@ impl Scenario {
     /// Leave the index as the local changes left it, since the file metadata is the subject.
     fn without_refresh(mut self) -> Scenario {
         self.refresh = false;
+        self
+    }
+
+    /// Give the tracked files a modification time long ago and refresh the index before the hook
+    /// runs, so that no entry is racily clean by chance. Where a checkout changes the attributes,
+    /// whether git smudges a kept entry depends on it.
+    fn settled(mut self) -> Scenario {
+        self.settle = true;
         self
     }
 
@@ -382,6 +470,15 @@ impl Scenario {
                 others,
                 target,
             } => build_conflict(&mut repo, path, others, *target),
+        }
+        if self.settle {
+            for path in repo.git(&["ls-files"]).lines() {
+                let file = repo.path.join(path);
+                if std::fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.is_file()) {
+                    set_mtime(&file, past());
+                }
+            }
+            refresh(&repo);
         }
         if let Some(hook) = self.hook {
             hook(&repo);
@@ -794,8 +891,16 @@ fn build_paths(repo: &mut Repo, paths: &[PathSpec]) {
                 repo.remove_file(spec.path);
                 repo.clone_submodule_with_git_file(spec.path);
             }
+            // A regular file that the index and `HEAD` have as the worktree does stays as git
+            // wrote it, converted for the worktree. A scenario that needs other bytes there
+            // writes them in a hook.
             Present::Item(item) => {
-                if !repo.has(spec.path, item) {
+                let as_written = spec.head == Some(item)
+                    && spec.index == Staged::Item(item)
+                    && matches!(item.kind, Kind::File | Kind::Executable)
+                    && std::fs::symlink_metadata(repo.path.join(spec.path))
+                        .is_ok_and(|metadata| metadata.is_file());
+                if !as_written && !repo.has(spec.path, item) {
                     repo.write_item(spec.path, item);
                 }
             }
@@ -896,6 +1001,51 @@ fn edit_keeping_stat_with(repo: &Repo, trust_ctime: bool, racy: bool, before_edi
 /// Give `path` a newer modification time without changing its content.
 fn touch(repo: &Repo, path: &str) {
     set_mtime(&repo.path.join(path), future());
+}
+
+/// Make the entry of `path` racily clean whatever the second: the file gets a modification time
+/// in the future, which the index records on refresh, after its own modification time.
+fn make_racy(repo: &Repo, path: &str) {
+    set_mtime(&repo.path.join(path), future());
+    refresh(repo);
+}
+
+/// Like [`make_racy`], then write `content` of the same size to `path` and restore the
+/// modification time that the index records, which refresh does not update for a changed file.
+fn make_racy_with(repo: &Repo, path: &str, content: &str) {
+    let file = repo.path.join(path);
+    let time = future();
+    set_mtime(&file, time);
+    refresh(repo);
+    assert_eq!(
+        std::fs::metadata(&file).expect("file").len(),
+        content.len() as u64,
+        "the same size"
+    );
+    std::fs::write(&file, content).expect("write file");
+    set_mtime(&file, time);
+}
+
+/// Give `path` a modification time in another second than the index records, before it and
+/// before [`past`], which settled scenarios record, so that the entry is neither racy nor matches
+/// the file's metadata. The scenario must not refresh.
+fn make_touched(repo: &Repo, path: &str) {
+    set_mtime(
+        &repo.path.join(path),
+        past() - Duration::from_secs(24 * 60 * 60),
+    );
+}
+
+/// Append `text` to the repository's configuration file as it is, for values that `git config`
+/// does not write, such as a key without a value, and values that git refuses to read.
+fn append_config(repo: &Repo, text: &str) {
+    use std::io::Write;
+
+    std::fs::File::options()
+        .append(true)
+        .open(repo.path.join(".git").join("config"))
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .expect("append to the configuration");
 }
 
 /// Put a file into the directory outside the worktree and replace `d` by a symbolic link to it.
@@ -1783,8 +1933,429 @@ pub fn all() -> Vec<Scenario> {
             std::os::unix::fs::symlink("../outside/p", repo.path.join("p")).expect("link");
         }),
     ]);
+    // Conversions (`tasks/2026-12-06-design/checkout6-investigation.md`).
+    let crlf = ".gitattributes T:*,text,eol=crlf T:*,text,eol=crlf T:*,text,eol=crlf \
+                T:*,text,eol=crlf";
+    let no_text_to_text = ".gitattributes T:*,-text T:*,text,eol=lf T:*,-text T:*,-text";
+    let s = |id, paths| Scenario::paths(id, paths).settled();
+    scenarios.extend([
+        // Where the attributes come from.
+        s(
+            "co6_add_attributes",
+            &[".gitattributes - T:*,text,eol=crlf - -", "a A L A A"],
+        ),
+        s(
+            "co6_change_attributes",
+            &[
+                ".gitattributes T:*,-text T:*,text,eol=crlf T:*,-text T:*,-text",
+                "a A L A A",
+            ],
+        ),
+        s(
+            "co6_staged_attributes",
+            &[
+                ".gitattributes - - T:*,text,eol=crlf T:*,text,eol=crlf",
+                "a A L A A",
+            ],
+        ),
+        s(
+            "co6_worktree_attributes",
+            &[
+                ".gitattributes T:*,-text T:*,-text T:*,-text T:*,text,eol=crlf",
+                "a A L A A",
+            ],
+        ),
+        s(
+            "co6_untracked_attributes",
+            &["d/.gitattributes - - - T:*,text,eol=crlf", "d/a A L A A"],
+        ),
+        s(
+            "co6_ignored_attributes",
+            &["d/.gitattributes - - - T:*,text,eol=crlf", "d/a A L A A"],
+        )
+        .then(|repo| repo.exclude(".gitattributes")),
+        s(
+            "co6_nested_attributes",
+            &[
+                ".gitattributes - T:*,text,eol=crlf - -",
+                "d/.gitattributes - T:*,-text - -",
+                "a A L A A",
+                "d/a A L A A",
+            ],
+        ),
+        s(
+            "co6_remove_dir_attributes_outside",
+            &[
+                "d/.gitattributes T:*,text,eol=crlf - T:*,text,eol=crlf T:*,text,eol=crlf",
+                "d/k L L L L",
+                "a A L A A",
+            ],
+        ),
+        s(
+            "co6_attributes_change_unchanged_file",
+            &[
+                ".gitattributes T:*,-text T:*,text,eol=crlf T:*,-text T:*,-text",
+                "a A B A A",
+                "k L L L L",
+            ],
+        ),
+        // Configuration.
+        s("co6_autocrlf_true", &["a A L A A", "k L L L L"]).with_config(AUTOCRLF),
+        s("co6_autocrlf_input", &["a A L A A", "k L L L L"]).with_config(AUTOCRLF_INPUT),
+        s(
+            "co6_eol_crlf",
+            &[".gitattributes - T:*,text - -", "a A L A A"],
+        )
+        .with_config(EOL_CRLF),
+        s(
+            "co6_eol_lf",
+            &[".gitattributes - T:*,text - -", "a A L A A"],
+        )
+        .with_config(EOL_LF),
+        s("co6_eol_crlf_without_text", &["a A L A A"]).with_config(EOL_CRLF),
+        // `core.eol` is native: CRLF on Windows, LF elsewhere.
+        s(
+            "co6_text_native",
+            &[".gitattributes - T:*,text - -", "a A L A A"],
+        ),
+        s(
+            "co6_text_auto_crlf_blob",
+            &[".gitattributes - T:*,text=auto,eol=crlf - -", "a A Lc A A"],
+        ),
+        s(
+            "co6_text_auto_lf_blob",
+            &[".gitattributes - T:*,text=auto,eol=crlf - -", "a A L A A"],
+        ),
+        s(
+            "co6_text_auto_nul_blob",
+            &[".gitattributes - T:*,text=auto,eol=crlf - -", "a A Nul A A"],
+        ),
+        s(
+            "co6_crlf_attribute",
+            &[".gitattributes - T:*,crlf - -", "a A L A A"],
+        )
+        .with_config(EOL_CRLF),
+        s(
+            "co6_crlf_unset",
+            &[".gitattributes - T:*,-crlf - -", "a A L A A"],
+        )
+        .with_config(AUTOCRLF),
+        s(
+            "co6_text_unset",
+            &[".gitattributes - T:*,-text - -", "a A L A A"],
+        )
+        .with_config(AUTOCRLF),
+        s(
+            "co6_text_crlf_blob",
+            &[".gitattributes - T:*,text,eol=crlf - -", "a A Lc A A"],
+        ),
+        s(
+            "co6_ident",
+            &[".gitattributes - T:*,ident - -", "a A Id A A"],
+        ),
+        s(
+            "co6_ident_crlf",
+            &[".gitattributes - T:*,ident,text,eol=crlf - -", "a A Id A A"],
+        ),
+        s(
+            "co6_filter_undefined",
+            &[".gitattributes - T:*,filter=lfs - -", "a A L A A"],
+        ),
+        s(
+            "co6_filter_without_value",
+            &[".gitattributes - T:*,filter - -", "a A L A A"],
+        ),
+        s(
+            "co6_filter_unset",
+            &[".gitattributes - T:*,-filter - -", "a A L A A"],
+        ),
+        s("co6_autocrlf_yes", &["a A L A A"]).with_config(&[("core.autocrlf", "yes")]),
+        s("co6_autocrlf_off", &["a A L A A"]).with_config(&[("core.autocrlf", "off")]),
+        s("co6_autocrlf_2", &["a A L A A"]).with_config(&[("core.autocrlf", "2")]),
+        s("co6_autocrlf_minus_1", &["a A L A A"]).with_config(&[("core.autocrlf", "-1")]),
+        s("co6_autocrlf_empty", &["a A L A A"]).with_config(&[("core.autocrlf", "")]),
+        s(
+            "co6_long_line_2047",
+            &[".gitattributes - W2047 - -", "a A L A A"],
+        ),
+        s(
+            "co6_long_line_2047_worktree",
+            &["d/.gitattributes - - - W2047", "d/a A L A A"],
+        ),
+        s(
+            "co6_astextplain",
+            &[".gitattributes - T:*,diff=astextplain - -", "a A L A A"],
+        ),
+        // Files as git wrote them, converted, and local changes of them.
+        s("co6_written_target_changes", &[crlf, "a L B L L"]),
+        s("co6_written_racy_target_changes", &[crlf, "a L B L L"])
+            .then(|repo| make_racy(repo, "a")),
+        s("co6_written_as_lf", &[crlf, "a L B L L"]).then(|repo| repo.write("a", "l1\nl2\n")),
+        s(
+            "co6_written_as_lf_unchanged",
+            &[crlf, "a L L L L", "b A B A A"],
+        )
+        .then(|repo| repo.write("a", "l1\nl2\n")),
+        s(
+            "co6_mixed_rewritten",
+            &[
+                ".gitattributes T:*,text,eol=lf T:*,text,eol=lf T:*,text,eol=lf \
+               T:*,text,eol=lf",
+                "a Lm B Lm Lm",
+            ],
+        )
+        .then(|repo| repo.write("a", Content::LinesMixed2.as_str())),
+        s(
+            "co6_safecrlf_not_round_trip",
+            &[crlf, "k Lm Lm Lm Lm", "a A B A A"],
+        )
+        .with_config(&[("core.safecrlf", "true")])
+        .then(|repo| repo.write("k", Content::LinesMixed2.as_str())),
+        // Entries kept by a checkout that changes the attributes.
+        s(
+            "co6_kept_touched",
+            &[no_text_to_text, "a A B A A", "k Ac Ac Ac Ac"],
+        )
+        .then(|repo| make_touched(repo, "k"))
+        .without_refresh(),
+        s(
+            "co6_kept_racy",
+            &[no_text_to_text, "a A B A A", "k Ac Ac Ac Ac"],
+        )
+        .then(|repo| make_racy(repo, "k")),
+        s(
+            "co6_kept_racy_round_trip",
+            &[no_text_to_text, "a A B A A", "k A A A A"],
+        )
+        .then(|repo| make_racy(repo, "k")),
+        s("co6_racy_same", &["a A B A A", "k A A A A"]).then(|repo| make_racy(repo, "k")),
+        // Without `core.trustCTime`, as the edit changes the status change time, which gix
+        // compares and git does not to find racy entries.
+        s("co6_racy_edited", &["a A B A A", "k A A A A"])
+            .with_config(&[("core.trustCTime", "false")])
+            .then(|repo| make_racy_with(repo, "k", Content::Bx.as_str()))
+            .without_refresh(),
+        // Files that convert to their blob, with other bytes than git writes for it.
+        s(
+            "co6_ident_rewritten",
+            &[
+                ".gitattributes T:*,ident T:*,ident T:*,ident T:*,ident",
+                "a Id B Id Id",
+            ],
+        )
+        .then(|repo| other_id(repo, "a"))
+        .without_refresh(),
+        s(
+            "co6_ident_rewritten_kept",
+            &[
+                ".gitattributes T:*,ident T:*,ident T:*,ident T:*,ident",
+                "a Id Id Id Id",
+                "b A B A A",
+            ],
+        )
+        .then(|repo| other_id(repo, "a"))
+        .without_refresh(),
+        // Touched files whose conversion git would write again.
+        s("co6_touched_crlf", &[crlf, "a L B L L"])
+            .then(|repo| make_touched(repo, "a"))
+            .without_refresh(),
+        s(
+            "co6_touched_conversion_changes",
+            &[
+                ".gitattributes T:*,-text T:*,text,eol=crlf T:*,-text T:*,-text",
+                "a A B A A",
+                "k L L L L",
+            ],
+        )
+        .then(|repo| make_touched(repo, "k"))
+        .without_refresh(),
+        // Conversions that are not supported.
+        s(
+            "co6_driver_smudge",
+            &[".gitattributes - T:*,filter=x - -", "a A L A A"],
+        )
+        .then(|repo| append_config(repo, "[filter \"x\"]\n\tsmudge = cat\n")),
+        s(
+            "co6_driver_process",
+            &[".gitattributes - T:*,filter=x - -", "a A L A A"],
+        )
+        .then(|repo| append_config(repo, "[filter \"x\"]\n\tprocess = false\n")),
+        s(
+            "co6_driver_touched",
+            &[
+                ".gitattributes T:k,filter=x T:k,filter=x T:k,filter=x T:k,filter=x",
+                "a A B A A",
+                "k A A A A",
+            ],
+        )
+        .then(|repo| {
+            make_touched(repo, "k");
+            append_config(repo, "[filter \"x\"]\n\tclean = cat\n\tsmudge = cat\n");
+        })
+        .without_refresh(),
+        s(
+            "co6_encoding",
+            &[
+                ".gitattributes - T:*,working-tree-encoding=UTF-16 - -",
+                "a A L A A",
+            ],
+        ),
+        s(
+            "co6_encoding_without_value",
+            &[
+                ".gitattributes - T:*,working-tree-encoding - -",
+                "a A L A A",
+            ],
+        ),
+        s(
+            "co6_encoding_unset",
+            &[
+                ".gitattributes - T:*,-working-tree-encoding - -",
+                "a A L A A",
+            ],
+        ),
+        s(
+            "co6_encoding_utf8",
+            &[
+                ".gitattributes - T:*,working-tree-encoding=UTF-8 - -",
+                "a A L A A",
+            ],
+        ),
+        s(
+            "co6_ident_expanded",
+            &[".gitattributes - T:*,ident - -", "a A Ide A A"],
+        ),
+        s(
+            "co6_ident_expanded_space",
+            &[".gitattributes - T:*,ident - -", "a A Ids A A"],
+        ),
+        s(
+            "co6_remove_dir_attributes_below",
+            &[
+                "d/.gitattributes T:*,-text - T:*,-text T:*,-text",
+                "d/a A L A A",
+            ],
+        ),
+        s(
+            "co6_remove_staged_attributes_below",
+            &["d/.gitattributes - - T:*,-text T:*,-text", "d/a A L A A"],
+        ),
+        s("co6_autocrlf_without_value", &["a A L A A"])
+            .then(|repo| append_config(repo, "[core]\n\tautocrlf\n")),
+        s("co6_autocrlf_upper_input", &["a A L A A"])
+            .then(|repo| append_config(repo, "[core]\n\tautocrlf = INPUT\n")),
+        s("co6_safecrlf_without_value", &["a A L A A"])
+            .then(|repo| append_config(repo, "[core]\n\tsafecrlf\n")),
+        s("co6_eol_bogus", &["a A L A A"])
+            .then(|repo| append_config(repo, "[core]\n\teol = bogus\n")),
+        s("co6_eol_without_value", &["a A L A A"])
+            .then(|repo| append_config(repo, "[core]\n\teol\n")),
+        s(
+            "co6_long_line_2048",
+            &[".gitattributes - W2048 - -", "a A L A A"],
+        ),
+        s(
+            "co6_long_line_2048_crlf",
+            &[".gitattributes - W2048c - -", "a A L A A"],
+        ),
+        s(
+            "co6_long_line_2048_worktree",
+            &["d/.gitattributes - - - W2048", "d/a A L A A"],
+        ),
+        s(
+            "co6_long_line_2048_crlf_worktree",
+            &["d/.gitattributes - - - W2048c", "d/a A L A A"],
+        ),
+        s(
+            "co6_attributes_nul",
+            &[".gitattributes - Tnul - -", "a A L A A"],
+        ),
+        s(
+            "co6_attributes_bom",
+            &[".gitattributes - Tbom - -", "a A L A A"],
+        ),
+        s(
+            "co6_index_attributes_bom",
+            &[".gitattributes Tbom Tbom Tbom Tbom", "a A B A A"],
+        ),
+        s(
+            "co6_worktree_attributes_long_line",
+            &[
+                ".gitattributes T:*,text T:*,text T:*,text T:*,text",
+                "a A B A A",
+                "k Ac Ac Ac Ac",
+            ],
+        )
+        .then(|repo| {
+            let mut text = String::from("* text\nk -text ");
+            text.push_str(&"x".repeat(2048));
+            text.push('\n');
+            repo.write(".gitattributes", &text);
+            make_touched(repo, "k");
+        })
+        .without_refresh(),
+        s("co6_attr_tree", &["a A L A A"]).then(|repo| {
+            let tree = git::tree(
+                &repo.path,
+                &[(EntryKind::File, ".gitattributes", "* text eol=crlf\n")],
+            );
+            repo.git(&["config", "attr.tree", &tree]);
+        }),
+        s("co6_attributes_file", &["a A L A A"]).then(|repo| {
+            attributes_file(repo, "* text eol=crlf\n");
+        }),
+        s("co6_attributes_file_macro_definition", &["a A L A A"]).then(|repo| {
+            attributes_file(repo, "[attr]mine text eol=crlf\n");
+        }),
+        s(
+            "co6_attributes_file_macro_use",
+            &[
+                ".gitattributes - T:[attr]mine,text,eol=crlf - -",
+                "a A L A A",
+            ],
+        )
+        .then(|repo| {
+            attributes_file(repo, "a mine\n");
+        }),
+        s("co6_attributes_file_astextplain", &["a A L A A"]).then(|repo| {
+            attributes_file(repo, "*.doc diff=astextplain\n*.DOC diff=astextplain\n");
+        }),
+    ]);
     scenarios
 }
+
+/// Replace the id in the expanded `$Id: <id> $` of `path` by zeros, keeping the size: the file
+/// still converts to its blob `$Id$`, but has other bytes than git writes for it.
+fn other_id(repo: &Repo, path: &str) {
+    let file = repo.path.join(path);
+    let mut data = std::fs::read(&file).expect("read file");
+    let start = data
+        .windows(5)
+        .position(|window| window == b"$Id: ")
+        .expect("an expanded $Id$")
+        + 5;
+    for byte in &mut data[start..] {
+        if *byte == b' ' {
+            break;
+        }
+        *byte = b'0';
+    }
+    std::fs::write(&file, data).expect("write file");
+}
+
+/// Write `content` to a file outside the worktree and make it the global attributes file of the
+/// repository with `core.attributesFile`.
+fn attributes_file(repo: &Repo, content: &str) {
+    let file = repo.outside.join("attributes");
+    std::fs::write(&file, content).expect("write the attributes file");
+    let file = file.to_str().expect("temporary paths are UTF-8");
+    repo.git(&["config", "core.attributesFile", file]);
+}
+
+const AUTOCRLF: &[(&str, &str)] = &[("core.autocrlf", "true")];
+const AUTOCRLF_INPUT: &[(&str, &str)] = &[("core.autocrlf", "input")];
+const EOL_CRLF: &[(&str, &str)] = &[("core.eol", "crlf")];
+const EOL_LF: &[(&str, &str)] = &[("core.eol", "lf")];
 
 fn untracked_sub_u(repo: &Repo) {
     repo.write("sub/u", Content::C.as_str());
