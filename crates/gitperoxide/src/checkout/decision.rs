@@ -203,7 +203,7 @@ fn reset(current: Option<Current>, worktree: Worktree, target: Option<Tree>) -> 
 
 #[cfg(test)]
 mod tests {
-    //! Named after the rows of the table of git 2.54's behaviour that the checkout follows,
+    //! Named after the rows of the table of git 2.56's behaviour that the checkout follows,
     //! where a row is about a single path.
 
     use super::*;

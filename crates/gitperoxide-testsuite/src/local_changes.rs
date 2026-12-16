@@ -1,4 +1,4 @@
-//! Checkout scenarios with local changes: the rows of the table of git 2.54's behaviour
+//! Checkout scenarios with local changes: the rows of the table of git 2.56's behaviour
 //! (`tasks/2026-12-06-design/twoway-table.md`, ids like `1a` or `6s2`) and further scenarios of
 //! blocked paths, unmerged paths, intent-to-add entries, assume-unchanged entries, executable
 //! files and symbolic links.

@@ -417,8 +417,6 @@ const DIFFERENCES: &[(&str, Shows)] = &[
     ("co6_touched_crlf safe", Shows::Everywhere),
     ("co6_touched_conversion_changes safe", Shows::Everywhere),
     ("co6_touched_conversion_changes force", Shows::Everywhere),
-    ("co6_driver_process safe", Shows::Everywhere),
-    ("co6_driver_process force", Shows::Everywhere),
     ("co6_encoding safe", Shows::Everywhere),
     ("co6_encoding force", Shows::Everywhere),
     ("co6_encoding_without_value safe", Shows::Everywhere),

@@ -2,8 +2,53 @@
 //!
 //! A push sends any number of updates that create, update or delete refs, each under an
 //! [`Expect`], optionally atomically and with push options. A new value that leads to neither a
-//! commit nor a tag pointing to one is rejected with [`Error::Unsupported`] after the handshake,
-//! before any update is sent.
+//! commit nor a tag pointing to one is rejected with [`Error::Unsupported`] before any update is
+//! sent: after the handshake, or before connecting if the remote has several push URLs.
+//!
+//! # Where a push goes
+//!
+//! [`prepare()`] pushes to every push URL of a configured remote, and [`prepare_url()`] to one
+//! URL. The remotes and URL rewrites (`url.<base>.insteadOf` and `pushInsteadOf`) are read from
+//! the repository's configuration as git reads them, from the snapshot gix made when the
+//! repository was opened; changes made with `config_snapshot_mut()` apply. Two things that gix
+//! reads differently remain: `GIT_CONFIG_PARAMETERS`, with which `git -c` passes settings to the
+//! programs it runs, is not read, and `includeIf "hasconfig:remote.*.url:"` follows gix's rules.
+//!
+//! A push fails with [`Error::Unsupported`] before anything is sent if
+//!
+//! - gix does not fully trust the repository, such as one owned by another user that
+//!   `safe.directory` does not list, where git refuses to work,
+//! - the settings of any remote, branch or URL rewrite have a value, or lack one, on which git
+//!   fails when it reads them,
+//! - `remotes.<name>` makes the name a group of remotes, `remote.<name>.vcs` names a program for
+//!   the push, or `remote.<name>.mirror` is true, with which git refuses to push given refs,
+//! - `transfer.credentialsInUrl` or `protocol.allow` (also per protocol, and
+//!   `GIT_ALLOW_PROTOCOL`) forbids the URL.
+//!
+//! Settings that only change what `git push` does on its own (`push.*`, `remote.<name>.push`)
+//! are not used, since the caller gives the updates. `http.<url>.extraHeader` and
+//! `http.<url>.followRedirects`, which git applies to matching URLs, are not read.
+//!
+//! # Remote-tracking refs
+//!
+//! For each update the remote accepted or already had, the remote-tracking ref that the remote's
+//! fetch refspecs map it to is updated.
+//!
+//! # Differences from git
+//!
+//! Besides the refusals above, these cases have another result than in git 2.56:
+//!
+//! - A ref that matches a negative fetch refspec has no remote-tracking ref. git does not follow
+//!   a negative refspec there in some cases, against its documentation.
+//! - A fetch refspec with an empty destination (`refs/heads/main:`) is passed over like one without
+//!   a destination, and the next one that matches applies. git updates no remote-tracking ref.
+//! - `[remote ""]` is no remote. git counts it as one that pushes to its `url`, so that a push to
+//!   that URL updates no remote-tracking refs if another remote has it, too.
+//! - For a remote with a `pushurl` and no `url`, git also takes the name of the remote for a URL
+//!   when it applies `pushInsteadOf` and `transfer.credentialsInUrl`. Here only the `pushurl`
+//!   counts.
+//! - After a server that answers with the "dumb" HTTP protocol, git goes on to the next push URL.
+//!   Here the push stops.
 
 mod error;
 mod objects;
@@ -14,13 +59,14 @@ mod tracking;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gix::bstr::{BString, ByteSlice};
+use gix::bstr::{BStr, BString, ByteSlice};
 use gix::protocol::transport::client::blocking_io::{Transport, http};
 use gix::protocol::transport::client::{MessageKind, WriteMode};
 use gix::protocol::transport::{Protocol, Service};
-use gix::remote::Direction;
 
-pub use error::Error;
+use crate::remote_config::{self, Remotes};
+
+pub use error::{Error, Failure};
 
 /// A function that adjusts the `reqwest` client before it is built, for example to add a root
 /// certificate, set a proxy or a timeout.
@@ -98,6 +144,10 @@ pub enum Status {
     UpToDate,
     /// The remote ref was not changed, or for [`Rejection::NotReported`], may not have been.
     Rejected(Rejection),
+    /// The update was to be sent, but the push to this URL failed, for the reason in
+    /// [`Destination::error`]. If it failed while or after the request was sent, whether the
+    /// remote applied the update is unknown.
+    Failed,
 }
 
 /// The result of an [`Update`].
@@ -114,34 +164,67 @@ pub struct RefOutcome {
     pub tracking_ref_error: Option<Arc<Error>>,
 }
 
-/// The result of a push that reached the point of deciding what to send.
+/// The result of a push to one URL.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Destination {
+    /// The URL pushed to, after rewriting.
+    pub url: BString,
+    /// One entry per requested update, in the order they were added. Empty if the push to this
+    /// URL failed before it was decided what to send.
+    pub updates: Vec<RefOutcome>,
+    /// Why the push to this URL failed, other than by the remote refusing updates.
+    pub error: Option<Arc<Error>>,
+}
+
+/// The result of a push that failed for none of its URLs. A remote may have refused updates,
+/// which their [`Status`] tells.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Outcome {
-    /// One entry per requested update, in the order they were added.
-    pub updates: Vec<RefOutcome>,
+    /// One entry per push URL, in order. A push has at least one.
+    pub destinations: Vec<Destination>,
 }
 
-/// Start configuring a push to `remote`.
+/// Start configuring a push to the remote called `name` in the configuration of `repo`.
 ///
-/// The push URL of `remote` is used (`remote.<name>.pushurl` if set, otherwise its URL).
-/// If `remote` has a name, remote-tracking refs are updated for refs the remote accepted and for
-/// refs that were already up to date.
-pub fn prepare(remote: gix::Remote<'_>) -> Prepare<'_> {
-    Prepare {
-        remote,
-        updates: Vec::new(),
-        credentials: Credentials::None,
-        configure_client: None,
-        quiet: false,
-        atomic: false,
-        push_options: Vec::new(),
-    }
+/// Like git, the push goes to every push URL of the remote, one after the other: each
+/// `remote.<name>.pushurl`, or each `url` if there is none, after rewriting. See
+/// [`Prepare::execute()`] for what happens when one of them fails, and the
+/// [module documentation](self) for the settings that are read.
+///
+/// With several push URLs, updates with values that cannot be pushed ([`Error::Unsupported`]) are
+/// refused before connecting, even if a remote already has the value, so that the push does not
+/// stop after some of the URLs.
+///
+/// For a `gix::Remote`, pass its name; changes made to it in memory do not apply. If it has no
+/// name, use [`prepare_url()`].
+pub fn prepare<'repo>(repo: &'repo gix::Repository, name: &BStr) -> Prepare<'repo> {
+    Prepare::new(repo, To::Remote(name.to_owned()))
+}
+
+/// Start configuring a push to `url`, after rewriting.
+///
+/// Like git since 2.56, remote-tracking refs are updated if exactly one configured remote has the
+/// URL among its push URLs. The URLs are compared as they are written, after rewriting, so pass
+/// the URL as it was configured: the URL of a `gix::Remote` is normalized and may not match.
+///
+/// If `url` is also the name of a configured remote, git pushes to that remote. Here the push goes
+/// to `url`, and no remote-tracking refs are updated.
+pub fn prepare_url<'repo>(repo: &'repo gix::Repository, url: &BStr) -> Prepare<'repo> {
+    Prepare::new(repo, To::Url(url.to_owned()))
+}
+
+/// What the caller asked to push to.
+enum To {
+    Remote(BString),
+    Url(BString),
 }
 
 /// A push that is being configured. Run it with [`Prepare::execute()`].
 pub struct Prepare<'repo> {
-    remote: gix::Remote<'repo>,
+    repo: &'repo gix::Repository,
+    to: To,
     updates: Vec<Update>,
     credentials: Credentials,
     configure_client: Option<Box<ConfigureClientFn>>,
@@ -151,6 +234,19 @@ pub struct Prepare<'repo> {
 }
 
 impl<'repo> Prepare<'repo> {
+    fn new(repo: &'repo gix::Repository, to: To) -> Prepare<'repo> {
+        Prepare {
+            repo,
+            to,
+            updates: Vec::new(),
+            credentials: Credentials::None,
+            configure_client: None,
+            quiet: false,
+            atomic: false,
+            push_options: Vec::new(),
+        }
+    }
+
     /// Add an update to send.
     pub fn update(mut self, update: Update) -> Self {
         self.updates.push(update);
@@ -172,6 +268,10 @@ impl<'repo> Prepare<'repo> {
     /// for the new location. To push there, change the remote's URL. The URL in the `Get`
     /// context is the one the credentials will be sent to, which differs from the push URL after
     /// a redirect.
+    ///
+    /// With several push URLs, `authenticate` is called for each that asks for credentials, with
+    /// that URL in the context. One that returns the same credentials for every URL sends them to
+    /// all of these hosts.
     ///
     /// Without this or [`Prepare::with_credential_helpers()`], no credentials are sent and no
     /// credential helper is run. The last of the two calls applies.
@@ -204,7 +304,10 @@ impl<'repo> Prepare<'repo> {
     ///
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
     /// runs. Use git's `http.followRedirects` setting instead: by default only the first request
-    /// is redirected, which is the unauthenticated request for the remote's refs.
+    /// is redirected, which is the unauthenticated request for the remote's refs. No redirect is
+    /// followed if `protocol.allow` forbids it for a URL the remote chooses, as `user` does.
+    ///
+    /// With several push URLs, `configure` is called for each.
     ///
     /// Headers added here (with `default_headers`) are also sent after a redirect to another
     /// host: reqwest removes only `Authorization`, `Cookie`, `Proxy-Authorization` and
@@ -241,18 +344,27 @@ impl<'repo> Prepare<'repo> {
         self
     }
 
-    /// Connect to the remote and send the updates.
+    /// Connect to each push URL in turn and send the updates.
     ///
-    /// Refs the remote refuses are reported in [`Outcome`]; only failures that prevent knowing
-    /// the result (connection, authentication, protocol, local repository errors) are returned
-    /// as [`Error`].
+    /// Updates a remote refuses are reported in [`Outcome`]. If the push to any URL fails in
+    /// another way (connection, authentication, protocol, local repository errors), so that the
+    /// result of an update may be unknown, [`Failure`] is returned, with the results of every URL.
+    ///
+    /// As in git, a failure before the remote's refs were received stops the push: the URLs after
+    /// it are not tried ([`Failure::not_tried`]), and what was pushed before remains. After later
+    /// failures and refused updates, the push continues with the next URL. (git also continues
+    /// after a server that answers with the "dumb" HTTP protocol.)
+    ///
+    /// Remote-tracking refs are updated after each URL, for the updates that are [`Status::Ok`] or
+    /// [`Status::UpToDate`], also if sending others failed.
     pub fn execute(
         self,
         progress: &mut dyn gix::DynNestedProgress,
         should_interrupt: &AtomicBool,
-    ) -> Result<Outcome, Error> {
+    ) -> Result<Outcome, Failure> {
         let Prepare {
-            remote,
+            repo,
+            to,
             updates,
             credentials,
             configure_client,
@@ -260,125 +372,334 @@ impl<'repo> Prepare<'repo> {
             atomic,
             push_options,
         } = self;
-        let repo = remote.repo();
-        let updates = validate(repo, updates, &push_options)?;
-
-        if repo
-            .config_snapshot()
-            .string("extensions.compatObjectFormat")
-            .is_some()
-        {
-            return Err(Error::Unsupported(
-                "repositories with extensions.compatObjectFormat".into(),
-            ));
+        let interrupted = || should_interrupt.load(Ordering::Relaxed);
+        let updates = validate(repo, updates, &push_options).map_err(Failure::before_connecting)?;
+        let Plan { targets, tracking } =
+            plan(repo, &to, &updates).map_err(Failure::before_connecting)?;
+        if interrupted() {
+            return Err(Failure::before_connecting(Error::Interrupted));
         }
-        for new in updates.iter().filter_map(|update| update.local) {
-            if !repo.has_object(new) {
-                return Err(Error::LocalObjectMissing(new));
+
+        let mut authenticate = credentials.into_fn(repo);
+        let configure_client = configure_client.map(|configure| Arc::new(Mutex::new(configure)));
+        let push = Push {
+            repo,
+            updates: &updates,
+            tracking: tracking.as_ref(),
+            options: Options {
+                quiet,
+                atomic,
+                push_options: &push_options,
+            },
+        };
+        let mut destinations = Vec::with_capacity(targets.len());
+        let mut not_tried = Vec::new();
+        let mut error: Option<Arc<Error>> = None;
+        let mut targets = targets.into_iter();
+        for target in targets.by_ref() {
+            if !destinations.is_empty() && interrupted() {
+                error.get_or_insert_with(|| Arc::new(Error::Interrupted));
+                not_tried.push(target.written);
+                break;
+            }
+            let (destination, next) = push.to(
+                target,
+                &mut authenticate,
+                configure_client.clone(),
+                progress,
+                should_interrupt,
+            );
+            if error.is_none() {
+                error.clone_from(&destination.error);
+            }
+            destinations.push(destination);
+            if next == Next::Stop {
+                break;
             }
         }
+        not_tried.extend(targets.map(|target| target.written));
+        match error {
+            Some(error) => Err(Failure {
+                error,
+                destinations,
+                not_tried,
+            }),
+            None => Ok(Outcome { destinations }),
+        }
+    }
+}
 
-        let url = remote
-            .url(Direction::Push)
-            .ok_or(Error::NoPushUrl)?
-            .to_owned();
-        if !matches!(url.scheme, gix::url::Scheme::Http | gix::url::Scheme::Https) {
+/// Where a push goes.
+struct Plan {
+    targets: Vec<Target>,
+    /// The remote whose remote-tracking refs are updated.
+    tracking: Option<remote_config::Remote>,
+}
+
+/// One URL to push to.
+struct Target {
+    /// The URL as rewritten, before gix normalizes it.
+    written: BString,
+    url: gix::Url,
+    options: http::Options,
+}
+
+/// Find where to push to, and fail for everything that can be known before connecting.
+fn plan(repo: &gix::Repository, to: &To, updates: &[Update]) -> Result<Plan, Error> {
+    if repo.git_dir_trust() != gix::sec::Trust::Full {
+        return Err(Error::Unsupported(
+            "a repository that gix does not fully trust, such as one owned by another user that \
+             safe.directory does not list, where git refuses to work"
+                .into(),
+        ));
+    }
+    let snapshot = repo.config_snapshot();
+    let config = snapshot.plumbing();
+    if config.string("extensions.compatObjectFormat").is_some() {
+        return Err(Error::Unsupported(
+            "repositories with extensions.compatObjectFormat".into(),
+        ));
+    }
+    let remotes = Remotes::from_config(config, repo.object_hash()).map_err(Error::Unsupported)?;
+    remote_config::check_http(config).map_err(Error::boxed(Error::Configure))?;
+
+    let (urls, fetch_urls, remote_name, tracking) = match to {
+        To::Remote(name) => {
+            let name = name.as_bstr();
+            let shown = remote_config::shown(name);
+            if remote_config::is_group(config, name).map_err(Error::Unsupported)? {
+                return Err(Error::Unsupported(format!(
+                    "the group of remotes {shown} (remotes.{shown})"
+                )));
+            }
+            let remote = remotes.find(name).ok_or(Error::RemoteNotFound)?;
+            if remote.vcs {
+                return Err(Error::Unsupported(format!("remote.{shown}.vcs")));
+            }
+            if remote.mirror {
+                return Err(Error::Unsupported(format!(
+                    "remote.{shown}.mirror, with which git refuses to push given refs"
+                )));
+            }
+            (
+                remotes.push_urls(remote),
+                remotes.fetch_urls(remote),
+                Some(name),
+                Some(remote),
+            )
+        }
+        To::Url(url) => {
+            let url = url.as_bstr();
+            let push_url = remotes.push_url_of(url);
+            let tracking = if is_remote_name(repo, &remotes, url) {
+                None
+            } else {
+                remotes.only_remote_pushing_to(push_url.as_bstr())
+            };
+            (
+                vec![push_url],
+                vec![remotes.instead_of(url)],
+                None,
+                tracking,
+            )
+        }
+    };
+    if urls.is_empty() {
+        return Err(Error::NoPushUrl);
+    }
+    remote_config::check_credentials_in_urls(config, &fetch_urls).map_err(Error::Unsupported)?;
+    let several = urls.len() > 1;
+    let targets = urls
+        .into_iter()
+        .map(|url| target(repo, config, url, remote_name))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for new in updates.iter().filter_map(|update| update.local) {
+        if !repo.has_object(new) {
+            return Err(Error::LocalObjectMissing(new));
+        }
+    }
+    if several {
+        // With one URL, values are checked only where they are sent: one that the remote already
+        // has, or that needs to be forced, has a result without sending.
+        let stored = without_replacements(repo);
+        for new in updates.iter().filter_map(|update| update.local) {
+            commit_to_push(&stored, new)?;
+        }
+    }
+    Ok(Plan {
+        targets,
+        tracking: tracking.cloned(),
+    })
+}
+
+/// Whether git would take `url` for the name of a remote: one in the configuration, or a file of
+/// the older formats below `.git`.
+fn is_remote_name(repo: &gix::Repository, remotes: &Remotes, url: &BStr) -> bool {
+    if remotes.find(url).is_some() {
+        return true;
+    }
+    let is_separator = |byte: &u8| *byte == b'/' || (cfg!(windows) && *byte == b'\\');
+    if url.is_empty() || url == "." || url == ".." || url.iter().any(is_separator) {
+        return false;
+    }
+    let Ok(name) = gix::path::from_bstr(url) else {
+        return false;
+    };
+    ["remotes", "branches"]
+        .iter()
+        .any(|dir| repo.common_dir().join(dir).join(&name).exists())
+}
+
+/// Read and check what a push to `written` needs.
+fn target(
+    repo: &gix::Repository,
+    config: &gix::config::File,
+    written: BString,
+    remote_name: Option<&BStr>,
+) -> Result<Target, Error> {
+    use gix::url::Scheme;
+
+    // The error of gix has the whole URL in it, with any password.
+    let url = gix::url::parse(written.as_bstr())
+        .map_err(|_| Error::Unsupported("a push URL that gix cannot read".into()))?;
+    let reachable: &[&str] = match url.scheme {
+        Scheme::Https => &["https"],
+        // A redirect may lead from http to https, but not back.
+        Scheme::Http => &["http", "https"],
+        _ => {
             return Err(Error::Unsupported(format!(
                 "pushing over the {} protocol",
                 url.scheme
             )));
         }
-
-        // reqwest would send a user name or password from the URL as Basic credentials by itself,
-        // on some requests only and also over plain http.
-        if url.user().is_some() || url.password().is_some() {
-            return Err(Error::Unsupported("credentials in the URL".into()));
+    };
+    // reqwest would send a user name or password from the URL as Basic credentials by itself,
+    // on some requests only and also over plain http.
+    if url.user().is_some() || url.password().is_some() {
+        return Err(Error::Unsupported("credentials in the URL".into()));
+    }
+    let is_allowed = |scheme: &str, redirected| {
+        remote_config::is_protocol_allowed(config, scheme, redirected)
+            .map_err(Error::boxed(Error::Configure))
+    };
+    if !is_allowed(url.scheme.as_str(), false)? {
+        return Err(Error::Unsupported(format!(
+            "pushing over {}, which the configuration or GIT_ALLOW_PROTOCOL forbids",
+            url.scheme
+        )));
+    }
+    let mut options = match repo
+        .transport_options(url.to_bstring().as_bstr(), remote_name)
+        // The error of gix has the value in it, such as a proxy URL with its password.
+        .map_err(|_| Error::Configure("an http or proxy setting that gix cannot read".into()))?
+    {
+        Some(options) => match options.downcast::<http::Options>() {
+            Ok(options) => *options,
+            Err(_) => http::Options::default(),
+        },
+        None => http::Options::default(),
+    };
+    // Where a redirect leads cannot be checked as it is followed, so none is followed if one of
+    // the protocols it may lead to is not allowed.
+    for scheme in reachable {
+        if !is_allowed(scheme, true)? {
+            options.follow_redirects = http::options::FollowRedirects::None;
         }
+    }
+    Ok(Target {
+        written,
+        url,
+        options,
+    })
+}
 
-        let mut transport = gix::protocol::transport::client::blocking_io::connect::connect(
-            url.clone(),
-            gix::protocol::transport::client::blocking_io::connect::Options {
-                version: Protocol::V1,
-                ..Default::default()
-            },
-        )
-        .map_err(Error::boxed(Error::Connect))?;
-        configure_transport(repo, &remote, &url, &mut *transport, configure_client)?;
+/// Whether the push goes on to the next URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Continue,
+    Stop,
+}
 
-        let mut authenticate = credentials.into_fn(repo);
-        let mut auth_failed = false;
-        let mut redirected_userinfo = false;
-        let mut handshake_progress = progress.add_child("handshake".into());
-        let handshake = gix::protocol::handshake(
-            &mut transport,
-            Service::ReceivePack,
-            |action: gix::credentials::helper::Action| -> gix::Result<_> {
-                use gix::credentials::helper::Action;
-                match action {
-                    Action::Get(ref context) => match credentials_target(&url, context) {
-                        Target::Allowed => authenticate(action).inspect_err(|_| auth_failed = true),
-                        Target::Userinfo => {
-                            redirected_userinfo = true;
-                            Err(gix::error::message(REDIRECT_USERINFO).validation_error())
-                        }
-                        Target::Refused(reason) => {
-                            auth_failed = true;
-                            Err(gix::error::unauthenticated(reason).unauthenticated_error())
-                        }
-                    },
-                    // Like git, do not fail the push because storing or erasing credentials failed.
-                    Action::Store(_) | Action::Erase(_) => Ok(authenticate(action).ok().flatten()),
-                }
-            },
-            Vec::new(),
-            &mut handshake_progress,
-        )
-        .map_err(|err| {
-            if redirected_userinfo {
-                Error::Unsupported(REDIRECT_USERINFO.into())
-            } else if auth_failed || err.is_unauthenticated() {
-                Error::Authentication(err.into())
-            } else {
-                Error::Handshake(err.into())
-            }
-        })?;
-        // After a redirect, gix sends later requests to the new location. reqwest would turn a
-        // user name or password in it into Basic credentials on the receive-pack POST.
-        if gix::url::parse(transport.to_url().as_ref())
-            .is_ok_and(|url| url.user().is_some() || url.password().is_some())
-        {
-            return Err(Error::Unsupported(REDIRECT_USERINFO.into()));
-        }
-        if handshake.server_protocol_version == Protocol::V2 {
+/// What is pushed to each URL.
+struct Push<'a> {
+    repo: &'a gix::Repository,
+    updates: &'a [Update],
+    tracking: Option<&'a remote_config::Remote>,
+    options: Options<'a>,
+}
+
+/// A connection over which the remote sent its refs.
+struct Connection {
+    transport: Box<dyn Transport + Send>,
+    version: Protocol,
+    advertised: Vec<gix::protocol::handshake::Ref>,
+    capabilities: gix::protocol::transport::client::Capabilities,
+}
+
+/// What to do with each update at one URL.
+struct Decision {
+    refs: Vec<AdvertisedRef>,
+    /// The value of each ref on the remote.
+    olds: Vec<Option<gix::ObjectId>>,
+    /// The status of each update that has one without sending it.
+    statuses: Vec<Option<Status>>,
+    /// The updates in the order in which git sends them and writes their remote-tracking refs.
+    order: Vec<usize>,
+}
+
+type SharedConfigureClientFn = Arc<Mutex<Box<ConfigureClientFn>>>;
+
+impl Push<'_> {
+    /// Push to `target` and update the remote-tracking refs.
+    fn to(
+        &self,
+        target: Target,
+        authenticate: &mut gix::remote::AuthenticateFn<'static>,
+        configure_client: Option<SharedConfigureClientFn>,
+        progress: &mut dyn gix::DynNestedProgress,
+        should_interrupt: &AtomicBool,
+    ) -> (Destination, Next) {
+        let Target {
+            written: url,
+            url: parsed,
+            options,
+        } = target;
+        let failed = |url, error| Destination {
+            url,
+            updates: Vec::new(),
+            error: Some(Arc::new(error)),
+        };
+        let connection = match connect(&parsed, options, authenticate, configure_client, progress) {
+            Ok(connection) => connection,
+            Err(error) => return (failed(url, error), Next::Stop),
+        };
+        let decision = match self.decide(&connection) {
+            Ok(decision) => decision,
+            Err(error) => return (failed(url, error), Next::Continue),
+        };
+        let (statuses, error) = self.send(connection, &decision, progress, should_interrupt);
+        let destination = Destination {
+            url,
+            updates: self.update_tracking_refs(&decision.order, statuses),
+            error: error.map(Arc::new),
+        };
+        (destination, Next::Continue)
+    }
+
+    /// Decide for each update whether to send it.
+    fn decide(&self, connection: &Connection) -> Result<Decision, Error> {
+        if connection.version == Protocol::V2 {
             return Err(Error::Protocol(
                 "the remote answered receive-pack with protocol v2, which defines no push".into(),
             ));
         }
-        let advertised = handshake.refs.unwrap_or_default();
-        let capabilities = handshake.capabilities;
-
-        let remote_hash = match capabilities
-            .capability("object-format")
-            .and_then(|c| c.value().map(|v| v.to_owned()))
-        {
-            Some(value) => value
-                .to_str()
-                .ok()
-                .and_then(|v| v.parse::<gix::hash::Kind>().ok())
-                .ok_or_else(|| {
-                    Error::Protocol(format!("unknown object format advertised: {value:?}"))
-                })?,
-            None => gix::hash::Kind::Sha1,
-        };
-        if remote_hash != repo.object_hash() {
-            return Err(Error::ObjectFormatMismatch {
-                local: repo.object_hash(),
-                remote: remote_hash,
-            });
-        }
-        let refs = advertised_refs(&advertised);
+        let capabilities = &connection.capabilities;
+        check_object_format(self.repo.object_hash(), capabilities)?;
+        let refs = advertised_refs(&connection.advertised);
         let delete_refs = capabilities.contains("delete-refs");
-        let olds: Vec<Option<gix::ObjectId>> = updates
+        let olds: Vec<Option<gix::ObjectId>> = self
+            .updates
             .iter()
             .map(|update| {
                 refs.iter()
@@ -386,103 +707,220 @@ impl<'repo> Prepare<'repo> {
                     .map(|r| r.target)
             })
             .collect();
-        let mut decided = Vec::with_capacity(updates.len());
-        for (update, old) in updates.iter().zip(&olds) {
-            decided.push(decide(repo, update, *old, delete_refs)?);
+        let mut statuses = Vec::with_capacity(self.updates.len());
+        for (update, old) in self.updates.iter().zip(&olds) {
+            statuses.push(decide(self.repo, update, *old, delete_refs)?);
         }
-        if atomic
-            && decided
+        if self.options.atomic
+            && statuses
                 .iter()
                 .any(|status| matches!(status, Some(Status::Rejected(_))))
         {
-            for status in decided.iter_mut().filter(|status| status.is_none()) {
+            for status in statuses.iter_mut().filter(|status| status.is_none()) {
                 *status = Some(Status::Rejected(Rejection::AtomicPushFailed));
             }
         }
 
         // Like git, commands are sent, and remote-tracking refs written, for the refs the remote
         // advertised in the order it advertised them, then for new refs in the order given.
-        let mut order: Vec<usize> = (0..updates.len()).collect();
+        let mut order: Vec<usize> = (0..self.updates.len()).collect();
         order.sort_by_key(|&index| {
             refs.iter()
-                .position(|r| r.name.as_bstr() == updates[index].remote_ref.as_bstr())
+                .position(|r| r.name.as_bstr() == self.updates[index].remote_ref.as_bstr())
                 .map_or((1, index), |position| (0, position))
         });
-        let to_send: Vec<usize> = order
-            .iter()
-            .copied()
-            .filter(|&index| decided[index].is_none())
-            .collect();
-
-        if !to_send.is_empty() {
-            // Like git over HTTP, these are only checked when there is something to send, and
-            // atomic is checked first.
-            if atomic && !capabilities.contains("atomic") {
-                return Err(Error::MissingCapability("atomic"));
-            }
-            if !push_options.is_empty() && !capabilities.contains("push-options") {
-                return Err(Error::MissingCapability("push-options"));
-            }
-            let commands: Vec<Command<'_>> = to_send
-                .iter()
-                .map(|&index| Command {
-                    old: olds[index],
-                    new: updates[index].local,
-                    remote_ref: &updates[index].remote_ref,
-                })
-                .collect();
-            let report = send(
-                repo,
-                transport,
-                &capabilities,
-                &refs,
-                &advertised,
-                &commands,
-                Options {
-                    quiet,
-                    atomic,
-                    push_options: &push_options,
-                },
-                progress,
-                should_interrupt,
-            )?;
-            for &index in &to_send {
-                decided[index] = Some(reported_status(&report.refs, &updates[index].remote_ref));
-            }
-        }
-
-        let mut outcomes: Vec<Option<RefOutcome>> = vec![None; updates.len()];
-        for &index in &order {
-            let update = &updates[index];
-            let status = decided[index].take().expect("every update has a status");
-            let tracking_ref_error = match status {
-                Status::Ok | Status::UpToDate => match update.local {
-                    Some(new) => tracking::update(&remote, update.remote_ref.as_ref(), new),
-                    None => tracking::delete(&remote, update.remote_ref.as_ref()),
-                }
-                .err()
-                .map(Arc::new),
-                Status::Rejected(_) => None,
-            };
-            outcomes[index] = Some(RefOutcome {
-                remote_ref: update.remote_ref.clone(),
-                status,
-                tracking_ref_error,
-            });
-        }
-        Ok(Outcome {
-            updates: outcomes
-                .into_iter()
-                .map(|outcome| outcome.expect("every update has an outcome"))
-                .collect(),
+        Ok(Decision {
+            refs,
+            olds,
+            statuses,
+            order,
         })
     }
+
+    /// Send the updates that have no status yet. Returns the status of every update, and why
+    /// sending failed, if it did.
+    fn send(
+        &self,
+        connection: Connection,
+        decision: &Decision,
+        progress: &mut dyn gix::DynNestedProgress,
+        should_interrupt: &AtomicBool,
+    ) -> (Vec<Status>, Option<Error>) {
+        let commands: Vec<Command<'_>> = decision
+            .order
+            .iter()
+            .filter(|&&index| decision.statuses[index].is_none())
+            .map(|&index| Command {
+                old: decision.olds[index],
+                new: self.updates[index].local,
+                remote_ref: &self.updates[index].remote_ref,
+            })
+            .collect();
+        let (reported, error) = if commands.is_empty() {
+            (Vec::new(), None)
+        } else {
+            match send(
+                self.repo,
+                connection,
+                &decision.refs,
+                &commands,
+                &self.options,
+                progress,
+                should_interrupt,
+            ) {
+                Ok(report) => (report.refs, report.unpack.err().map(Error::RemoteUnpack)),
+                Err(error) => (Vec::new(), Some(error)),
+            }
+        };
+        let statuses = decision
+            .statuses
+            .iter()
+            .zip(self.updates)
+            .map(|(status, update)| match status {
+                Some(status) => status.clone(),
+                None => match reported_status(&reported, &update.remote_ref) {
+                    Some(status) => status,
+                    None if error.is_some() => Status::Failed,
+                    None => Status::Rejected(Rejection::NotReported),
+                },
+            })
+            .collect();
+        (statuses, error)
+    }
+
+    /// Update the remote-tracking refs of the updates the remote has, in `order`.
+    fn update_tracking_refs(&self, order: &[usize], statuses: Vec<Status>) -> Vec<RefOutcome> {
+        let mut outcomes: Vec<RefOutcome> = self
+            .updates
+            .iter()
+            .zip(statuses)
+            .map(|(update, status)| RefOutcome {
+                remote_ref: update.remote_ref.clone(),
+                status,
+                tracking_ref_error: None,
+            })
+            .collect();
+        for &index in order {
+            let outcome = &mut outcomes[index];
+            if !matches!(outcome.status, Status::Ok | Status::UpToDate) {
+                continue;
+            }
+            let Some(name) = self
+                .tracking
+                .and_then(|remote| remote.tracking_ref(outcome.remote_ref.as_bstr()))
+            else {
+                continue;
+            };
+            outcome.tracking_ref_error = match self.updates[index].local {
+                Some(new) => tracking::update(self.repo, name.as_bstr(), new),
+                None => tracking::delete(self.repo, name.as_bstr()),
+            }
+            .err()
+            .map(Arc::new);
+        }
+        outcomes
+    }
+}
+
+/// Connect to `url` and receive the remote's refs.
+fn connect(
+    url: &gix::Url,
+    options: http::Options,
+    authenticate: &mut gix::remote::AuthenticateFn<'static>,
+    configure_client: Option<SharedConfigureClientFn>,
+    progress: &mut dyn gix::DynNestedProgress,
+) -> Result<Connection, Error> {
+    let mut transport = gix::protocol::transport::client::blocking_io::connect::connect(
+        url.clone(),
+        gix::protocol::transport::client::blocking_io::connect::Options {
+            version: Protocol::V1,
+            ..Default::default()
+        },
+    )
+    .map_err(Error::boxed(Error::Connect))?;
+    configure_transport(&mut *transport, options, configure_client)?;
+
+    let mut auth_failed = false;
+    let mut redirected_userinfo = false;
+    let mut handshake_progress = progress.add_child("handshake".into());
+    let handshake = gix::protocol::handshake(
+        &mut transport,
+        Service::ReceivePack,
+        |action: gix::credentials::helper::Action| -> gix::Result<_> {
+            use gix::credentials::helper::Action;
+            match action {
+                Action::Get(ref context) => match credentials_target(url, context) {
+                    CredentialsTarget::Allowed => {
+                        authenticate(action).inspect_err(|_| auth_failed = true)
+                    }
+                    CredentialsTarget::Userinfo => {
+                        redirected_userinfo = true;
+                        Err(gix::error::message(REDIRECT_USERINFO).validation_error())
+                    }
+                    CredentialsTarget::Refused(reason) => {
+                        auth_failed = true;
+                        Err(gix::error::unauthenticated(reason).unauthenticated_error())
+                    }
+                },
+                // Like git, do not fail the push because storing or erasing credentials failed.
+                Action::Store(_) | Action::Erase(_) => Ok(authenticate(action).ok().flatten()),
+            }
+        },
+        Vec::new(),
+        &mut handshake_progress,
+    )
+    .map_err(|err| {
+        if redirected_userinfo {
+            Error::Unsupported(REDIRECT_USERINFO.into())
+        } else if auth_failed || err.is_unauthenticated() {
+            Error::Authentication(err.into())
+        } else {
+            Error::Handshake(err.into())
+        }
+    })?;
+    // After a redirect, gix sends later requests to the new location. reqwest would turn a
+    // user name or password in it into Basic credentials on the receive-pack POST.
+    if gix::url::parse(transport.to_url().as_ref())
+        .is_ok_and(|url| url.user().is_some() || url.password().is_some())
+    {
+        return Err(Error::Unsupported(REDIRECT_USERINFO.into()));
+    }
+    Ok(Connection {
+        transport,
+        version: handshake.server_protocol_version,
+        advertised: handshake.refs.unwrap_or_default(),
+        capabilities: handshake.capabilities,
+    })
+}
+
+/// Fail unless the remote's repository uses the object format `local`.
+fn check_object_format(
+    local: gix::hash::Kind,
+    capabilities: &gix::protocol::transport::client::Capabilities,
+) -> Result<(), Error> {
+    let remote = match capabilities
+        .capability("object-format")
+        .and_then(|c| c.value().map(|v| v.to_owned()))
+    {
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<gix::hash::Kind>().ok())
+            .ok_or_else(|| {
+                Error::Protocol(format!("unknown object format advertised: {value:?}"))
+            })?,
+        None => gix::hash::Kind::Sha1,
+    };
+    if remote != local {
+        return Err(Error::ObjectFormatMismatch { local, remote });
+    }
+    Ok(())
 }
 
 const REDIRECT_USERINFO: &str = "credentials in the URL a redirect led to";
 
 /// Whether credentials may be requested for, and sent to, the URL of a `Get` action.
-enum Target {
+enum CredentialsTarget {
     Allowed,
     /// The URL carries a user name or password, which a redirect put there.
     Userinfo,
@@ -492,27 +930,27 @@ enum Target {
 fn credentials_target(
     push_url: &gix::Url,
     context: &gix::credentials::protocol::Context,
-) -> Target {
+) -> CredentialsTarget {
     let Some(target) = context
         .url
         .clone()
         .or_else(|| context.to_url())
         .and_then(|url| gix::url::parse(url.as_bstr()).ok())
     else {
-        return Target::Refused("the credential request has no URL");
+        return CredentialsTarget::Refused("the credential request has no URL");
     };
     if target.user().is_some() || target.password().is_some() {
-        return Target::Userinfo;
+        return CredentialsTarget::Userinfo;
     }
     if target.scheme != gix::url::Scheme::Https {
-        return Target::Refused("credentials are not sent over plain http");
+        return CredentialsTarget::Refused("credentials are not sent over plain http");
     }
     if !same_authority(push_url, &target) {
-        return Target::Refused(
+        return CredentialsTarget::Refused(
             "credentials are not sent to a host or port other than the push URL's",
         );
     }
-    Target::Allowed
+    CredentialsTarget::Allowed
 }
 
 /// Whether `target` is the host and port of `push_url`, allowing an upgrade from http to https
@@ -648,21 +1086,19 @@ fn decide(
 
 /// The status the remote reported for `remote_ref`.
 ///
-/// As in git, the last status for a ref counts, and a ref without a status is
-/// [`Rejection::NotReported`] while the other refs keep theirs.
+/// As in git, the last status for a ref counts.
 fn reported_status(
     reported: &[(BString, Result<(), String>)],
     remote_ref: &gix::refs::FullName,
-) -> Status {
-    match reported
+) -> Option<Status> {
+    let (_, result) = reported
         .iter()
         .rev()
-        .find(|(name, _)| name.as_bstr() == remote_ref.as_bstr())
-    {
-        Some((_, Ok(()))) => Status::Ok,
-        Some((_, Err(reason))) => Status::Rejected(Rejection::Remote(reason.clone())),
-        None => Status::Rejected(Rejection::NotReported),
-    }
+        .find(|(name, _)| name.as_bstr() == remote_ref.as_bstr())?;
+    Some(match result {
+        Ok(()) => Status::Ok,
+        Err(reason) => Status::Rejected(Rejection::Remote(reason.clone())),
+    })
 }
 
 /// An update command to send.
@@ -680,18 +1116,29 @@ struct Options<'a> {
 }
 
 /// Send `commands`, with the pack and push options they need, and read the remote's report.
-#[allow(clippy::too_many_arguments)]
 fn send(
     repo: &gix::Repository,
-    mut transport: Box<dyn Transport + Send>,
-    capabilities: &gix::protocol::transport::client::Capabilities,
+    connection: Connection,
     refs: &[AdvertisedRef],
-    advertised: &[gix::protocol::handshake::Ref],
     commands: &[Command<'_>],
-    options: Options<'_>,
+    options: &Options<'_>,
     progress: &mut dyn gix::DynNestedProgress,
     should_interrupt: &AtomicBool,
 ) -> Result<report::Report, Error> {
+    let Connection {
+        mut transport,
+        advertised,
+        capabilities,
+        ..
+    } = connection;
+    // Like git over HTTP, these are only checked when there is something to send, and atomic is
+    // checked first.
+    if options.atomic && !capabilities.contains("atomic") {
+        return Err(Error::MissingCapability("atomic"));
+    }
+    if !options.push_options.is_empty() && !capabilities.contains("push-options") {
+        return Err(Error::MissingCapability("push-options"));
+    }
     let report_status = if capabilities.contains("report-status-v2") {
         "report-status-v2"
     } else if capabilities.contains("report-status") {
@@ -728,22 +1175,14 @@ fn send(
         let haves: Vec<gix::ObjectId> = refs
             .iter()
             .flat_map(|r| std::iter::once(r.target).chain(r.peeled))
-            .chain(advertised_alternates(advertised))
+            .chain(advertised_alternates(&advertised))
             .filter(|id| repo.has_object(*id))
             .collect();
-        // As in git, replacements (`refs/replace/`) apply to the fast-forward check, but objects
-        // are selected and packed as they are stored.
-        let mut stored = repo.clone();
-        stored.objects.ignore_replacements = true;
+        let stored = without_replacements(repo);
         let mut to_send = Vec::new();
         let mut tips = Vec::new();
         for new in commands.iter().filter_map(|command| command.new) {
-            let (tags, commit) = objects::tag_chain(&stored, new)?;
-            let Some(commit) = commit else {
-                return Err(Error::Unsupported(
-                    "pushing an object that is neither a commit nor a tag pointing to one".into(),
-                ));
-            };
+            let (tags, commit) = commit_to_push(&stored, new)?;
             for tag in tags {
                 if !to_send.contains(&tag) {
                     to_send.push(tag);
@@ -811,10 +1250,29 @@ fn send(
         err => err,
     })?;
     drop(response);
-    if let Err(message) = report.unpack {
-        return Err(Error::RemoteUnpack(message));
-    }
     Ok(report)
+}
+
+/// `repo` with objects read as they are stored: as in git, replacements (`refs/replace/`) apply to
+/// the fast-forward check, but objects are selected and packed as they are stored.
+fn without_replacements(repo: &gix::Repository) -> gix::Repository {
+    let mut stored = repo.clone();
+    stored.objects.ignore_replacements = true;
+    stored
+}
+
+/// The commit `new` leads to, and the tags on the way.
+fn commit_to_push(
+    stored: &gix::Repository,
+    new: gix::ObjectId,
+) -> Result<(Vec<gix::ObjectId>, gix::ObjectId), Error> {
+    let (tags, commit) = objects::tag_chain(stored, new)?;
+    let commit = commit.ok_or_else(|| {
+        Error::Unsupported(
+            "pushing an object that is neither a commit nor a tag pointing to one".into(),
+        )
+    })?;
+    Ok((tags, commit))
 }
 
 /// Whether `err` comes from a 401 answer, which gix-transport reports as `PermissionDenied`,
@@ -958,29 +1416,20 @@ fn is_ancestor(
 }
 
 fn configure_transport(
-    repo: &gix::Repository,
-    remote: &gix::Remote<'_>,
-    url: &gix::Url,
     transport: &mut dyn Transport,
-    configure_client: Option<Box<ConfigureClientFn>>,
+    mut options: http::Options,
+    configure_client: Option<SharedConfigureClientFn>,
 ) -> Result<(), Error> {
-    let url_bytes = url.to_bstring();
-    let mut options = match repo
-        .transport_options(url_bytes.as_bstr(), remote.name().map(|n| n.as_bstr()))
-        .map_err(Error::boxed(Error::Configure))?
-    {
-        Some(options) => match options.downcast::<http::Options>() {
-            Ok(options) => *options,
-            Err(_) => http::Options::default(),
-        },
-        None => http::Options::default(),
-    };
-    let mut user = configure_client;
     let reqwest_options = http::reqwest::Options {
         configure_client: Some(Box::new(move |builder| {
             let builder = builder.timeout(None);
-            match user.as_mut() {
-                Some(configure) => configure(builder),
+            match &configure_client {
+                Some(configure) => {
+                    let mut configure = configure
+                        .lock()
+                        .map_err(|_| gix::error::message("an earlier call of it panicked"))?;
+                    configure(builder)
+                }
                 None => Ok(builder),
             }
         })),
@@ -1030,28 +1479,28 @@ mod tests {
         };
         assert!(matches!(
             credentials_target(&push, &context("https://h/b.git")),
-            Target::Allowed
+            CredentialsTarget::Allowed
         ));
         assert!(matches!(
             credentials_target(&push, &context("http://h/a.git")),
-            Target::Refused(_)
+            CredentialsTarget::Refused(_)
         ));
         assert!(matches!(
             credentials_target(&push, &context("https://other/a.git")),
-            Target::Refused(_)
+            CredentialsTarget::Refused(_)
         ));
         assert!(matches!(
             credentials_target(&push, &context("https://u:p@h/b.git")),
-            Target::Userinfo
+            CredentialsTarget::Userinfo
         ));
         assert!(matches!(
             credentials_target(&push, &context("https://u@other/b.git")),
-            Target::Userinfo
+            CredentialsTarget::Userinfo
         ));
     }
 
     #[test]
-    fn reported_status_uses_the_last_status_and_flags_missing_ones() {
+    fn reported_status_uses_the_last_status_and_finds_no_missing_ones() {
         let name = |n: &str| gix::refs::FullName::try_from(n).expect("valid ref name");
         let reported = vec![
             (BString::from("refs/heads/a"), Ok(())),
@@ -1060,15 +1509,12 @@ mod tests {
         ];
         assert_eq!(
             reported_status(&reported, &name("refs/heads/a")),
-            Status::Rejected(Rejection::Remote("dup".into()))
+            Some(Status::Rejected(Rejection::Remote("dup".into())))
         );
         assert_eq!(
             reported_status(&reported, &name("refs/heads/b")),
-            Status::Ok
+            Some(Status::Ok)
         );
-        assert_eq!(
-            reported_status(&reported, &name("refs/heads/c")),
-            Status::Rejected(Rejection::NotReported)
-        );
+        assert_eq!(reported_status(&reported, &name("refs/heads/c")), None);
     }
 }

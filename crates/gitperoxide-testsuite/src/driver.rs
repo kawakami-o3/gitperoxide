@@ -15,7 +15,7 @@ use crate::tls;
 pub enum Remote {
     /// A remote configured in the repository, by name.
     Named(String),
-    /// A URL with no remote configured for it.
+    /// A URL. Remotes that are configured with it have their remote-tracking refs updated.
     Url(String),
 }
 
@@ -136,12 +136,21 @@ impl PushRequest {
 /// What a push reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushReport {
-    /// One result per update, in the order of the request. If the push failed as a whole, each
-    /// update has [`PushResult::Error`].
-    pub results: Vec<PushResult>,
+    /// For each push URL of the remote, in order, one result per update, in the order of the
+    /// request. An update without a result, also at a URL that was not tried, has
+    /// [`PushResult::Error`]. A push that failed before connecting has one entry.
+    pub destinations: Vec<Vec<PushResult>>,
     /// The lines of the remote's messages (side-band 2), without the `remote: ` prefix and
     /// trailing whitespace.
     pub remote_messages: Vec<String>,
+}
+
+impl PushReport {
+    /// The results of a push to a single URL.
+    pub fn single(&self) -> Vec<PushResult> {
+        assert_eq!(self.destinations.len(), 1, "one push URL: {self:?}");
+        self.destinations[0].clone()
+    }
 }
 
 /// How a checkout treats local changes.
@@ -244,7 +253,7 @@ pub trait Driver {
             vec![UpdateSpec::new(local, remote_ref, expect)],
         );
         self.push_all(repo, &request)
-            .results
+            .single()
             .pop()
             .expect("one result per update")
     }
@@ -386,6 +395,16 @@ impl Driver for GitCli {
             args.push(format!("{force}{local}:{}", update.remote_ref));
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let urls: Vec<String> = match &request.remote {
+            Remote::Named(name) => {
+                let out = git::output(repo, &["remote", "get-url", "--push", "--all", name]);
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            }
+            Remote::Url(url) => vec![url.clone()],
+        };
         let out = git::output(repo, &args);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -394,11 +413,9 @@ impl Driver for GitCli {
             .filter_map(|line| line.strip_prefix("remote: "))
             .map(|line| line.trim_end().to_owned())
             .collect();
-        let results = request
-            .updates
-            .iter()
-            .map(|update| {
-                let line = stdout.lines().find_map(|line| {
+        let results = |lines: &[&str]| -> Vec<PushResult> {
+            let result = |update: &UpdateSpec| {
+                let line = lines.iter().find_map(|line| {
                     let mut fields = line.split('\t');
                     let flag = fields.next()?;
                     let (_, to) = fields.next()?.split_once(':')?;
@@ -418,10 +435,27 @@ impl Driver for GitCli {
                     }
                     _ => PushResult::Error(format!("{stdout}{stderr}")),
                 }
-            })
-            .collect();
+            };
+            request.updates.iter().map(result).collect()
+        };
+        let lines: Vec<&str> = stdout.lines().collect();
+        let destinations = if urls.len() > 1 {
+            // git names only the URLs for which it reports a ref.
+            let mut sections: Vec<(&str, &[&str])> = lines
+                .chunk_by(|_, line| !line.starts_with("To "))
+                .filter_map(|section| Some((section[0].strip_prefix("To ")?, section)))
+                .collect();
+            urls.iter()
+                .map(|url| match sections.iter().position(|(to, _)| to == url) {
+                    Some(index) => results(sections.remove(index).1),
+                    None => results(&[]),
+                })
+                .collect()
+        } else {
+            vec![results(&lines)]
+        };
         PushReport {
-            results,
+            destinations,
             remote_messages,
         }
     }
@@ -576,19 +610,41 @@ impl Driver for Gitperoxide {
             .filter_map(|message| message.message.strip_prefix("remote: "))
             .map(str::to_owned)
             .collect();
-        let results = match result {
-            Ok(outcome) => outcome
+        let failed = |error: &push::Error| match error {
+            push::Error::Authentication(_) => PushResult::AuthenticationError(error.to_string()),
+            _ => PushResult::Error(error.to_string()),
+        };
+        let without_result = |error: &push::Error| vec![failed(error); request.updates.len()];
+        let results = |destination: &push::Destination| match &destination.error {
+            Some(error) if destination.updates.is_empty() => without_result(error),
+            error => destination
                 .updates
                 .iter()
-                .map(|update| map_status(&update.status))
+                .map(|update| match (&update.status, error) {
+                    (push::Status::Failed, Some(error)) => failed(error),
+                    (status, _) => map_status(status),
+                })
                 .collect(),
-            Err(err @ push::Error::Authentication(_)) => {
-                vec![PushResult::AuthenticationError(err.to_string()); request.updates.len()]
+        };
+        let destinations = match result {
+            Ok(outcome) => outcome.destinations.iter().map(results).collect(),
+            Err(failure) if failure.destinations.is_empty() => {
+                vec![without_result(&failure.error)]
             }
-            Err(err) => vec![PushResult::Error(err.to_string()); request.updates.len()],
+            Err(failure) => failure
+                .destinations
+                .iter()
+                .map(results)
+                .chain(
+                    failure
+                        .not_tried
+                        .iter()
+                        .map(|_| without_result(&failure.error)),
+                )
+                .collect(),
         };
         PushReport {
-            results,
+            destinations,
             remote_messages,
         }
     }
@@ -643,7 +699,7 @@ pub fn push_with_gitperoxide(
     repo: &Path,
     remote: &Remote,
     updates: Vec<push::Update>,
-) -> Result<push::Outcome, push::Error> {
+) -> Result<push::Outcome, push::Failure> {
     run_gitperoxide(
         repo,
         remote,
@@ -664,15 +720,14 @@ pub fn run_gitperoxide(
     updates: Vec<push::Update>,
     configure: impl FnOnce(push::Prepare<'_>) -> push::Prepare<'_>,
     progress: &mut dyn gix::DynNestedProgress,
-) -> Result<push::Outcome, push::Error> {
+) -> Result<push::Outcome, push::Failure> {
     tls::install_crypto_provider();
     let repo = open(repo);
-    let remote = match remote {
-        Remote::Named(name) => repo.find_remote(name.as_str()).expect("remote exists"),
-        Remote::Url(url) => repo.remote_at(url.as_str()).expect("valid URL"),
+    let prepare = match remote {
+        Remote::Named(name) => push::prepare(&repo, name.as_str().into()),
+        Remote::Url(url) => push::prepare_url(&repo, url.as_str().into()),
     };
-    let mut prepare =
-        push::prepare(remote).with_http_client(Box::new(|builder| Ok(builder.no_proxy())));
+    let mut prepare = prepare.with_http_client(Box::new(|builder| Ok(builder.no_proxy())));
     for update in updates {
         prepare = prepare.update(update);
     }

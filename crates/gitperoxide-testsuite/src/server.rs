@@ -130,6 +130,10 @@ struct Shared {
     auth: Mutex<Vec<(String, Auth)>>,
     /// Redirects by path prefix below the root, applied after the credentials were accepted.
     redirects: Mutex<Vec<(String, Redirect)>>,
+    /// Path prefixes below the root whose receive-pack POST requests fail.
+    failing_posts: Mutex<Vec<String>>,
+    /// Path prefixes below the root, and what `info/refs` requests are answered with.
+    advertisements: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 impl Server {
@@ -205,6 +209,32 @@ impl Server {
             .lock()
             .expect("redirect list")
             .push((prefix.to_owned(), redirect));
+    }
+
+    /// Answer `info/refs` requests for the repositories whose path below the root starts with
+    /// `prefix` with the pkt-lines `lines`, after the line that names the service, and a flush.
+    pub fn advertise(&self, prefix: &str, lines: &[&str]) {
+        let pkt = |line: &str| format!("{:04x}{line}", line.len() + 4);
+        let mut body = pkt("# service=git-receive-pack\n") + "0000";
+        for line in lines {
+            body.push_str(&pkt(line));
+        }
+        body.push_str("0000");
+        self.shared
+            .advertisements
+            .lock()
+            .expect("advertisements")
+            .push((prefix.to_owned(), body.into_bytes()));
+    }
+
+    /// Answer receive-pack POST requests with 500, after reading them, for the repositories whose
+    /// path below the root starts with `prefix`.
+    pub fn fail_posts(&self, prefix: &str) {
+        self.shared
+            .failing_posts
+            .lock()
+            .expect("failing posts")
+            .push(prefix.to_owned());
     }
 
     /// The port the server listens on, on `127.0.0.1`.
@@ -401,12 +431,53 @@ fn serve<S: Read + Write>(shared: &Shared, stream: S) {
                 headers: Vec::new(),
                 body: b"forbidden\n".to_vec(),
             },
-            (None, _) => run_backend(shared, &head, body),
+            (None, _)
+                if head.method == "POST"
+                    && path.ends_with("/git-receive-pack")
+                    && shared
+                        .failing_posts
+                        .lock()
+                        .expect("failing posts")
+                        .iter()
+                        .any(|prefix| {
+                            path.trim_start_matches('/').starts_with(prefix.as_str())
+                        }) =>
+            {
+                Response {
+                    status: 500,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                }
+            }
+            (None, _) => match advertisement(shared, &path) {
+                Some(body) => Response {
+                    status: 200,
+                    headers: vec![(
+                        "Content-Type".into(),
+                        "application/x-git-receive-pack-advertisement".into(),
+                    )],
+                    body,
+                },
+                None => run_backend(shared, &head, body),
+            },
         };
         if !write_response(stream.get_mut(), &response, close) || close {
             return;
         }
     }
+}
+
+/// The answer [`Server::advertise()`] set for a request of `path`.
+fn advertisement(shared: &Shared, path: &str) -> Option<Vec<u8>> {
+    let path = path.trim_start_matches('/');
+    if !path.ends_with("/info/refs") {
+        return None;
+    }
+    let advertisements = shared.advertisements.lock().expect("advertisements");
+    let (_, body) = advertisements
+        .iter()
+        .find(|(prefix, _)| path.starts_with(prefix.as_str()))?;
+    Some(body.clone())
 }
 
 fn read_head(stream: &mut impl BufRead) -> Option<Head> {

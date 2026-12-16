@@ -149,6 +149,61 @@ pub fn last_reflog_message(dir: &Path, name: &str) -> Option<String> {
     (out.status.success() && !text.is_empty()).then_some(text)
 }
 
+/// A line of a reflog, without the identity and the time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflogLine {
+    /// The ref.
+    pub name: String,
+    /// The previous value.
+    pub previous: String,
+    /// The new value.
+    pub new: String,
+    /// The message.
+    pub message: String,
+}
+
+/// Read the reflogs below `refs/remotes/` from disk, so that refs git cannot resolve are included.
+pub fn remote_reflogs(repo: &Path) -> Vec<ReflogLine> {
+    let root = repo.join(".git/logs");
+    let mut files = Vec::new();
+    let mut dirs = vec![root.join("refs/remotes")];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.expect("readable directory entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut lines = Vec::new();
+    for file in files {
+        let name = file
+            .strip_prefix(&root)
+            .expect("below the logs directory")
+            .to_str()
+            .expect("UTF-8 ref name")
+            .replace('\\', "/");
+        let content = std::fs::read_to_string(&file).expect("readable reflog");
+        for line in content.lines() {
+            let (header, message) = line.split_once('\t').unwrap_or((line, ""));
+            let mut fields = header.split(' ');
+            lines.push(ReflogLine {
+                name: name.clone(),
+                previous: fields.next().unwrap_or_default().to_owned(),
+                new: fields.next().unwrap_or_default().to_owned(),
+                message: message.to_owned(),
+            });
+        }
+    }
+    lines
+}
+
 /// Run git in `dir` with `input` on its standard input and the extra environment variables
 /// `env`, panic unless it succeeds, and return its trimmed standard output.
 pub fn run_with(dir: &Path, args: &[&str], input: &[u8], env: &[(&str, &Path)]) -> String {

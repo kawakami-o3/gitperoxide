@@ -792,6 +792,10 @@ fn committers_that_git_makes_up_or_changes_are_not_supported() {
 
 /// git fails as it reads a key without a value, or a value it cannot read of a key it reads,
 /// before it changes anything, also where it writes no reflog line or `HEAD` keeps its value.
+/// The exception is `core.logAllRefUpdates` in a switch: git reads it only when it updates `HEAD`,
+/// so it fails after it changed the index and the worktree. gitperoxide refuses it before
+/// anything changes, as it does with the other keys.
+///
 /// The git CLI that reads the state fails on such a key too, so the key is in the configuration
 /// only while the implementation runs.
 #[test]
@@ -813,16 +817,22 @@ fn configuration_that_git_fails_on_is_not_supported() {
     };
     let bogus_log = "[core]\n\tlogAllRefUpdates = bogus\n";
     let bogus_only = "[user]\n\tuseConfigOnly = maybe\n";
-    let cases: [(&Setup, &MakeOp, &str); 7] = [
-        (&basic, &switch("feature"), "[author]\n\tname\n"),
-        (&without_reflog, &switch("feature"), "[author]\n\tname\n"),
-        (&detached, &detach("main"), "[user]\n\temail\n"),
-        (&basic, &switch("feature"), bogus_log),
-        (&detached_with_state, &detach("main"), bogus_log),
-        (&basic, &switch("feature"), bogus_only),
-        (&detached_with_state, &detach("main"), bogus_only),
+    // Whether git, too, fails before it changes anything.
+    let cases: [(&Setup, &MakeOp, &str, bool); 7] = [
+        (&basic, &switch("feature"), "[author]\n\tname\n", true),
+        (
+            &without_reflog,
+            &switch("feature"),
+            "[author]\n\tname\n",
+            true,
+        ),
+        (&detached, &detach("main"), "[user]\n\temail\n", true),
+        (&basic, &switch("feature"), bogus_log, false),
+        (&detached_with_state, &detach("main"), bogus_log, true),
+        (&basic, &switch("feature"), bogus_only, true),
+        (&detached_with_state, &detach("main"), bogus_only, true),
     ];
-    for (setup, op, key) in cases {
+    for (setup, op, key, git_changes_nothing) in cases {
         for format in Format::ALL {
             for mode in [Mode::Safe, Mode::Force] {
                 for driver in [&GitSwitch as &dyn SwitchDriver, &helper] {
@@ -843,6 +853,9 @@ fn configuration_that_git_fails_on_is_not_supported() {
                             "{context}: {result:?}"
                         ),
                         _ => assert_eq!(without_message(&result), unsupported(), "{context}"),
+                    }
+                    if driver.name() == "git" && !git_changes_nothing {
+                        continue;
                     }
                     let index_after = std::fs::read(&index_path).ok();
                     assert_eq!(index_after, index_before, "{context}: the index changed");
