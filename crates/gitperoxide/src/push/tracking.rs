@@ -1,8 +1,7 @@
 //! Updating remote-tracking refs after the remote accepted an update.
 
-use gix::bstr::ByteSlice;
+use gix::bstr::{BStr, ByteSlice};
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
-use gix::remote::Direction;
 
 use super::Error;
 
@@ -15,7 +14,7 @@ const GIX_DEREF_LIMIT: usize = 4;
 
 /// A remote-tracking ref and the chain of symbolic refs leading from it to the ref holding a value.
 struct Resolved {
-    /// The remote-tracking ref the fetch refspecs map the remote ref to.
+    /// The remote-tracking ref.
     name: gix::refs::FullName,
     /// Each symbolic ref on the way, with the name it points to.
     symbolic: Vec<(gix::refs::FullName, gix::refs::FullName)>,
@@ -25,42 +24,11 @@ struct Resolved {
     value: Option<gix::ObjectId>,
 }
 
-/// Find the remote-tracking ref of `remote_ref` and follow it to the ref holding its value.
+/// Follow the remote-tracking ref `name` to the ref holding its value.
 ///
-/// Only named remotes have remote-tracking refs; for a remote given only by URL, `None` is
-/// returned. The remote-tracking ref is found by mapping `remote_ref` through the remote's fetch
-/// refspecs; like git, only the first refspec that maps it is used. Like git, a symbolic
-/// remote-tracking ref is followed however long the chain is.
-fn resolve(
-    remote: &gix::Remote<'_>,
-    remote_ref: &gix::refs::FullNameRef,
-) -> Result<Option<Resolved>, Error> {
-    if remote.name().is_none() {
-        return Ok(None);
-    }
-    let repo = remote.repo();
-    let specs = remote.refspecs(Direction::Fetch);
-    let group =
-        gix::refspec::MatchGroup::from_fetch_specs(specs.iter().map(gix::refspec::RefSpec::to_ref));
-    let null = gix::ObjectId::null(repo.object_hash());
-    let item = gix::refspec::match_group::Item {
-        full_ref_name: remote_ref.as_bstr(),
-        target: Some(null.as_ref()),
-        object: None,
-    };
-    let outcome = group.match_lhs(std::iter::once(item));
-    // Mappings of refspecs naming an object id come first; they do not name the ref.
-    let Some(local) = outcome
-        .mappings
-        .into_iter()
-        .filter(|mapping| mapping.item_index.is_some())
-        .find_map(|mapping| mapping.rhs)
-    else {
-        return Ok(None);
-    };
-    let name: gix::refs::FullName = local
-        .as_ref()
-        .as_bstr()
+/// Like git, a symbolic remote-tracking ref is followed however long the chain is.
+fn resolve(repo: &gix::Repository, name: &BStr) -> Result<Resolved, Error> {
+    let name: gix::refs::FullName = name
         .try_into()
         .map_err(|err: gix::validate::reference::name::Error| Error::TrackingRef(err.into()))?;
 
@@ -88,30 +56,22 @@ fn resolve(
             }
         }
     };
-    Ok(Some(Resolved {
+    Ok(Resolved {
         name,
         symbolic,
         final_name: current,
         value,
-    }))
+    })
 }
 
-/// Point the remote-tracking ref of `remote_ref` at `new` (see [`resolve()`] for which ref that is).
-pub(crate) fn update(
-    remote: &gix::Remote<'_>,
-    remote_ref: &gix::refs::FullNameRef,
-    new: gix::ObjectId,
-) -> Result<(), Error> {
-    let Some(Resolved {
+/// Point the remote-tracking ref `name` at `new`.
+pub(crate) fn update(repo: &gix::Repository, name: &BStr, new: gix::ObjectId) -> Result<(), Error> {
+    let Resolved {
         name,
         symbolic,
         final_name,
         value: current_value,
-    }) = resolve(remote, remote_ref)?
-    else {
-        return Ok(());
-    };
-    let repo = remote.repo();
+    } = resolve(repo, name)?;
     if current_value.is_none() {
         check_name_conflicts(repo, &final_name)?;
     }
@@ -167,27 +127,19 @@ pub(crate) fn update(
     commit(repo, edits)
 }
 
-/// Delete the remote-tracking ref of `remote_ref` after the remote deleted it (see [`resolve()`]
-/// for which ref that is).
+/// Delete the remote-tracking ref `name` after the remote deleted the ref it tracks.
 ///
 /// Like git, a symbolic remote-tracking ref is kept and the ref at the end of its chain is deleted
 /// with its reflog. Each symbolic ref gets a reflog line with the null id as the new value and an
 /// empty message, as git writes; its previous value is recorded as zero, since gix 0.91 offers no
 /// way to set it for a reflog-only edit (KNOWN_ISSUES.md).
-pub(crate) fn delete(
-    remote: &gix::Remote<'_>,
-    remote_ref: &gix::refs::FullNameRef,
-) -> Result<(), Error> {
-    let Some(Resolved {
+pub(crate) fn delete(repo: &gix::Repository, name: &BStr) -> Result<(), Error> {
+    let Resolved {
         symbolic,
         final_name,
         value,
         ..
-    }) = resolve(remote, remote_ref)?
-    else {
-        return Ok(());
-    };
-    let repo = remote.repo();
+    } = resolve(repo, name)?;
     let mut edits = Vec::new();
     if let Some(value) = value {
         // A `deref` deletion is not used: gix would delete the reflogs of the symbolic refs.

@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use gix::bstr::{BStr, BString, ByteSlice, ByteVec};
 
+use crate::git_config::{entries, git_bool};
+
 /// When a ref's reflog is written: `core.logAllRefUpdates`, as git's `log_ref_setup` reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Policy {
@@ -161,16 +163,20 @@ impl IdentityConfig {
             {
                 continue;
             }
-            if let Some(key) = key_without_value(section.to_bstring().as_bstr())? {
+            if let Some(entry) = entries(&section)?
+                .iter()
+                .find(|entry| entry.value.is_none() && ["name", "email"].contains(&&*entry.key))
+            {
                 return Err(format!(
-                    "{section_name}.{key} without a value, on which git fails"
+                    "{section_name}.{} without a value, on which git fails",
+                    entry.key
                 ));
             }
             let body = section.body();
             if section_name == "user" {
                 // git reads every value of it as a boolean, and fails on one that is not.
                 for value in body.values("useConfigOnly") {
-                    if !value.is_empty() && !is_git_bool(value.as_bstr()) {
+                    if git_bool(Some(value.as_bstr())).is_none() {
                         return Err(format!(
                             "a value of user.useConfigOnly that git does not read: {value}"
                         ));
@@ -196,33 +202,6 @@ impl IdentityConfig {
         }
         Ok(identity)
     }
-}
-
-/// The first of the keys `name` and `email` that has no value (no `=`) in `section`, the text of
-/// one section. gix reads such a key like one with an empty value, so the section is parsed
-/// again to tell them apart.
-fn key_without_value(section: &BStr) -> Result<Option<&'static str>, String> {
-    use gix::config::parse::{EventRef, Events};
-
-    let events = Events::from_bytes(section, None)
-        .map_err(|err| format!("a section of the configuration that cannot be read: {err}"))?;
-    let mut pending: Option<&'static str> = None;
-    for event in events.sections().flat_map(|section| section.body()) {
-        match event {
-            EventRef::SectionValueName(name) => {
-                if pending.is_some() {
-                    return Ok(pending);
-                }
-                pending = ["name", "email"]
-                    .into_iter()
-                    .find(|key| name.eq_ignore_ascii_case(key.as_bytes()));
-            }
-            EventRef::KeyValueSeparator => pending = None,
-            EventRef::Newline(_) if pending.is_some() => return Ok(pending),
-            _ => {}
-        }
-    }
-    Ok(pending)
 }
 
 /// The committer of reflog lines: name, e-mail and, if `GIT_COMMITTER_DATE` gives it, the date
@@ -419,20 +398,6 @@ pub(crate) fn append(path: &Path, create: bool, line: &[u8]) -> std::io::Result<
         ));
     }
     Ok(true)
-}
-
-/// Whether git reads `value` as a boolean: a word it knows, or a number (with an optional `k`,
-/// `m` or `g`) that fits in an `int`, as `git_config_bool` reads it.
-fn is_git_bool(value: &gix::bstr::BStr) -> bool {
-    if gix::config::Boolean::try_from(value).is_err() {
-        return false;
-    }
-    match gix::config::Integer::try_from(value) {
-        Ok(number) => number
-            .to_decimal()
-            .is_some_and(|number| i32::try_from(number).is_ok()),
-        Err(_) => true,
-    }
 }
 
 #[cfg(test)]

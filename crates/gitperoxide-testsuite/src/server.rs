@@ -130,6 +130,8 @@ struct Shared {
     auth: Mutex<Vec<(String, Auth)>>,
     /// Redirects by path prefix below the root, applied after the credentials were accepted.
     redirects: Mutex<Vec<(String, Redirect)>>,
+    /// Path prefixes below the root whose receive-pack POST requests fail.
+    failing_posts: Mutex<Vec<String>>,
 }
 
 impl Server {
@@ -205,6 +207,16 @@ impl Server {
             .lock()
             .expect("redirect list")
             .push((prefix.to_owned(), redirect));
+    }
+
+    /// Answer receive-pack POST requests with 500, after reading them, for the repositories whose
+    /// path below the root starts with `prefix`.
+    pub fn fail_posts(&self, prefix: &str) {
+        self.shared
+            .failing_posts
+            .lock()
+            .expect("failing posts")
+            .push(prefix.to_owned());
     }
 
     /// The port the server listens on, on `127.0.0.1`.
@@ -401,6 +413,24 @@ fn serve<S: Read + Write>(shared: &Shared, stream: S) {
                 headers: Vec::new(),
                 body: b"forbidden\n".to_vec(),
             },
+            (None, _)
+                if head.method == "POST"
+                    && path.ends_with("/git-receive-pack")
+                    && shared
+                        .failing_posts
+                        .lock()
+                        .expect("failing posts")
+                        .iter()
+                        .any(|prefix| {
+                            path.trim_start_matches('/').starts_with(prefix.as_str())
+                        }) =>
+            {
+                Response {
+                    status: 500,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                }
+            }
             (None, _) => run_backend(shared, &head, body),
         };
         if !write_response(stream.get_mut(), &response, close) || close {

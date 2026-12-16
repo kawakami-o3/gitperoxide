@@ -205,8 +205,8 @@ fn run(
 ) -> (PushResult, State) {
     let fixture = fixture(format);
     let request = setup(&fixture);
-    let mut report = driver.push_all(&fixture.client, &request);
-    (report.results.pop().expect("one result"), fixture.state())
+    let report = driver.push_all(&fixture.client, &request);
+    (report.single().pop().expect("one result"), fixture.state())
 }
 
 /// Run the push with both drivers and return the result and state, after checking that they
@@ -293,7 +293,7 @@ fn untrusted_certificate_fails_before_any_request() {
         )
         .expect_err("the certificate is not trusted");
         assert!(
-            matches!(err, push::Error::Handshake(_)),
+            matches!(*err.error, push::Error::Handshake(_)),
             "{format:?}: {err:?}"
         );
     }
@@ -427,7 +427,7 @@ fn credentials_in_the_url_are_not_supported() {
             )
             .expect_err("credentials in the URL are refused");
             assert!(
-                matches!(err, push::Error::Unsupported(_)),
+                matches!(*err.error, push::Error::Unsupported(_)),
                 "{format:?} {userinfo}: {err:?}"
             );
             assert!(
@@ -457,7 +457,7 @@ fn forbidden_is_not_an_authentication_failure() {
         let err = push_with(&fixture, |p| p.with_credential_helpers())
             .expect_err("the remote forbids the push");
         assert!(
-            matches!(err, push::Error::Handshake(_)),
+            matches!(*err.error, push::Error::Handshake(_)),
             "{format:?}: {err:?}"
         );
     }
@@ -548,7 +548,7 @@ fn credentials_asked_for_only_on_the_post_request() {
 fn push_with(
     fixture: &Fixture,
     configure: impl FnOnce(push::Prepare<'_>) -> push::Prepare<'_>,
-) -> Result<push::Outcome, push::Error> {
+) -> Result<push::Outcome, push::Failure> {
     let ca_file = fixture.ca.ca_file().to_owned();
     let tls = fixture.tls;
     run_gitperoxide(
@@ -644,7 +644,7 @@ fn callback_is_called_with_the_request_context_then_store() {
         })
         .expect("push succeeds");
         assert!(
-            matches!(outcome.updates[0].status, push::Status::Ok),
+            matches!(outcome.destinations[0].updates[0].status, push::Status::Ok),
             "{format:?}"
         );
         let calls = calls.borrow();
@@ -704,7 +704,7 @@ fn callback_errors() {
         })
         .expect_err("no credentials");
         assert!(
-            matches!(err, push::Error::Authentication(_)),
+            matches!(*err.error, push::Error::Authentication(_)),
             "{format:?}: {err:?}"
         );
         assert_eq!(fixture.state().requests, [get("refs", None)], "{format:?}");
@@ -721,7 +721,7 @@ fn callback_errors() {
         })
         .expect("push succeeds");
         assert!(
-            matches!(outcome.updates[0].status, push::Status::Ok),
+            matches!(outcome.destinations[0].updates[0].status, push::Status::Ok),
             "{format:?}"
         );
         assert_eq!(
@@ -742,7 +742,7 @@ fn callback_errors() {
         })
         .expect_err("credentials refused");
         assert!(
-            matches!(err, push::Error::Authentication(_)),
+            matches!(*err.error, push::Error::Authentication(_)),
             "{format:?}: {err:?}"
         );
         assert_eq!(
@@ -763,7 +763,7 @@ fn callback_is_not_called_for_plain_http() {
         })
         .expect_err("credentials are not sent");
         assert!(
-            matches!(err, push::Error::Authentication(_)),
+            matches!(*err.error, push::Error::Authentication(_)),
             "{format:?}: {err:?}"
         );
         assert!(calls.borrow().is_empty(), "{format:?}");
@@ -779,7 +779,7 @@ fn without_credentials_nothing_is_sent() {
         fixture.helper(&token_helper());
         let err = push_with(&fixture, |p| p).expect_err("no credentials");
         assert!(
-            matches!(err, push::Error::Authentication(_)),
+            matches!(*err.error, push::Error::Authentication(_)),
             "{format:?}: {err:?}"
         );
         let state = fixture.state();

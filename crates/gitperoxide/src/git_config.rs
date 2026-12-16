@@ -1,0 +1,165 @@
+//! Reading configuration values as git reads them, where gix reads them in another way.
+
+use gix::bstr::{BStr, BString, ByteSlice};
+use gix::config::file::SectionRef;
+
+/// One line of a section: a key, in lower case, and its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub(crate) key: String,
+    /// `None` for a key without a value (no `=`), which git reads as true where it expects a
+    /// boolean, and fails on elsewhere.
+    pub(crate) value: Option<BString>,
+}
+
+/// The keys and values of `section`, in order.
+///
+/// gix reads a key without a value like one with an empty value, so the text of the section is
+/// parsed again to tell them apart.
+pub(crate) fn entries(section: &SectionRef<'_>) -> Result<Vec<Entry>, String> {
+    use gix::config::parse::{EventRef, Events};
+
+    let text = section.to_bstring();
+    let events = Events::from_bytes(&text, None)
+        .map_err(|err| format!("a section of the configuration that cannot be read: {err}"))?;
+    let mut keys: Vec<(String, bool)> = Vec::new();
+    for event in events.sections().flat_map(|section| section.body()) {
+        match event {
+            EventRef::SectionValueName(name) => {
+                keys.push((name.to_str_lossy().to_ascii_lowercase(), false));
+            }
+            EventRef::KeyValueSeparator => {
+                if let Some((_, has_value)) = keys.last_mut() {
+                    *has_value = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut entries: Vec<Entry> = Vec::with_capacity(keys.len());
+    for (key, has_value) in keys {
+        let value = if has_value {
+            // `values()` has an entry for each occurrence of the key, also without a value.
+            let occurrence = entries.iter().filter(|entry| entry.key == key).count();
+            let value = section.values(&key).into_iter().nth(occurrence);
+            Some(value.ok_or_else(|| format!("a value of {key} that cannot be read"))?)
+        } else {
+            None
+        };
+        entries.push(Entry { key, value });
+    }
+    Ok(entries)
+}
+
+/// The last entry of `key` (in lower case) in the sections `name` with `subsection`.
+pub(crate) fn last_entry(
+    config: &gix::config::File,
+    name: &str,
+    subsection: Option<&BStr>,
+    key: &str,
+) -> Result<Option<Entry>, String> {
+    let mut last = None;
+    for section in config.sections_by_name(name).into_iter().flatten() {
+        if section.header().subsection_name() != subsection || !section.contains_value_name(key) {
+            continue;
+        }
+        if let Some(entry) = entries(&section)?
+            .into_iter()
+            .rfind(|entry| entry.key == key)
+        {
+            last = Some(entry);
+        }
+    }
+    Ok(last)
+}
+
+/// The boolean git reads from `value`, as its `git_config_bool` does: true for a key without a
+/// value, and otherwise from a word it knows, or a number (with an optional `k`, `m` or `g`) that
+/// fits in an `int`. `None` for a value on which git fails.
+pub(crate) fn git_bool(value: Option<&BStr>) -> Option<bool> {
+    let Some(value) = value else {
+        return Some(true);
+    };
+    if value.is_empty() {
+        return Some(false);
+    }
+    let boolean = gix::config::Boolean::try_from(value).ok()?;
+    if let Ok(number) = gix::config::Integer::try_from(value) {
+        number
+            .to_decimal()
+            .and_then(|number| i32::try_from(number).ok())?;
+    }
+    Some(boolean.is_true())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> gix::config::File {
+        gix::config::File::try_from(text).expect("valid configuration")
+    }
+
+    #[test]
+    fn keys_without_a_value_are_told_apart_from_empty_values() {
+        let config = parse(
+            "[remote \"o\"]\n\turl\n\tURL =\n\turl = a # comment\n\tpush\n\
+             \turl = \"b;\" c\\\n d\n\tprune",
+        );
+        let section = config.sections().next().expect("one section");
+        let entries: Vec<(String, Option<String>)> = entries(&section)
+            .expect("readable")
+            .into_iter()
+            .map(|entry| (entry.key, entry.value.map(|value| value.to_string())))
+            .collect();
+        let entry = |key: &str, value: Option<&str>| (key.to_owned(), value.map(str::to_owned));
+        assert_eq!(
+            entries,
+            [
+                entry("url", None),
+                entry("url", Some("")),
+                entry("url", Some("a")),
+                entry("push", None),
+                entry("url", Some("b; c d")),
+                entry("prune", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_entry_counts() {
+        let config = parse(
+            "[http]\n\tv = 1\n[http \"u\"]\n\tv = 2\n[HTTP]\n\tV = 3\n\tother = 4\n[http]\n\tother",
+        );
+        let last = |subsection: Option<&str>, key| {
+            last_entry(&config, "http", subsection.map(|name| name.into()), key)
+                .expect("readable")
+                .map(|entry| entry.value.map(|value| value.to_string()))
+        };
+        assert_eq!(last(None, "v"), Some(Some("3".into())));
+        assert_eq!(last(Some("u"), "v"), Some(Some("2".into())));
+        assert_eq!(last(None, "other"), Some(None));
+        assert_eq!(last(None, "missing"), None);
+    }
+
+    #[test]
+    fn booleans_are_read_as_git_reads_them() {
+        for (value, expected) in [
+            ("", Some(false)),
+            ("true", Some(true)),
+            ("YES", Some(true)),
+            ("on", Some(true)),
+            ("off", Some(false)),
+            ("No", Some(false)),
+            ("0", Some(false)),
+            ("2", Some(true)),
+            ("-1", Some(true)),
+            ("1k", Some(true)),
+            ("4g", None),
+            ("maybe", None),
+        ] {
+            assert_eq!(git_bool(Some(value.into())), expected, "{value:?}");
+        }
+        assert_eq!(git_bool(None), Some(true));
+    }
+}

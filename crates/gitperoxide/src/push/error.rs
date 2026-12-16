@@ -1,25 +1,80 @@
 use std::fmt;
+use std::sync::Arc;
+
+use gix::bstr::BString;
+
+use super::Destination;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// A failure that prevents knowing the result of a push.
+/// A push that failed for at least one of its URLs.
 ///
-/// A ref the remote refuses is not an error; it is reported in [`super::Outcome`].
+/// [`Prepare::execute()`](super::Prepare::execute()) describes after which failures the next URL is
+/// tried.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Failure {
+    /// The first failure.
+    pub error: Arc<Error>,
+    /// One entry per URL that was tried, in order. Empty if the push failed before connecting to
+    /// any, in which case nothing was sent.
+    pub destinations: Vec<Destination>,
+    /// The URLs that were not tried, since the push stopped at an earlier one or was interrupted.
+    pub not_tried: Vec<BString>,
+}
+
+impl Failure {
+    pub(super) fn before_connecting(error: Error) -> Failure {
+        Failure {
+            error: Arc::new(error),
+            destinations: Vec::new(),
+            not_tried: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let failed = self.destinations.iter().find(|destination| {
+            destination
+                .error
+                .as_ref()
+                .is_some_and(|error| Arc::ptr_eq(error, &self.error))
+        });
+        match failed {
+            Some(destination) => write!(f, "could not push to {}", destination.url),
+            None => f.write_str("could not push"),
+        }
+    }
+}
+
+impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error.as_ref())
+    }
+}
+
+/// Why a push, or the push to one of its URLs, failed.
+///
+/// A ref the remote refuses is not an error; its [`Status`](super::Status) tells.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The requested push uses something gitperoxide does not support. No update was sent.
+    /// The push uses something gitperoxide does not support, or the configuration forbids it. No
+    /// update was sent to this URL.
     Unsupported(String),
     /// The name of a remote ref is not below `refs/`. Nothing was sent.
     InvalidRefName(gix::refs::FullName),
     /// An update is malformed, for example its expected value uses another object format than
     /// the repository. Nothing was sent.
     InvalidUpdate(String),
+    /// The configuration has no remote with this name.
+    RemoteNotFound(BString),
     /// The remote has no URL to push to.
     NoPushUrl,
     /// Connecting to the remote failed.
     Connect(BoxError),
-    /// Applying the transport configuration failed.
+    /// The transport configuration cannot be read or applied.
     Configure(BoxError),
     /// The remote requires credentials and none were accepted: none were configured or returned,
     /// the remote refused them, they would have been sent over plain http or to a host or port
@@ -50,11 +105,12 @@ pub enum Error {
     Io(std::io::Error),
     /// The remote's response did not follow the protocol.
     Protocol(String),
-    /// The remote could not unpack the pack it received; no ref was updated.
+    /// The remote could not unpack the pack it received; no ref was updated. The updates have the
+    /// status the remote reported for them, usually that it refused them.
     RemoteUnpack(String),
     /// The remote sent an error message instead of a result.
     Remote(String),
-    /// The push was interrupted before the request was sent.
+    /// The push was interrupted.
     Interrupted,
     /// Updating the local remote-tracking ref failed.
     ///
@@ -81,6 +137,7 @@ impl fmt::Display for Error {
                 write!(f, "remote ref name '{}' is not below refs/", name.as_bstr())
             }
             Error::InvalidUpdate(what) => write!(f, "invalid update: {what}"),
+            Error::RemoteNotFound(name) => write!(f, "there is no remote called '{name}'"),
             Error::NoPushUrl => f.write_str("the remote has no URL to push to"),
             Error::Connect(_) => f.write_str("could not connect to the remote"),
             Error::Configure(_) => f.write_str("could not configure the transport"),

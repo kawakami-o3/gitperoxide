@@ -281,8 +281,8 @@ impl Case<'_> {
     /// Push with `driver` on a fresh fixture.
     fn run(&self, driver: &dyn Driver, format: Format) -> (PushResult, State) {
         let fixture = self.fixture(format);
-        let mut report = driver.push_all(&fixture.client, &fixture.request());
-        let result = kind(&report.results.pop().expect("one result"));
+        let report = driver.push_all(&fixture.client, &fixture.request());
+        let result = kind(&report.single().pop().expect("one result"));
         let state = fixture.state();
         if driver.name() == "gitperoxide" {
             assert_credentials_stay(&fixture, &state, format);
@@ -291,7 +291,7 @@ impl Case<'_> {
     }
 
     /// Push with gitperoxide on a fresh fixture and return its own error.
-    fn gitperoxide_error(&self, format: Format) -> (push::Error, State) {
+    fn gitperoxide_error(&self, format: Format) -> (push::Failure, State) {
         let fixture = self.fixture(format);
         let err = push_with(&fixture, |prepare| prepare.with_credential_helpers())
             .expect_err("the push fails");
@@ -322,7 +322,7 @@ fn assert_credentials_stay(fixture: &Fixture, state: &State, format: Format) {
 fn push_with(
     fixture: &Fixture,
     configure: impl FnOnce(push::Prepare<'_>) -> push::Prepare<'_>,
-) -> Result<push::Outcome, push::Error> {
+) -> Result<push::Outcome, push::Failure> {
     let ca_file = fixture.ca.ca_file().to_owned();
     run_gitperoxide(
         &fixture.client,
@@ -633,7 +633,7 @@ fn redirects_after_authentication_are_not_followed_by_default() {
 
         let (err, state) = case.gitperoxide_error(format);
         assert!(
-            matches!(err, push::Error::Handshake(_)),
+            matches!(*err.error, push::Error::Handshake(_)),
             "{format:?}: {err:?}"
         );
         assert!(!state.pushed, "{format:?}");
@@ -745,7 +745,7 @@ fn a_downgrade_to_plain_http_is_not_followed() {
 
         let (err, state) = case.gitperoxide_error(format);
         assert!(
-            matches!(err, push::Error::Handshake(_)),
+            matches!(*err.error, push::Error::Handshake(_)),
             "{format:?}: {err:?}"
         );
         assert!(
@@ -771,7 +771,7 @@ fn extra_headers_stop_redirects() {
 
         let (err, state) = case.gitperoxide_error(format);
         assert!(
-            matches!(err, push::Error::Handshake(_)),
+            matches!(*err.error, push::Error::Handshake(_)),
             "{format:?}: {err:?}"
         );
         assert_eq!(state.requests.len(), 1, "{format:?}");
@@ -810,7 +810,7 @@ fn credentials_in_a_redirect_location_are_not_supported() {
                 }
                 let (err, state) = case.gitperoxide_error(format);
                 assert!(
-                    matches!(err, push::Error::Unsupported(_)),
+                    matches!(*err.error, push::Error::Unsupported(_)),
                     "{what}: {err:?}"
                 );
                 assert!(state.with_credentials().is_empty(), "{what}: {state:#?}");
@@ -884,7 +884,7 @@ fn callbacks_are_asked_about_the_new_location() {
         let err = push_with(&fixture, |p| p.with_credentials(recording(&calls)))
             .expect_err("credentials are not requested for another host");
         assert!(
-            matches!(err, push::Error::Authentication(_)),
+            matches!(*err.error, push::Error::Authentication(_)),
             "{format:?}: {err:?}"
         );
         assert!(calls.borrow().is_empty(), "{format:?}");

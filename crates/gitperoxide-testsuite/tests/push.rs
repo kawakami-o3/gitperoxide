@@ -9,7 +9,7 @@ use gitperoxide_testsuite::driver::{
     Driver, Expect, GitCli, Gitperoxide, PushRequest, PushResult, Rejection, Remote, UpdateSpec,
     push_with_gitperoxide, run_gitperoxide,
 };
-use gitperoxide_testsuite::git::{self, Format};
+use gitperoxide_testsuite::git::{self, Format, ReflogLine, remote_reflogs};
 use gitperoxide_testsuite::server::Server;
 
 const MAIN: &str = "refs/heads/main";
@@ -155,54 +155,9 @@ struct Post {
     pack: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ReflogLine {
-    name: String,
-    previous: String,
-    new: String,
-    message: String,
-}
-
-/// Read the reflogs below `refs/remotes/` from disk, so that refs git cannot resolve are included.
-fn remote_reflogs(repo: &Path) -> Vec<ReflogLine> {
-    let root = repo.join(".git/logs");
-    let mut files = Vec::new();
-    let mut dirs = vec![root.join("refs/remotes")];
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries {
-            let path = entry.expect("readable directory entry").path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    let mut lines = Vec::new();
-    for file in files {
-        let name = file
-            .strip_prefix(&root)
-            .expect("below the logs directory")
-            .to_str()
-            .expect("UTF-8 ref name")
-            .replace('\\', "/");
-        let content = std::fs::read_to_string(&file).expect("readable reflog");
-        for line in content.lines() {
-            let (header, message) = line.split_once('\t').unwrap_or((line, ""));
-            let mut fields = header.split(' ');
-            lines.push(ReflogLine {
-                name: name.clone(),
-                previous: fields.next().unwrap_or_default().to_owned(),
-                new: fields.next().unwrap_or_default().to_owned(),
-                message: message.to_owned(),
-            });
-        }
-    }
-    lines
+/// Why the push failed, if it did.
+fn error(result: &Result<push::Outcome, push::Failure>) -> Option<&push::Error> {
+    result.as_ref().err().map(|failure| &*failure.error)
 }
 
 fn path(p: &Path) -> &str {
@@ -290,13 +245,13 @@ fn compare_push(
         let request = setup(&fixture);
         let report = driver.push_all(&fixture.client, &request);
         let mut state = fixture.state();
-        state.remote_messages = report.remote_messages;
+        state.remote_messages = report.remote_messages.clone();
         for line in &mut state.remote_reflogs {
             if masked.contains(&line.name.as_str()) {
                 line.previous.clear();
             }
         }
-        (report.results, state)
+        (report.single(), state)
     });
     let comparable = |(results, state): &(Vec<PushResult>, State)| {
         let results: Vec<PushResult> = results
@@ -555,7 +510,7 @@ fn unsupported_updates_are_errors() {
         for (name, updates) in cases {
             let result = push_with_gitperoxide(&fixture.client, &fixture.named(), updates);
             assert!(
-                matches!(result, Err(push::Error::Unsupported(_))),
+                matches!(error(&result), Some(push::Error::Unsupported(_))),
                 "{format:?} {name}: {result:?}"
             );
             assert_eq!(fixture.state(), before, "{format:?} {name}");
@@ -612,7 +567,7 @@ fn invalid_pushes_are_errors() {
                 &mut gix::progress::Discard,
             );
             assert!(
-                matches!(result, Err(push::Error::InvalidUpdate(_))),
+                matches!(error(&result), Some(push::Error::InvalidUpdate(_))),
                 "{format:?} {name}: {result:?}"
             );
             assert_eq!(
@@ -856,7 +811,7 @@ fn ref_names_outside_refs_are_errors() {
             }],
         );
         assert!(
-            matches!(result, Err(push::Error::InvalidRefName(_))),
+            matches!(error(&result), Some(push::Error::InvalidRefName(_))),
             "{format:?}: {result:?}"
         );
         assert_eq!(fixture.state(), before, "{format:?}");
@@ -934,7 +889,9 @@ fn tracking_ref_name_conflicts_do_not_fail_the_push() {
             )
             .expect("the push succeeds");
             assert!(
-                outcome.updates[0].tracking_ref_error.is_some(),
+                outcome.destinations[0].updates[0]
+                    .tracking_ref_error
+                    .is_some(),
                 "{format:?} {name}: {outcome:?}"
             );
         }
@@ -1156,7 +1113,9 @@ fn symbolic_tracking_ref_cycles_and_dangling_targets() {
         )
         .expect("the push succeeds");
         assert!(
-            outcome.updates[0].tracking_ref_error.is_some(),
+            outcome.destinations[0].updates[0]
+                .tracking_ref_error
+                .is_some(),
             "{format:?} cycle: {outcome:?}"
         );
     }
@@ -1318,7 +1277,7 @@ fn expected_values_of_another_object_format_are_errors() {
         let requests = fixture.server.requests().len();
         let result = push_with_gitperoxide(&fixture.client, &fixture.named(), vec![update]);
         assert!(
-            matches!(result, Err(push::Error::InvalidUpdate(_))),
+            matches!(error(&result), Some(push::Error::InvalidUpdate(_))),
             "{format:?}: {result:?}"
         );
         assert_eq!(
@@ -2023,8 +1982,8 @@ fn atomic_pushes_stopped_where_git_reports_no_status() {
                 request.atomic = true;
                 let report = driver.push_all(&f.client, &request);
                 let mut state = f.state();
-                state.remote_messages = report.remote_messages;
-                (report.results, state)
+                state.remote_messages = report.remote_messages.clone();
+                (report.single(), state)
             });
             assert_eq!(git_state, state, "{format:?} {name}");
             assert_eq!(
@@ -2093,7 +2052,10 @@ fn unsupported_atomic_pushes_and_push_options_are_errors() {
             &mut gix::progress::Discard,
         );
         assert!(
-            matches!(result, Err(push::Error::MissingCapability("atomic"))),
+            matches!(
+                error(&result),
+                Some(push::Error::MissingCapability("atomic"))
+            ),
             "{format:?}: {result:?}"
         );
     }

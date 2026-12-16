@@ -14,6 +14,27 @@ A pure-Rust library built on [gitoxide](https://github.com/GitoxideLabs/gitoxide
 | `gitperoxide-testsuite` | Behaviour test suite using the git CLI as the reference (not published) |
 | `gitperoxide-libgit2-compare` | Records differences from libgit2's checkout (not published) |
 
+## Pushing
+
+`push::prepare(&repo, name)` pushes to a configured remote, and `push::prepare_url(&repo, url)`
+to a URL:
+
+```rust,ignore
+let result = gitperoxide::push::prepare(&repo, "origin".into())
+    .with_credentials(credentials)
+    .update(update)
+    .execute(&mut progress, &should_interrupt);
+```
+
+Like git, a push to a remote goes to each of its push URLs in turn, and the result has one
+`Destination` per URL with the status of every update. `execute()` returns `Outcome` if the push
+failed for none of the URLs; updates that a remote refused are reported there. Otherwise it
+returns `Failure`, which also tells what was pushed to the other URLs and which were not tried.
+
+Like git since 2.56, a push to a URL also updates the remote-tracking refs of the remote that
+pushes there, if there is exactly one. The documentation of the `push` module lists the settings
+that are read and those with which a push is refused.
+
 ## TLS
 
 No TLS implementation is enabled by default; choose one to push over https:
