@@ -362,12 +362,9 @@ fn url_pushes_update_the_tracking_refs_of_the_only_matching_remote() {
             false,
         ),
         (
-            "remote names git ignores",
+            "remote name git ignores",
             srv,
-            &format!(
-                "[remote \"/x\"]\nurl = {{base}}/srv.git\n{FETCH}\
-                 [remote \"\"]\nurl = {{base}}/srv.git\n{FETCH}"
-            ),
+            &format!("[remote \"/x\"]\nurl = {{base}}/srv.git\n{FETCH}"),
             false,
         ),
     ];
@@ -617,6 +614,32 @@ fn named_pushes_stop_or_continue_after_failures_as_git_does() {
         "origin",
         &config("other.git", "srv2.git"),
         nothing,
+        &[failed(), ok.clone()],
+        [false, true],
+        true,
+    );
+    check(
+        "first answers with protocol v2",
+        "origin",
+        &both,
+        |f| {
+            let lines = ["version 2\n", "agent=x\n"];
+            f.server.advertise("srv.git", &lines);
+        },
+        &[failed(), ok.clone()],
+        [false, true],
+        true,
+    );
+    check(
+        "first has an object format no one knows",
+        "origin",
+        &both,
+        |f| {
+            // git reads the ids of a format it does not know as SHA-1.
+            let zero = "0".repeat(40);
+            let line = format!("{zero} capabilities^{{}}\0report-status object-format=sha9\n");
+            f.server.advertise("srv.git", &[&line]);
+        },
         &[failed(), ok],
         [false, true],
         true,
@@ -990,28 +1013,50 @@ fn tracking_refs_follow_the_fetch_refspecs_as_git_does() {
     }
 }
 
-/// An intended difference: git 2.56 does not follow a negative refspec next to one with a pattern
-/// as it documents, in both directions.
+/// Intended differences: which remote-tracking refs are updated where git 2.56 does not follow its
+/// documentation, or a side effect of how it reads the configuration decides.
 #[test]
-fn negative_refspecs_next_to_patterns_exclude_what_they_name() {
+fn intended_differences_in_which_tracking_refs_are_updated() {
+    let srv = "url {base}/srv.git";
+    // Whether git updates `origin/main`, and whether gitperoxide does.
     let cases = [
-        ("excluded", "fetch = ^refs/heads/main\n", true, false),
         (
-            "another ref excluded",
-            "fetch = +refs/foo/*:refs/heads/*\nfetch = ^refs/foo/main\n",
+            "negative refspec next to a pattern",
+            "origin",
+            format!("{ORIGIN}fetch = ^refs/heads/main\n"),
+            true,
+            false,
+        ),
+        (
+            "negative refspec for another ref",
+            "origin",
+            format!("{ORIGIN}fetch = +refs/foo/*:refs/heads/*\nfetch = ^refs/foo/main\n"),
+            false,
+            true,
+        ),
+        (
+            "empty destination first",
+            "origin",
+            format!("[remote \"origin\"]\nurl = {{base}}/srv.git\nfetch = {MAIN}:\n{FETCH}"),
+            false,
+            true,
+        ),
+        (
+            "remote with an empty name",
+            srv,
+            format!("{ORIGIN}[remote \"\"]\nurl = {{base}}/srv.git\n"),
             false,
             true,
         ),
     ];
     for format in Format::ALL {
-        for (name, fetch, git_tracks, ours_tracks) in cases {
+        for (name, to, config, git_tracks, ours_tracks) in &cases {
             for (driver, tracks) in [
-                (&GitCli as &dyn Driver, git_tracks),
-                (&Gitperoxide, ours_tracks),
+                (&GitCli as &dyn Driver, *git_tracks),
+                (&Gitperoxide, *ours_tracks),
             ] {
                 let f = Fixture::new(format);
-                let config = format!("{ORIGIN}{fetch}");
-                let (results, state) = f.run(driver, &config, &f.request("origin"));
+                let (results, state) = f.run(driver, config, &f.request(to));
                 assert_eq!(results, [[PushResult::Ok]], "{format:?} {name}");
                 let value = if tracks { &f.c2 } else { &f.c1 };
                 assert_eq!(
@@ -1021,6 +1066,46 @@ fn negative_refspecs_next_to_patterns_exclude_what_they_name() {
                     driver.name()
                 );
             }
+        }
+    }
+}
+
+/// An intended difference: git takes the name of a remote without a `url` for a URL, so that
+/// `pushInsteadOf` may add a place to push to. gitperoxide pushes to the `pushurl` only.
+#[test]
+fn names_of_remotes_with_only_a_pushurl_are_not_rewritten() {
+    let config = format!(
+        "[remote \"origin\"]\npushurl = {{base}}/srv.git\n{FETCH}\
+         [url \"{{base}}/srv2.git\"]\npushInsteadOf = origin\n"
+    );
+    for (driver, srv2) in [(&GitCli as &dyn Driver, true), (&Gitperoxide, false)] {
+        let f = Fixture::new(Format::Sha1);
+        f.run(driver, &config, &f.request("origin"));
+        assert!(f.is_pushed("srv.git"), "{}", driver.name());
+        assert_eq!(f.is_pushed("srv2.git"), srv2, "{}", driver.name());
+    }
+}
+
+/// A URL that cannot be read may have a password in it, which the error does not show.
+#[test]
+fn errors_about_unreadable_urls_leave_the_password_out() {
+    for url in [
+        "https://u:se%zzcret@h/x",
+        "https://u:secret@h:port/x",
+        "https://u:secret@[h/x",
+        "https://u:secret@/x",
+        "https://u:secret@h h/x",
+    ] {
+        let f = Fixture::new(Format::Sha1);
+        f.configure(&format!("[remote \"origin\"]\nurl = \"{url}\"\n"));
+        for to in ["origin".to_owned(), format!("url {url}")] {
+            let failure = f.push(&to).expect_err(url);
+            assert!(
+                matches!(*failure.error, push::Error::Unsupported(_)),
+                "{url}: {failure:?}"
+            );
+            let text = format!("{failure} {failure:?} {}", failure.error);
+            assert!(!text.contains("cret"), "{text}");
         }
     }
 }

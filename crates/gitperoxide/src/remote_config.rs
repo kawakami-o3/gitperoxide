@@ -99,7 +99,9 @@ impl Remotes {
                 _ => {}
             }
         }
-        // git never finds a remote whose name is empty, though it fails on its settings.
+        // git 2.56 reads `[remote ""]` as remotes called `.url`, `.fetch` and so on, one for each
+        // key, which look like a side effect of how it handles names. They are left out here, after
+        // refusing the settings on which git fails.
         out.remotes.retain(|remote| !remote.name.is_empty());
         Ok(out)
     }
@@ -112,6 +114,9 @@ impl Remotes {
     /// The URLs a push to `remote` goes to, after rewriting: `pushurl` with `insteadOf` applied;
     /// without it, the results of applying `pushInsteadOf` to the `url`s it matches; and if there
     /// are none, every `url` with `insteadOf` applied.
+    ///
+    /// For a remote without a `url`, git also takes its name for one, so that a `pushInsteadOf`
+    /// that matches the name adds a URL to those of `pushurl`. This is not done here.
     pub(crate) fn push_urls(&self, remote: &Remote) -> Vec<BString> {
         if !remote.push_urls.is_empty() {
             return remote
@@ -189,7 +194,7 @@ impl Remote {
                     git_bool(value.as_ref().map(|value| value.as_bstr())).ok_or_else(|| {
                         format!(
                             "a value of remote.{}.{key} that git does not read: {}",
-                            self.name,
+                            shown(self.name.as_bstr()),
                             value.unwrap_or_default()
                         )
                     })?;
@@ -226,7 +231,7 @@ impl Remote {
                             .ok_or_else(|| {
                                 format!(
                                     "a refspec of remote.{}.{key} that is invalid in git: {value}",
-                                    self.name
+                                    shown(self.name.as_bstr())
                                 )
                             })?;
                         if key == "fetch" {
@@ -262,7 +267,17 @@ impl Remote {
 }
 
 fn no_value(section: &str, subsection: &BStr, key: &str) -> String {
+    let subsection = shown(subsection);
     format!("{section}.{subsection}.{key} without a value, on which git fails")
+}
+
+/// `subsection` for an error message: a URL that may have credentials in it is left out.
+fn shown(subsection: &BStr) -> &BStr {
+    if subsection.contains_str("://") && subsection.contains(&b'@') {
+        "<URL>".into()
+    } else {
+        subsection
+    }
 }
 
 /// Add `url` to `urls`; an empty one removes those before it.
@@ -376,6 +391,9 @@ impl Refspec {
     }
 
     /// The name the refspec stores `name` as, if it matches and stores it.
+    ///
+    /// An empty destination stores nothing, like a missing one. git 2.56 does not go on to the next
+    /// refspec after it.
     fn map(&self, name: &BStr) -> Option<BString> {
         let destination = self.destination.as_ref().filter(|name| !name.is_empty())?;
         let capture = self.capture(name)?;
@@ -622,6 +640,20 @@ mod tests {
         assert_eq!(name("x"), None);
         assert_eq!(name("y").as_deref(), Some("e"));
         assert_eq!(name("z"), None);
+    }
+
+    #[test]
+    fn messages_leave_credentials_out() {
+        for text in [
+            "[url \"https://u:secret@h/\"]\ninsteadOf",
+            "[url \"https://u:secret@h/\"]\npushInsteadOf",
+            "[remote \"https://u:secret@h/\"]\nurl",
+            "[remote \"https://u:secret@h/\"]\nmirror = maybe",
+            "[remote \"https://u:secret@h/\"]\nfetch = a..b",
+        ] {
+            let message = Remotes::from_config(&parse(text), SHA1).expect_err(text);
+            assert!(!message.contains("secret"), "{message}");
+        }
     }
 
     #[test]

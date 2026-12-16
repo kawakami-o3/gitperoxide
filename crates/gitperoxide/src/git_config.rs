@@ -21,7 +21,7 @@ pub(crate) fn entries(section: &SectionRef<'_>) -> Result<Vec<Entry>, String> {
 
     let text = section.to_bstring();
     let events = Events::from_bytes(&text, None)
-        .map_err(|err| format!("a section of the configuration that cannot be read: {err}"))?;
+        .map_err(|_| "a section of the configuration that cannot be read".to_owned())?;
     let mut keys: Vec<(String, bool)> = Vec::new();
     for event in events.sections().flat_map(|section| section.body()) {
         match event {

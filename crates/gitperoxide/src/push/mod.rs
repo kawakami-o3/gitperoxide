@@ -32,8 +32,23 @@
 //! # Remote-tracking refs
 //!
 //! For each update the remote accepted or already had, the remote-tracking ref that the remote's
-//! fetch refspecs map it to is updated. A ref that matches a negative fetch refspec has none;
-//! git 2.56 does not follow a negative refspec there in some cases, against its documentation.
+//! fetch refspecs map it to is updated.
+//!
+//! # Differences from git
+//!
+//! Besides the refusals above, these cases have another result than in git 2.56:
+//!
+//! - A ref that matches a negative fetch refspec has no remote-tracking ref. git does not follow
+//!   a negative refspec there in some cases, against its documentation.
+//! - A fetch refspec with an empty destination (`refs/heads/main:`) is passed over like one without
+//!   a destination, and the next one that matches applies. git updates no remote-tracking ref.
+//! - `[remote ""]` is no remote. git counts it as one that pushes to its `url`, so that a push to
+//!   that URL updates no remote-tracking refs if another remote has it, too.
+//! - For a remote with a `pushurl` and no `url`, git also takes the name of the remote for a URL
+//!   when it applies `pushInsteadOf` and `transfer.credentialsInUrl`. Here only the `pushurl`
+//!   counts.
+//! - After a server that answers with the "dumb" HTTP protocol, git goes on to the next push URL.
+//!   Here the push stops.
 
 mod error;
 mod objects;
@@ -546,8 +561,9 @@ fn target(
 ) -> Result<Target, Error> {
     use gix::url::Scheme;
 
+    // The error of gix has the whole URL in it, with any password.
     let url = gix::url::parse(written.as_bstr())
-        .map_err(|err| Error::Unsupported(format!("a URL that gix cannot read: {err}")))?;
+        .map_err(|_| Error::Unsupported("a push URL that gix cannot read".into()))?;
     let reachable: &[&str] = match url.scheme {
         Scheme::Https => &["https"],
         // A redirect may lead from http to https, but not back.
