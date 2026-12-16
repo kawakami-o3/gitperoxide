@@ -85,7 +85,7 @@
 //!
 //! # Conversions
 //!
-//! Regular and executable files are written converted as git 2.54 converts them: line endings by
+//! Regular and executable files are written converted as git 2.56 converts them: line endings by
 //! the `text`, `eol` and `crlf` attributes, `core.autocrlf` and `core.eol`, and `$Id$` by the
 //! `ident` attribute. gix's filter pipeline makes the conversions, which give the bytes that git
 //! writes. As with git, the attributes of a file to write come from the `.gitattributes` files of

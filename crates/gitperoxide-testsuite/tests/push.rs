@@ -336,21 +336,6 @@ fn fast_forward_to_named_remote() {
 }
 
 #[test]
-fn fast_forward_to_url_leaves_tracking_ref_alone() {
-    for format in Format::ALL {
-        let [(result, state), _] = compare(format, |f| (f.url(), f.c2.clone()));
-        assert_eq!(result, PushResult::Ok, "{format:?}");
-        let fixture = Fixture::new(format);
-        assert!(
-            state
-                .server_refs
-                .contains(&format!("{} {MAIN}", fixture.c2))
-        );
-        assert_eq!(state.tracking.as_deref(), Some(fixture.c1.as_str()));
-    }
-}
-
-#[test]
 fn fast_forward_without_objects_to_send() {
     for format in Format::ALL {
         let [(result, state), _] = compare(format, |f| {

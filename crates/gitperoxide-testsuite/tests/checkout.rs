@@ -1218,7 +1218,7 @@ fn sparse_checkouts_are_not_supported() {
     });
 }
 
-/// git 2.54 as built for macOS refuses to work in such a repository ("compatibility hash
+/// git 2.56 as built for macOS refuses to work in such a repository ("compatibility hash
 /// algorithm support requires Rust"), so the state is compared without it.
 #[test]
 fn compat_object_formats_are_not_supported() {
@@ -2257,8 +2257,9 @@ scenarios! {
         ok(), Differ(Seen::Ok, Unsupported);
     // Conversions that are not supported.
     co6_driver_smudge: "co6_driver_smudge" => ours_unsupported(), ours_unsupported();
+    // The driver cannot be started and is not required, so git writes the file unconverted.
     co6_driver_process: "co6_driver_process" =>
-        git_fails_ours_unsupported(), git_fails_ours_unsupported();
+        Differ(Seen::Ok, Unsupported), Differ(Seen::Ok, Unsupported);
     co6_driver_touched: "co6_driver_touched" => ok(), Differ(Seen::Ok, Unsupported);
     co6_encoding: "co6_encoding" => ours_unsupported(), ours_unsupported();
     co6_encoding_without_value: "co6_encoding_without_value" =>

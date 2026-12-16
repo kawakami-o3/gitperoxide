@@ -17,10 +17,10 @@ runs:
       shell: pwsh
       run: |
         @(
-          'GIT_VERSION=2.54.0'
-          'GIT_SOURCE_SHA256=f689162364c10de79ef89aa8dbf48731eb057e34edbbd20aca510ce0154681a3'
-          'GIT_WINDOWS_URL=https://github.com/git-for-windows/git/releases/download/v2.54.0.windows.1/PortableGit-2.54.0-64-bit.7z.exe'
-          'GIT_WINDOWS_SHA256=bea006a6cc69673f27b1647e84ab3a68e912fbc175ab6320c5987e012897f311'
+          'GIT_VERSION=2.56.1'
+          'GIT_SOURCE_SHA256=f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f'
+          'GIT_WINDOWS_URL=https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/PortableGit-2.56.1-64-bit.7z.exe'
+          'GIT_WINDOWS_SHA256=9dd04a608ceb5f6ab32a73709e0ecb159d211da71b697c45ff81f6dd0c6b49c7'
         ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
     # Linux and macOS: build the release from source, with curl for the HTTP(S) pushes of the

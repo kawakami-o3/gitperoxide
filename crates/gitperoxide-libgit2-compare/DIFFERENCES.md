@@ -8,7 +8,7 @@ had.
 
 The list comes from the test in `tests/local_changes.rs`, which runs every checkout scenario with
 local changes of `gitperoxide-testsuite` (`src/local_changes.rs`) in a SHA-1 repository, once with
-git 2.54 and once with git2 0.20.4 (libgit2 1.9.7, `Repository::checkout_tree` with the target
+git 2.56 and once with git2 0.20.4 (libgit2 1.9.7, `Repository::checkout_tree` with the target
 commit, which writes the index and leaves `HEAD` alone). It compares whether the checkout
 succeeded, `git ls-files -s` afterwards, and the files in the worktree, where the `.git` of a
 nested repository (a submodule's) is compared by whether it is a file or a directory only. The
@@ -178,7 +178,6 @@ attribute files that git reads in another way than gix).
 | `co6_ident_rewritten` (`safe()`) | A file that git wrote with `ident` has another id of the same length in its `$Id: <id> $`; the target changes it. | Refuses: the file is not up to date. | Succeeds and writes the target's file. |
 | `co6_ident_rewritten_kept` (`force()`) | As `co6_ident_rewritten`, the target keeps the file. | Writes the file again with its id. gitperoxide refuses it as unsupported. | Leaves it as it is. |
 | `co6_touched_crlf` (`safe()`) | A file that git wrote with CRLF was only touched; the target changes it. | git refuses: the file is not up to date. gitperoxide succeeds, as git2 does. | Succeeds and writes the target's file. |
-| `co6_driver_process` (both modes) | The target applies a process filter driver whose command fails. | Fails; nothing changes. gitperoxide refuses it as unsupported. | Succeeds and writes the files without the driver. |
 | `co6_encoding` (both modes) | The target applies `working-tree-encoding=UTF-16`. | Writes the files in UTF-16 with a byte order mark, the `.gitattributes` too. gitperoxide refuses it as unsupported. | Writes them as they are in the blobs. |
 | `co6_encoding_without_value` (both modes) | The target applies `working-tree-encoding` without a value. | Fails; nothing changes. gitperoxide refuses it as unsupported. | Succeeds and writes the files as they are in the blobs. |
 | `co6_ident_expanded_space` (both modes) | The target writes a file with `ident` whose blob has `$Id: foo bar $`. | Leaves it as it is. gitperoxide refuses it as unsupported. | Replaces it with the blob's id. |

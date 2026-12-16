@@ -2,7 +2,7 @@
 //! `ident`, done by gix's filter pipeline without filter drivers, and the checks that keep them
 //! the same as git's.
 //!
-//! git 2.54 and gix 0.91 convert the same way for `text`, `eol`, `crlf`, `core.autocrlf`,
+//! git 2.56 and gix 0.91 convert the same way for `text`, `eol`, `crlf`, `core.autocrlf`,
 //! `core.eol` and `ident`, except for the cases these checks refuse: filter drivers, which are
 //! never run, `working-tree-encoding`, an `ident` blob that has `$Id:` in it, and settings and
 //! attribute files that git reads in another way than gix.
