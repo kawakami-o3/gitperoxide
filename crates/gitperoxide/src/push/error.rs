@@ -68,8 +68,9 @@ pub enum Error {
     /// An update is malformed, for example its expected value uses another object format than
     /// the repository. Nothing was sent.
     InvalidUpdate(String),
-    /// The configuration has no remote with this name.
-    RemoteNotFound(BString),
+    /// The configuration has no remote with the name given. The name is not repeated here, since it
+    /// may be a URL with credentials, passed by mistake.
+    RemoteNotFound,
     /// The remote has no URL to push to.
     NoPushUrl,
     /// Connecting to the remote failed.
@@ -137,7 +138,7 @@ impl fmt::Display for Error {
                 write!(f, "remote ref name '{}' is not below refs/", name.as_bstr())
             }
             Error::InvalidUpdate(what) => write!(f, "invalid update: {what}"),
-            Error::RemoteNotFound(name) => write!(f, "there is no remote called '{name}'"),
+            Error::RemoteNotFound => f.write_str("the configuration has no remote with this name"),
             Error::NoPushUrl => f.write_str("the remote has no URL to push to"),
             Error::Connect(_) => f.write_str("could not connect to the remote"),
             Error::Configure(_) => f.write_str("could not configure the transport"),

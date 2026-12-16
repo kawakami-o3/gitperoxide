@@ -55,7 +55,9 @@ impl Remotes {
                             "pushinsteadof" => &mut out.push_rewrites,
                             _ => continue,
                         };
-                        let value = value.ok_or_else(|| no_value("url", base, &key))?;
+                        let value = value.ok_or_else(|| {
+                            format!("url.<base>.{key} without a value, on which git fails")
+                        })?;
                         match list.iter_mut().find(|(name, _)| name == base) {
                             Some((_, prefixes)) => prefixes.push(value),
                             None => list.push((base.to_owned(), vec![value])),
@@ -193,9 +195,8 @@ impl Remote {
                 let on =
                     git_bool(value.as_ref().map(|value| value.as_bstr())).ok_or_else(|| {
                         format!(
-                            "a value of remote.{}.{key} that git does not read: {}",
-                            shown(self.name.as_bstr()),
-                            value.unwrap_or_default()
+                            "a value of remote.{}.{key} that git does not read",
+                            shown(self.name.as_bstr())
                         )
                     })?;
                 if key == "mirror" {
@@ -230,7 +231,7 @@ impl Remote {
                         let refspec = Refspec::parse(value.as_bstr(), operation, object_hash)
                             .ok_or_else(|| {
                                 format!(
-                                    "a refspec of remote.{}.{key} that is invalid in git: {value}",
+                                    "a refspec of remote.{}.{key} that is invalid in git",
                                     shown(self.name.as_bstr())
                                 )
                             })?;
@@ -271,12 +272,14 @@ fn no_value(section: &str, subsection: &BStr, key: &str) -> String {
     format!("{section}.{subsection}.{key} without a value, on which git fails")
 }
 
-/// `subsection` for an error message: a URL that may have credentials in it is left out.
-fn shown(subsection: &BStr) -> &BStr {
-    if subsection.contains_str("://") && subsection.contains(&b'@') {
-        "<URL>".into()
-    } else {
+/// `subsection` for an error message. Messages must not show credentials, which a URL used as a
+/// name may have in it, so only a plain name is shown; values of settings are not shown at all.
+pub(crate) fn shown(subsection: &BStr) -> &BStr {
+    let is_plain = |byte: &u8| byte.is_ascii_alphanumeric() || b"-_./".contains(byte);
+    if subsection.iter().all(is_plain) {
         subsection
+    } else {
+        "<name>".into()
     }
 }
 
@@ -503,9 +506,8 @@ pub(crate) fn is_protocol_allowed(
             return Ok(false);
         }
         match config.string("gitoxide.allow.protocolFromUser") {
-            Some(value) => git_bool(Some(value.as_bstr())).ok_or_else(|| {
-                format!("a value of GIT_PROTOCOL_FROM_USER that git does not read: {value}")
-            }),
+            Some(value) => git_bool(Some(value.as_bstr()))
+                .ok_or_else(|| "a value of GIT_PROTOCOL_FROM_USER that git does not read".into()),
             None => Ok(true),
         }
     } else {
@@ -530,9 +532,7 @@ pub(crate) fn check_http(config: &gix::config::File) -> Result<(), String> {
                 ("followredirects", Some(value))
                     if value != "initial" && git_bool(Some(value.as_bstr())).is_none() =>
                 {
-                    return Err(format!(
-                        "a value of http.followRedirects that git does not read: {value}"
-                    ));
+                    return Err("a value of http.followRedirects that git does not read".into());
                 }
                 _ => {}
             }
@@ -645,6 +645,11 @@ mod tests {
     #[test]
     fn messages_leave_credentials_out() {
         for text in [
+            "[url \"u:secret@h:\"]\ninsteadOf",
+            "[url \"https://u:secret\"]\ninsteadOf",
+            "[url \"https://h/?token=secret\"]\ninsteadOf",
+            "[remote \"o\"]\nfetch = https://u:secret@h/x",
+            "[remote \"o\"]\nprune = https://u:secret@h/x",
             "[url \"https://u:secret@h/\"]\ninsteadOf",
             "[url \"https://u:secret@h/\"]\npushInsteadOf",
             "[remote \"https://u:secret@h/\"]\nurl",

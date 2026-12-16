@@ -704,6 +704,15 @@ fn failures_tell_the_result_of_every_url() {
         &failure.destinations[0].updates[0].status,
         push::Status::Rejected(push::Rejection::Remote(_))
     ));
+
+    let (_, result) = push(&config(srv, srv2), &|f| {
+        f.server.advertise("srv.git", &["version 2\n", "agent=x\n"]);
+    });
+    let failure = result.expect_err("protocol v2 has no push");
+    assert!(
+        matches!(&*failure.error, push::Error::Protocol(message) if message.contains("v2")),
+        "{failure:?}"
+    );
 }
 
 /// The push does not go on to the next URL after it was interrupted.
@@ -946,7 +955,7 @@ fn missing_remotes_and_urls_are_errors() {
     for name in ["missing", "", "/x"] {
         let failure = f.push(name).expect_err("there is no such remote");
         assert!(
-            matches!(*failure.error, push::Error::RemoteNotFound(_)),
+            matches!(*failure.error, push::Error::RemoteNotFound),
             "{name}: {failure:?}"
         );
     }
@@ -1086,27 +1095,54 @@ fn names_of_remotes_with_only_a_pushurl_are_not_rewritten() {
     }
 }
 
-/// A URL that cannot be read may have a password in it, which the error does not show.
+/// Errors do not show passwords from the configuration or from a URL passed as a name, whether as
+/// text or as debug output.
 #[test]
-fn errors_about_unreadable_urls_leave_the_password_out() {
+fn errors_leave_passwords_out() {
+    let mut cases: Vec<(String, String)> = Vec::new();
     for url in [
         "https://u:se%zzcret@h/x",
         "https://u:secret@h:port/x",
         "https://u:secret@[h/x",
         "https://u:secret@/x",
         "https://u:secret@h h/x",
+        "https://u:secret@h/x",
     ] {
+        let config = format!("[remote \"origin\"]\nurl = \"{url}\"\n");
+        cases.push(("origin".into(), config.clone()));
+        cases.push((format!("url {url}"), config));
+    }
+    let name = "https://u:secret@h/x";
+    for (to, config) in [
+        (name, String::new()),
+        (name, format!("[remote \"{name}\"]\nurl = a\nmirror\n")),
+        (name, format!("[remote \"{name}\"]\nurl = a\nvcs = x\n")),
+        (
+            "https://u:secret@h/x.a",
+            format!("[remotes \"{name}\"]\na = origin\n"),
+        ),
+        ("origin", "[http]\nproxy = http://u:se%zzcret@p:1\n".into()),
+        ("origin", "proxy = http://u:secret@p:bad\n".into()),
+        ("origin", format!("[url \"{name}\"]\ninsteadOf\n")),
+        ("origin", format!("[http]\nfollowRedirects = {name}\n")),
+    ] {
+        cases.push((to.into(), format!("{ORIGIN}{config}")));
+    }
+    for (to, config) in cases {
         let f = Fixture::new(Format::Sha1);
-        f.configure(&format!("[remote \"origin\"]\nurl = \"{url}\"\n"));
-        for to in ["origin".to_owned(), format!("url {url}")] {
-            let failure = f.push(&to).expect_err(url);
-            assert!(
-                matches!(*failure.error, push::Error::Unsupported(_)),
-                "{url}: {failure:?}"
-            );
-            let text = format!("{failure} {failure:?} {}", failure.error);
-            assert!(!text.contains("cret"), "{text}");
+        f.configure(&config);
+        let failure = f.push(&to).expect_err(&config);
+        assert!(
+            failure.destinations.is_empty(),
+            "{to} {config}: {failure:?}"
+        );
+        let mut text = format!("{failure:?}");
+        let mut source: Option<&dyn std::error::Error> = Some(&failure);
+        while let Some(error) = source {
+            text.push_str(&format!("\n{error}"));
+            source = error.source();
         }
+        assert!(!text.contains("cret"), "{to} {config}: {text}");
     }
 }
 

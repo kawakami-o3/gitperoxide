@@ -466,20 +466,19 @@ fn plan(repo: &gix::Repository, to: &To, updates: &[Update]) -> Result<Plan, Err
     let (urls, fetch_urls, remote_name, tracking) = match to {
         To::Remote(name) => {
             let name = name.as_bstr();
+            let shown = remote_config::shown(name);
             if remote_config::is_group(config, name).map_err(Error::Unsupported)? {
                 return Err(Error::Unsupported(format!(
-                    "the group of remotes {name} (remotes.{name})"
+                    "the group of remotes {shown} (remotes.{shown})"
                 )));
             }
-            let remote = remotes
-                .find(name)
-                .ok_or_else(|| Error::RemoteNotFound(name.to_owned()))?;
+            let remote = remotes.find(name).ok_or(Error::RemoteNotFound)?;
             if remote.vcs {
-                return Err(Error::Unsupported(format!("remote.{name}.vcs")));
+                return Err(Error::Unsupported(format!("remote.{shown}.vcs")));
             }
             if remote.mirror {
                 return Err(Error::Unsupported(format!(
-                    "remote.{name}.mirror, with which git refuses to push given refs"
+                    "remote.{shown}.mirror, with which git refuses to push given refs"
                 )));
             }
             (
@@ -592,7 +591,8 @@ fn target(
     }
     let mut options = match repo
         .transport_options(url.to_bstring().as_bstr(), remote_name)
-        .map_err(Error::boxed(Error::Configure))?
+        // The error of gix has the value in it, such as a proxy URL with its password.
+        .map_err(|_| Error::Configure("an http or proxy setting that gix cannot read".into()))?
     {
         Some(options) => match options.downcast::<http::Options>() {
             Ok(options) => *options,
