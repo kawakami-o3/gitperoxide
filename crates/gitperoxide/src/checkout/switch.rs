@@ -16,7 +16,7 @@ use gix::refs::{FullName, FullNameRef, Target};
 use super::{Error, Mode, Operation, Outcome};
 use crate::ref_update::{MAX_REFS_READ, lock_timeouts};
 use crate::reflog;
-use crate::worktrees;
+use crate::worktrees::{self, Incomplete};
 
 /// What `HEAD` is moved to.
 pub(super) enum Goal {
@@ -379,7 +379,7 @@ fn check_worktrees(
     branch: &FullNameRef,
     end: Option<&FullName>,
 ) -> Result<(), Error> {
-    let others = worktrees::others(repo)?;
+    let others = worktrees::others(repo, Incomplete::Refuse)?;
 
     let short = branch
         .as_bstr()
@@ -387,7 +387,7 @@ fn check_worktrees(
         .unwrap_or_default();
     let hex_name = short.len() >= 4 && short.iter().all(u8::is_ascii_hexdigit);
     for (git_dir, worktree) in others {
-        let (names, hex_content) = worktrees::used_names(repo, &git_dir)?;
+        let (names, hex_content) = worktrees::used_names(repo, &git_dir, Incomplete::Refuse)?;
         let used = names
             .iter()
             .any(|name| name == branch.as_bstr() || end.is_some_and(|end| name == end.as_bstr()));

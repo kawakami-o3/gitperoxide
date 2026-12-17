@@ -108,6 +108,20 @@ pub(crate) fn boolean(
         .ok_or_else(|| format!("a value of {name}.{key} that git does not read"))
 }
 
+/// Refuse a repository whose refs are not stored in files. gix opens it, but reads no refs and
+/// writes files that git does not read.
+pub(crate) fn check_ref_storage(config: &gix::config::File) -> Result<(), String> {
+    if let Some(entry) = last_entry(config, "extensions", None, "refstorage")?
+        && entry.value.is_none_or(|value| value != "files")
+    {
+        return Err("refs stored in another format than files (extensions.refStorage)".into());
+    }
+    if std::env::var_os("GIT_REFERENCE_BACKEND").is_some_and(|value| value != "files") {
+        return Err("refs stored in another format than files (GIT_REFERENCE_BACKEND)".into());
+    }
+    Ok(())
+}
+
 /// Refuse a `core.sharedRepository` that gives files other permissions than the umask.
 pub(crate) fn check_shared_repository(config: &gix::config::Snapshot<'_>) -> Result<(), String> {
     // git reads the key without a value as `true`, which shares the repository with the group.

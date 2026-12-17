@@ -18,6 +18,8 @@
 //!
 //! - gix does not fully trust the repository, such as one owned by another user that
 //!   `safe.directory` does not list, where git refuses to work,
+//! - the refs are stored in another format than files (`extensions.refStorage`, or
+//!   `GIT_REFERENCE_BACKEND`), which gix does not read,
 //! - the settings of any remote, branch or URL rewrite have a value, or lack one, on which git
 //!   fails when it reads them,
 //! - `remotes.<name>` makes the name a group of remotes, `remote.<name>.vcs` names a program for
@@ -965,7 +967,7 @@ fn send(
     let null = gix::ObjectId::null(repo.object_hash());
     let mut writer = transport
         .request(WriteMode::Binary, MessageKind::Flush, false)
-        .map_err(Error::boxed(Error::Transport))?;
+        .map_err(|err| Error::Transport(crate::redact::error(err)))?;
     for (index, command) in commands.iter().enumerate() {
         use std::io::Write;
         let mut line = BString::from(format!(
@@ -1008,7 +1010,10 @@ fn send(
     let report = report::read(&mut response, side_band, progress).map_err(|err| match err {
         // The remote asked for credentials only now; the handshake is the only place where gix
         // obtains them.
-        Error::Io(err) if requires_authentication(&err) => Error::Authentication(err.into()),
+        Error::Io(err) if requires_authentication(&err) => {
+            Error::Authentication(crate::redact::error(err))
+        }
+        Error::Io(err) => Error::Io(crate::redact::io(err)),
         err => err,
     })?;
     drop(response);

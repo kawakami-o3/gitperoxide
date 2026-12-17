@@ -32,6 +32,7 @@ mod git_config;
 mod hooks;
 pub mod pull;
 pub mod push;
+mod redact;
 mod ref_update;
 mod reflog;
 mod remote_config;

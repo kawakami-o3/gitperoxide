@@ -10,7 +10,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::protocol::transport::client::blocking_io::{Transport, http};
 use gix::protocol::transport::{Protocol, Service};
 
-use crate::remote_config;
+use crate::{redact, remote_config};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -102,6 +102,7 @@ pub(crate) fn check_repository(
                 .into(),
         ));
     }
+    crate::git_config::check_ref_storage(config).map_err(Error::Unsupported)?;
     if config.string("extensions.compatObjectFormat").is_some() {
         return Err(Error::Unsupported(
             "repositories with extensions.compatObjectFormat".into(),
@@ -206,7 +207,7 @@ pub(crate) fn connect(
             ..Default::default()
         },
     )
-    .map_err(|err| Error::Connect(err.into()))?;
+    .map_err(|err| Error::Connect(redact::error(err)))?;
     configure_transport(purpose, &mut *transport, options, configure_client)?;
 
     let mut auth_failed = false;
@@ -245,9 +246,9 @@ pub(crate) fn connect(
         if redirected_userinfo {
             Error::Unsupported(REDIRECT_USERINFO.into())
         } else if auth_failed || err.is_unauthenticated() {
-            Error::Authentication(err.into())
+            Error::Authentication(redact::error(err))
         } else {
-            Error::Handshake(err.into())
+            Error::Handshake(redact::error(err))
         }
     })?;
     // After a redirect, gix sends later requests to the new location. reqwest would turn a
@@ -419,7 +420,7 @@ fn configure_transport(
     options.backend = Some(Arc::new(Mutex::new(reqwest_options)));
     transport
         .configure(&options)
-        .map_err(|err| Error::Configure(err.into()))
+        .map_err(|err| Error::Configure(redact::error(err)))
 }
 
 #[cfg(test)]

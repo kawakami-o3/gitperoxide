@@ -8,7 +8,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// Why a fetch, or the update of one ref, failed.
 ///
-/// Messages show neither URLs nor values of settings, which may have credentials in them.
+/// The messages show neither URLs nor values of settings, which may have credentials in them. Those
+/// of the sources, from gix and reqwest, may show URLs, without user names, passwords and queries.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {

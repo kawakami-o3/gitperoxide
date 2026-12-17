@@ -26,6 +26,10 @@
 //!
 //! - gix does not fully trust the repository, such as one owned by another user that
 //!   `safe.directory` does not list, where git refuses to work,
+//! - the refs are stored in another format than files (`extensions.refStorage`, or
+//!   `GIT_REFERENCE_BACKEND`), which gix does not read,
+//! - an administration file of a worktree cannot be read, or its `HEAD` is a symbolic link or
+//!   leads to a ref that only that worktree has,
 //! - a setting has a value, or lacks one, on which git fails when it reads it,
 //! - `remotes.<name>` makes the name a group of remotes, or `remote.<name>.vcs` names a program,
 //! - `transfer.credentialsInUrl` or `protocol.allow` (also per protocol, and
@@ -35,6 +39,9 @@
 //! - `remote.<name>.serverOption` is set, or `core.sharedRepository` gives files other permissions
 //!   than the umask,
 //! - git would run a `reference-transaction` hook, unless [`Prepare::skip_hooks()`] is used.
+//!
+//! It fails after the remote's refs were listed, before objects are received, if a reflog line is
+//! to be written and the configured committer is empty or has characters that git removes.
 //!
 //! The remote being a shallow repository makes it fail too, if that would make the local one
 //! shallow.
@@ -46,7 +53,13 @@
 //! - Refs are pruned after objects were received, not before, so that a failed fetch removes
 //!   nothing. The branch that `HEAD` of a bare repository points to, and those that worktrees use,
 //!   are not pruned.
-//! - A ref that changed while objects were received is not overwritten.
+//! - With pruning, a ref that a refspec with a short source names (`main:refs/remotes/o/main`) is
+//!   updated. git removes it first, and then fails to update it.
+//! - An object id in a refspec whose object is there is stored without asking the remote for it.
+//!   Over protocol v0 and v1, git fails if another object is missing.
+//! - A ref whose file is empty is written again. git fails.
+//! - A ref that changed while objects were received is not overwritten, nor is a branch that was
+//!   checked out meanwhile.
 //! - Where `core.ignoreCase` is set, a ref whose name differs from that of another one only in
 //!   case is not stored, as both would be the same file ([`Rejection::CaseConflict`]).
 //! - Fetching into a branch that is checked out is also refused if the refspec names a symbolic
@@ -354,13 +367,15 @@ impl Prepare<'_> {
         drop(receiver);
         check_interrupt(should_interrupt)?;
 
+        updater.in_use.refresh(repo, &updater.refs)?;
+
         let received = map
             .iter()
             .chain(tags.iter().filter(|_| tags_error.is_none()));
         let lines: Vec<fetch_head::Line<'_>> = received
             .map(|mapping| fetch_head::Line {
                 id: mapping.id,
-                merge: mapping.merge && connected::commit(repo, mapping.id).is_some(),
+                merge: is_merged(repo, mapping),
                 remote: mapping.remote.as_bstr(),
             })
             .collect();
@@ -375,14 +390,14 @@ impl Prepare<'_> {
         let mut refs = Vec::with_capacity(map.len() + tags.len());
         for mapping in &map {
             let (old, status) = updater.update(mapping);
-            refs.push(outcome(mapping, old, status));
+            refs.push(outcome(repo, mapping, old, status));
         }
         for tag in &tags {
             let (old, status) = match &tags_error {
                 Some(err) => (None, Status::Failed(err.clone())),
                 None => updater.update(tag),
             };
-            refs.push(outcome(tag, old, status));
+            refs.push(outcome(repo, tag, old, status));
         }
         if let Some(head) = &remote_head {
             updater.set_remote_head(head);
@@ -396,13 +411,23 @@ impl Prepare<'_> {
     }
 }
 
-fn outcome(mapping: &Mapping, old: Option<ObjectId>, status: Status) -> RefOutcome {
+/// Whether `FETCH_HEAD` marks it as to be merged, which only what leads to a commit can be.
+fn is_merged(repo: &gix::Repository, mapping: &Mapping) -> bool {
+    mapping.merge && connected::commit(repo, mapping.id).is_some()
+}
+
+fn outcome(
+    repo: &gix::Repository,
+    mapping: &Mapping,
+    old: Option<ObjectId>,
+    status: Status,
+) -> RefOutcome {
     RefOutcome {
         remote_ref: mapping.remote.clone(),
         local_ref: mapping.local.clone(),
         old,
         new: mapping.id,
-        for_merge: mapping.merge,
+        for_merge: is_merged(repo, mapping),
         status,
     }
 }
@@ -462,10 +487,7 @@ fn plan<'repo>(
     let refs = Refs::read(repo, ignore_case).map_err(Error::Objects)?;
     let settings =
         Settings::read(repo, config, &remotes, remote, &refs, prune).map_err(Error::Unsupported)?;
-    let in_use = InUse::read(repo, &refs, ignore_case).map_err(|err| match err {
-        crate::worktrees::Error::Unsupported(what) => Error::Unsupported(what),
-        crate::worktrees::Error::Ref(err) => Error::Objects(err),
-    })?;
+    let in_use = InUse::read(repo, &refs, ignore_case)?;
     let writer = Writer::new(repo).map_err(Error::Unsupported)?;
     Ok(Plan {
         remote: remote.clone(),

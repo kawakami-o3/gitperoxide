@@ -12,6 +12,7 @@ use gix::protocol::fetch::{Arguments, Context, Negotiate, Options, Response, Sha
 use super::Error;
 use super::map::RemoteRef;
 use crate::connection::Connection;
+use crate::redact;
 
 fn agent() -> (&'static str, Option<String>) {
     (
@@ -50,9 +51,9 @@ pub(super) fn list_refs(
 
 fn transport_error(err: gix::Error) -> Error {
     if err.is_unauthenticated() {
-        Error::Authentication(err.into())
+        Error::Authentication(redact::error(err))
     } else {
-        Error::Transport(err.into())
+        Error::Transport(redact::error(err))
     }
 }
 
@@ -154,7 +155,7 @@ pub(super) fn receive(
         Ok(_) => Ok(keep),
         Err(_) if should_interrupt.load(Ordering::Relaxed) => Err(Error::Interrupted),
         Err(err) => Err(match pack_error {
-            Some(err) => Error::Pack(err.into()),
+            Some(err) => Error::Pack(redact::error(err)),
             None => transport_error(err),
         }),
     }

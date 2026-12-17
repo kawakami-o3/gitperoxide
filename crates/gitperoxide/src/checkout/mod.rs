@@ -238,6 +238,8 @@
 //!   the checkout, such as `A` and `a/x`, whatever `core.ignoreCase` says
 //! - sparse checkout, entries marked skip-worktree, sparse indexes, and
 //!   `extensions.compatObjectFormat`
+//! - refs stored in another format than files (`extensions.refStorage`, or
+//!   `GIT_REFERENCE_BACKEND`), which gix does not read
 //! - a repository that gix does not fully trust, such as one owned by another user that
 //!   `safe.directory` does not list, also for a checkout without conversions: git refuses to
 //!   work in it, and gix reads only part of its configuration. The trust is the one gix gave the
@@ -489,6 +491,8 @@ impl Prepare<'_> {
         should_interrupt: &AtomicBool,
     ) -> Result<Outcome, Error> {
         let Prepare { repo, target, mode } = self;
+        crate::git_config::check_ref_storage(repo.config_snapshot().plumbing())
+            .map_err(Error::Unsupported)?;
         match target {
             Target::Tree(tree_ish) => {
                 let workdir = repo.workdir().ok_or(Error::NoWorktree)?.to_owned();

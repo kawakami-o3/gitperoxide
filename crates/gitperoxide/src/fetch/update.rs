@@ -12,7 +12,7 @@ use super::settings::Settings;
 use super::{Error, PrunedRef, Rejection, Status, connected};
 use crate::ref_update::{Conflict, Refs, Resolved, Writer, is_ancestor};
 use crate::remote_config::FollowHead;
-use crate::worktrees;
+use crate::worktrees::{self, Incomplete};
 
 /// The refs that a fetch leaves alone because worktrees use them.
 pub(super) struct InUse {
@@ -28,13 +28,13 @@ impl InUse {
         repo: &gix::Repository,
         refs: &Refs,
         ignore_case: bool,
-    ) -> Result<InUse, worktrees::Error> {
+    ) -> Result<InUse, Error> {
         let mut in_use = InUse {
             checked_out: HashSet::new(),
             bare_head: HashSet::new(),
             ignore_case,
         };
-        let mut git_dirs: Vec<_> = worktrees::others(repo)?
+        let mut git_dirs: Vec<_> = worktrees::others(repo, Incomplete::Skip)?
             .into_iter()
             .map(|(git_dir, _)| git_dir)
             .collect();
@@ -46,7 +46,7 @@ impl InUse {
         // The main worktree is not among the others if the repository is bare.
         if repo.workdir().is_some()
             && repo.config_snapshot().boolean("core.bare") == Some(true)
-            && let (names, _) = worktrees::used_names(repo, repo.common_dir())?
+            && let (names, _) = worktrees::used_names(repo, repo.common_dir(), Incomplete::Skip)?
         {
             let names: Vec<_> = names
                 .iter()
@@ -55,7 +55,7 @@ impl InUse {
             in_use.bare_head.extend(names);
         }
         for git_dir in git_dirs {
-            let (mut names, _) = worktrees::used_names(repo, &git_dir)?;
+            let (mut names, _) = worktrees::used_names(repo, &git_dir, Incomplete::Skip)?;
             names.extend(worktrees::refs_to_update(&git_dir)?);
             for name in names {
                 let key = in_use.key(name.as_bstr());
@@ -63,6 +63,12 @@ impl InUse {
             }
         }
         Ok(in_use)
+    }
+
+    /// Read them again, as a branch may have been checked out since.
+    pub(super) fn refresh(&mut self, repo: &gix::Repository, refs: &Refs) -> Result<(), Error> {
+        *self = InUse::read(repo, refs, self.ignore_case)?;
+        Ok(())
     }
 
     /// Where the file system ignores case, writing `Main` changes the checked out `main`.
@@ -80,6 +86,15 @@ impl InUse {
 
     fn is_bare_head(&self, name: &BStr) -> bool {
         self.bare_head.contains(&self.key(name))
+    }
+}
+
+impl From<worktrees::Error> for Error {
+    fn from(err: worktrees::Error) -> Self {
+        match err {
+            worktrees::Error::Unsupported(what) => Error::Unsupported(what),
+            worktrees::Error::Ref(err) => Error::Objects(err),
+        }
     }
 }
 
@@ -148,34 +163,60 @@ impl Updater<'_> {
 
     /// Delete the refs that `map` no longer has.
     pub(super) fn prune(&mut self, settings: &Settings, map: &[Mapping]) -> Vec<PrunedRef> {
-        map::stale(settings, &self.refs, map)
-            .into_iter()
-            .map(|(name, old)| {
-                let error = self.delete(&name, old).err().map(Arc::new);
-                PrunedRef { name, old, error }
-            })
-            .collect()
+        let stale = map::stale(settings, &self.refs, map);
+        let refusals: Vec<Option<Error>> = stale
+            .iter()
+            .map(|(name, _)| self.keeps(name.as_bstr()))
+            .collect();
+        let to_delete: Vec<(FullName, ObjectId)> = stale
+            .iter()
+            .zip(&refusals)
+            .filter(|(_, refusal)| refusal.is_none())
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        // Together, packed refs are written once. If one cannot be deleted, the others still are.
+        let mut results = match self.writer.delete(&to_delete) {
+            Ok(()) => to_delete.iter().map(|_| None).collect(),
+            Err(_) => to_delete
+                .iter()
+                .map(|entry| self.writer.delete(std::slice::from_ref(entry)).err())
+                .collect::<Vec<_>>(),
+        }
+        .into_iter();
+        let mut pruned = Vec::with_capacity(stale.len());
+        for ((name, old), refusal) in stale.into_iter().zip(refusals) {
+            let error = refusal.or_else(|| {
+                let failure = results.next().expect("a result for each ref to delete");
+                failure.map(Error::Ref)
+            });
+            if error.is_none() {
+                self.refs.remove(name.as_bstr());
+            }
+            pruned.push(PrunedRef {
+                name,
+                old,
+                error: error.map(Arc::new),
+            });
+        }
+        pruned
     }
 
-    fn delete(&mut self, name: &FullName, old: ObjectId) -> Result<(), Error> {
-        let short = name.as_bstr();
-        if self.in_use.is_checked_out(short) {
-            return Err(Error::CheckedOut(short.to_owned()));
+    /// Why the ref `name` is not pruned.
+    fn keeps(&self, name: &BStr) -> Option<Error> {
+        if self.in_use.is_checked_out(name) {
+            return Some(Error::CheckedOut(name.to_owned()));
         }
-        if self.in_use.is_bare_head(short) {
-            return Err(Error::Unsupported(format!(
-                "removing '{short}', which HEAD points to"
+        if self.in_use.is_bare_head(name) {
+            return Some(Error::Unsupported(format!(
+                "removing '{name}', which HEAD points to"
             )));
         }
         // Where case is ignored, the file may be that of the other ref.
-        if self.refs.conflict(short) == Some(Conflict::Case) {
-            return Err(Error::Unsupported(format!(
-                "removing '{short}' while there is a ref that differs only in case"
-            )));
-        }
-        self.writer.delete(name, old).map_err(Error::Ref)?;
-        self.refs.remove(short);
-        Ok(())
+        (self.refs.conflict(name) == Some(Conflict::Case)).then(|| {
+            Error::Unsupported(format!(
+                "removing '{name}' while there is a ref that differs only in case"
+            ))
+        })
     }
 
     /// Store `mapping`. Returns the value before, and what happened.
@@ -198,6 +239,11 @@ impl Updater<'_> {
         let name = resolved.final_name.as_bstr();
         if resolved.value == Some(new) {
             return Ok(Status::UpToDate);
+        }
+        for used in [resolved.name.as_bstr(), name] {
+            if self.in_use.is_checked_out(used) {
+                return Err(Error::CheckedOut(used.to_owned()));
+            }
         }
         match self.refs.conflict(name) {
             Some(Conflict::Name) => return Ok(Status::Rejected(Rejection::NameConflict)),

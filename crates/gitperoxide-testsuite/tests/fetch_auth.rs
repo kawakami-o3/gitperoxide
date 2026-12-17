@@ -277,6 +277,43 @@ fn redirects_are_followed_as_git_follows_them() {
 }
 
 #[test]
+fn redirects_to_plain_http_are_not_followed() {
+    for version in [2, 1] {
+        let f = Fixture::new(version, Host::Main, "old.git", &|f| {
+            f.redirect(
+                Host::Main,
+                "old.git",
+                302,
+                f.url(Host::Plain, "srv.git"),
+                &[],
+            );
+        });
+        let err = f.with_helpers().expect_err("https is given up");
+        assert!(matches!(err, Error::Handshake(_)), "{err:?}");
+        assert!(f.plain.requests().is_empty());
+    }
+}
+
+#[test]
+fn extra_headers_stop_redirects() {
+    for version in [2, 1] {
+        let f = Fixture::new(version, Host::Main, "old.git", &|f| {
+            f.config("http.extraHeader", "X-Test: 1");
+            f.redirect(
+                Host::Main,
+                "old.git",
+                302,
+                f.url(Host::Main, "srv.git"),
+                &[],
+            );
+        });
+        let err = f.with_helpers().expect_err("it is not followed");
+        assert!(matches!(err, Error::Handshake(_)), "{err:?}");
+        assert_eq!(f.main.requests().len(), 1);
+    }
+}
+
+#[test]
 fn credentials_are_not_asked_for_where_a_redirect_leads() {
     for version in [2, 1] {
         for (origin, to) in [(Host::Main, Host::ByName), (Host::Plain, Host::Main)] {

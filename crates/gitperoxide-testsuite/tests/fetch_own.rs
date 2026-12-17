@@ -5,11 +5,13 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use gitperoxide::fetch::{Error, Outcome, Rejection, Status};
-use gitperoxide::gix;
-use gitperoxide_testsuite::driver::open;
+use gitperoxide::{checkout, gix, push};
+use gitperoxide_testsuite::driver::{
+    Mode, Remote, checkout_with_gitperoxide, open, push_with_gitperoxide,
+};
 use gitperoxide_testsuite::fetch::{Repo, fetch, git_fetch, pack};
 use gitperoxide_testsuite::git::{self, Format};
-use gitperoxide_testsuite::server::{OnFetch, Server};
+use gitperoxide_testsuite::server::{OnFetch, Redirect, Server};
 
 const MAIN: &str = "refs/remotes/origin/main";
 
@@ -218,6 +220,144 @@ fn refs_that_change_during_the_fetch_are_not_overwritten() {
 }
 
 #[test]
+fn branches_checked_out_during_the_fetch_are_not_changed() {
+    for format in Format::ALL {
+        let f = Fixture::with(
+            format,
+            false,
+            "fetch = +refs/heads/topic:refs/heads/topic\n",
+        );
+        f.client
+            .git(&["checkout", "--quiet", "-b", "work", "topic"]);
+        let before = f.client.id("topic");
+        f.srv.commit("refs/heads/topic", "t2");
+        let path = f.client.path.clone();
+        f.server.on_fetch(OnFetch::Call(Box::new(move || {
+            git::run(&path, &["checkout", "--quiet", "topic"]);
+        })));
+        let outcome = f.fetch().expect("the fetch itself succeeds");
+        let status = status(&outcome, "refs/heads/topic");
+        assert!(
+            matches!(status, Status::Failed(err) if matches!(**err, Error::CheckedOut(_))),
+            "{status:?}"
+        );
+        assert_eq!(f.client.id("topic"), before);
+        assert_eq!(f.client.git(&["status", "--porcelain"]).trim(), "");
+    }
+}
+
+#[test]
+fn checked_out_branches_are_not_pruned_and_the_others_are() {
+    for format in Format::ALL {
+        let f = Fixture::new(format);
+        f.client.git(&[
+            "checkout",
+            "--quiet",
+            "--no-track",
+            "-b",
+            "work",
+            "origin/main",
+        ]);
+        f.client.git(&["branch", "--no-track", "main", "work"]);
+        let refspec = "+refs/heads/*:refs/heads/*";
+        f.client
+            .git(&["config", "--replace-all", "remote.origin.fetch", refspec]);
+        f.client.git(&["config", "remote.origin.prune", "true"]);
+        for name in ["old1", "old2", "old3"] {
+            f.client.git(&["branch", name, "main"]);
+        }
+        f.client.git(&["pack-refs", "--all"]);
+        f.client.git(&["branch", "loose", "main"]);
+        // One that cannot be deleted does not keep the others.
+        let lock = f.client.git_dir.join("refs/heads/old2.lock");
+        std::fs::write(&lock, "").expect("write lock file");
+        let outcome = fetch(&f.client.path, "origin", |prepare| prepare).expect("fetched");
+        std::fs::remove_file(&lock).expect("remove lock file");
+        let pruned: Vec<_> = outcome
+            .pruned
+            .iter()
+            .map(|entry| (entry.name.to_string(), entry.error.is_none()))
+            .collect();
+        assert_eq!(
+            pruned,
+            [
+                ("refs/heads/loose".to_owned(), true),
+                ("refs/heads/old1".into(), true),
+                ("refs/heads/old2".into(), false),
+                ("refs/heads/old3".into(), true),
+                ("refs/heads/work".into(), false),
+            ]
+        );
+        for (name, _) in pruned.iter().filter(|(_, gone)| *gone) {
+            assert_eq!(git::rev_parse(&f.client.path, name), None, "{name}");
+            assert!(!f.client.git_dir.join("logs").join(name).exists());
+        }
+        for (name, _) in pruned.iter().filter(|(_, gone)| !gone) {
+            assert_eq!(f.client.id(name), f.srv.id("main"), "{name}");
+        }
+    }
+}
+
+#[test]
+fn linked_worktrees_have_their_own_fetch_head() {
+    for format in Format::ALL {
+        let f = Fixture::new(format);
+        let other = f.dir.path().join("other");
+        let shown = git::shell_path(&other);
+        f.client.git(&[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            &shown,
+            "origin/main",
+        ]);
+        let tip = f.srv.commit("refs/heads/main", "c3");
+        let before = f.fetch_head();
+        let outcome = fetch(&other, "origin", |prepare| prepare).expect("fetched");
+        assert!(outcome.is_complete());
+        assert_eq!(f.client.id(MAIN), tip);
+        assert_eq!(f.fetch_head(), before);
+        assert_eq!(git::rev_parse(&other, "FETCH_HEAD"), Some(tip));
+    }
+}
+
+#[test]
+fn what_leads_to_no_commit_is_not_for_merge() {
+    for format in Format::ALL {
+        let f = Fixture::new(format);
+        f.srv
+            .git(&["tag", "-a", "-m", "tree", "tree", "main^{tree}"]);
+        let refspec = "refs/tags/tree:refs/tags/tree";
+        f.client
+            .git(&["config", "--replace-all", "remote.origin.fetch", refspec]);
+        let outcome = f.fetch().expect("fetched");
+        let merged: Vec<_> = outcome.refs.iter().map(|entry| entry.for_merge).collect();
+        assert_eq!(merged, [false]);
+        assert!(f.fetch_head().contains("\tnot-for-merge\t"));
+    }
+}
+
+/// git asks for them too if another object is missing, which remotes refuse over v0 and v1.
+#[test]
+fn ids_in_refspecs_are_not_asked_for_if_they_are_there() {
+    for format in Format::ALL {
+        for version in ["2", "1", "0"] {
+            let f = Fixture::new(format);
+            f.client.git(&["config", "protocol.version", version]);
+            let id = f.client.id("origin/main~1");
+            let refspec = format!("{id}:refs/x/old");
+            f.client
+                .git(&["config", "--add", "remote.origin.fetch", &refspec]);
+            let tip = f.srv.commit("refs/heads/main", "c3");
+            assert!(f.fetch().expect("fetched").is_complete());
+            assert_eq!(f.client.id("refs/x/old"), id);
+            assert_eq!(f.client.id(MAIN), tip);
+        }
+    }
+}
+
+#[test]
 fn the_branch_of_head_is_not_pruned_from_a_bare_repository() {
     for format in Format::ALL {
         let f = Fixture::with(
@@ -404,6 +544,38 @@ fn tags_follow_if_the_remote_cannot_include_them() {
 }
 
 #[test]
+fn tags_whose_own_request_fails_leave_the_rest() {
+    for format in Format::ALL {
+        let f = Fixture::new(format);
+        f.client.git(&["config", "protocol.version", "1"]);
+        f.server.hide_capabilities(&["include-tag"]);
+        let tip = {
+            f.srv.commit("refs/heads/main", "c3");
+            f.srv.commit("refs/heads/main", "c4")
+        };
+        f.srv.git(&["tag", "-a", "-m", "v1", "v1", "main~1"]);
+        let (srv, tag) = (f.srv.git_dir.clone(), f.srv.id("refs/tags/v1"));
+        let mut requests = 0;
+        f.server.on_fetch(OnFetch::Call(Box::new(move || {
+            requests += 1;
+            if requests == 2 {
+                let path = srv.join("objects").join(&tag[..2]).join(&tag[2..]);
+                std::fs::remove_file(path).expect("remove the tag object");
+            }
+        })));
+        let outcome = f.fetch().expect("the branches are fetched");
+        assert!(!outcome.is_complete());
+        assert!(matches!(
+            status(&outcome, "refs/tags/v1"),
+            Status::Failed(_)
+        ));
+        assert_eq!(f.client.id(MAIN), tip);
+        assert_eq!(git::rev_parse(&f.client.path, "refs/tags/v1"), None);
+        assert!(!f.fetch_head().contains("v1"));
+    }
+}
+
+#[test]
 fn a_shallow_remote_does_not_make_the_repository_shallow() {
     for format in Format::ALL {
         let f = Fixture::new(format);
@@ -463,6 +635,79 @@ fn failures_to_connect_leave_fetch_head_empty() {
         assert_eq!(f.refs(), refs);
         std::fs::write(f.client.git_dir.join("FETCH_HEAD"), "x").expect("write it");
     }
+}
+
+/// `err` and its sources, as a log may show them.
+fn everything_shown(err: &Error) -> String {
+    let mut shown = format!("{err} {err:?}");
+    let mut source = std::error::Error::source(err);
+    while let Some(err) = source {
+        shown.push_str(&format!(" {err} {err:?}"));
+        source = err.source();
+    }
+    shown
+}
+
+#[test]
+fn errors_do_not_show_secrets_in_urls() {
+    let f = Fixture::new(Format::Sha1);
+    let redirect = |to: String| Redirect {
+        status: 302,
+        to,
+        exact: true,
+        methods: Vec::new(),
+    };
+    let authority = format!("user:SECRET@127.0.0.1:{}", f.server.port());
+    f.server.redirect(
+        "moved.git",
+        redirect(format!("http://{authority}/other?sig=SECRET")),
+    );
+    for url in [
+        "http://127.0.0.1:1/srv.git?token=SECRET".to_owned(),
+        f.server.url("gone.git?token=SECRET"),
+        f.server.url("moved.git"),
+    ] {
+        f.client.git(&["config", "remote.origin.url", &url]);
+        let shown = everything_shown(&f.fetch().expect_err("it fails"));
+        assert!(!shown.contains("SECRET"), "{shown}");
+    }
+}
+
+/// gix opens such repositories, but reads no refs from them.
+#[test]
+fn reftable_repositories_are_refused() {
+    let f = Fixture::new(Format::Sha1);
+    f.client
+        .git(&["checkout", "--quiet", "-b", "work", "origin/main"]);
+    f.client.git(&["refs", "migrate", "--ref-format=reftable"]);
+    assert!(matches!(f.assert_refused("fetch"), Error::Unsupported(_)));
+
+    let id = f.srv.id("main~1");
+    let result = checkout_with_gitperoxide(&f.client.path, &id, Mode::Safe, false);
+    assert!(
+        matches!(result, Err(checkout::Error::Unsupported(_))),
+        "{result:?}"
+    );
+
+    let commit = gix::ObjectId::from_hex(id.as_bytes()).expect("an id");
+    let result = checkout::detach(&open(&f.client.path), commit, checkout::Mode::Safe)
+        .execute(&mut gix::progress::Discard, &AtomicBool::new(false));
+    assert!(
+        matches!(result, Err(checkout::Error::Unsupported(_))),
+        "{result:?}"
+    );
+
+    let update = push::Update {
+        local: Some(commit),
+        remote_ref: "refs/heads/new".try_into().expect("a ref name"),
+        expect: push::Expect::FastForward,
+    };
+    let requests = f.server.requests().len();
+    let remote = Remote::Named("origin".into());
+    let failure =
+        push_with_gitperoxide(&f.client.path, &remote, vec![update]).expect_err("refused");
+    assert!(format!("{failure:?}").contains("refStorage"), "{failure:?}");
+    assert_eq!(f.server.requests().len(), requests);
 }
 
 #[test]

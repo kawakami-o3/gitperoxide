@@ -14,11 +14,24 @@ pub(crate) enum Error {
     Ref(BoxError),
 }
 
+/// What to do with a worktree whose administration files `gitdir` or `HEAD` are missing, as after
+/// creating or removing it was interrupted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Incomplete {
+    Refuse,
+    /// As git does.
+    Skip,
+}
+
 fn unreadable(path: &Path, err: &std::io::Error) -> Error {
     Error::Unsupported(format!(
         "the worktree administration file {} that cannot be read: {err}",
         path.display()
     ))
+}
+
+fn is_missing(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -30,7 +43,10 @@ fn canonical(path: &Path) -> PathBuf {
 ///
 /// The main worktree is left out only if the configuration explicitly says the repository is bare
 /// (`core.bare`).
-pub(crate) fn others(repo: &gix::Repository) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
+pub(crate) fn others(
+    repo: &gix::Repository,
+    incomplete: Incomplete,
+) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
     // gix may give the common directory of a linked worktree as `<its git dir>/../..`.
     let common = &canonical(repo.common_dir());
     let current = canonical(repo.git_dir());
@@ -57,7 +73,11 @@ pub(crate) fn others(repo: &gix::Repository) -> Result<Vec<(PathBuf, PathBuf)>, 
                     continue;
                 }
                 let gitdir = dir.join("gitdir");
-                let content = std::fs::read(&gitdir).map_err(|err| unreadable(&gitdir, &err))?;
+                let content = match std::fs::read(&gitdir) {
+                    Ok(content) => content,
+                    Err(err) if incomplete == Incomplete::Skip && is_missing(&err) => continue,
+                    Err(err) => return Err(unreadable(&gitdir, &err)),
+                };
                 let path = gix::path::from_bstr(content.trim().as_bstr())
                     .map_err(|err| unreadable(&gitdir, &std::io::Error::other(err)))?;
                 let path = dir.join(path);
@@ -78,20 +98,23 @@ pub(crate) fn others(repo: &gix::Repository) -> Result<Vec<(PathBuf, PathBuf)>, 
 pub(crate) fn used_names(
     repo: &gix::Repository,
     git_dir: &Path,
+    incomplete: Incomplete,
 ) -> Result<(Vec<BString>, bool), Error> {
     let mut names = Vec::new();
     let head_path = git_dir.join("HEAD");
-    let is_link = std::fs::symlink_metadata(&head_path)
-        .map_err(|err| unreadable(&head_path, &err))?
-        .is_symlink();
-    if is_link {
+    let head = match std::fs::symlink_metadata(&head_path) {
+        Ok(metadata) if metadata.is_symlink() => None,
+        Ok(_) => Some(std::fs::read(&head_path).map_err(|err| unreadable(&head_path, &err))?),
+        Err(err) if incomplete == Incomplete::Skip && is_missing(&err) => Some(Vec::new()),
+        Err(err) => return Err(unreadable(&head_path, &err)),
+    };
+    let Some(head) = head else {
         // git reads it as a symbolic ref, to the branch the link points to.
         return Err(Error::Unsupported(format!(
             "the symbolic link {} of a worktree",
             head_path.display()
         )));
-    }
-    let head = std::fs::read(&head_path).map_err(|err| unreadable(&head_path, &err))?;
+    };
     if let Some(name) = head.strip_prefix(b"ref:") {
         // Every name on the way is collected: git compares the last one it reaches, within the
         // refs it reads.

@@ -540,4 +540,103 @@ scenarios! {
             c.git(&["symbolic-ref", "refs/remotes/origin/alias", "refs/remotes/origin/real"]);
         },
     }
+
+    // What is left of a worktree whose creation or removal was interrupted.
+    worktrees_without_gitdir: {
+        later: |s| { s.commit("refs/heads/main", "c3"); },
+        client: |c| {
+            std::fs::create_dir_all(c.git_dir.join("worktrees/left")).expect("create directory");
+        },
+    }
+    worktrees_without_head: {
+        later: |s| { s.commit("refs/heads/main", "c3"); },
+        client: |c| {
+            let dir = c.git_dir.join("worktrees/left");
+            std::fs::create_dir_all(&dir).expect("create directory");
+            std::fs::write(dir.join("gitdir"), "/nowhere/.git\n").expect("write gitdir");
+        },
+    }
+
+    a_branch_called_head: {
+        later: |s| { s.git(&["update-ref", "refs/heads/HEAD", "topic"]); },
+    }
+    ids_as_sources: {
+        client: |c| {
+            let refspec = format!("{}:refs/x/old", c.id("origin/main~1"));
+            c.git(&["config", "--add", "remote.origin.fetch", &refspec]);
+        },
+    }
+    skipping_negotiation: {
+        later: |s| { s.commit("refs/heads/main", "c3"); },
+        client: |c| {
+            c.configure("[fetch]\nnegotiationAlgorithm = skipping\n");
+            c.commit("refs/heads/mine", "l1");
+        },
+    }
+    no_negotiation: {
+        later: |s| { s.commit("refs/heads/main", "c3"); },
+        client: |c| {
+            c.configure("[fetch]\nnegotiationAlgorithm = noop\n");
+            c.commit("refs/heads/mine", "l1");
+        },
+    }
+    submodule_entries: {
+        later: |s| {
+            let entry = format!("160000 commit {}\tsub\n", "3".repeat(s.id("main").len()));
+            let tree = git::run_with(&s.path, &["mktree", "--missing"], entry.as_bytes(), &[]);
+            let commit = git::commit_tree(&s.path, tree.trim(), &[&s.id("main")], "sub");
+            s.git(&["update-ref", "refs/heads/main", &commit]);
+        },
+    }
+    a_branch_being_rebased_with_patches: {
+        remote: "fetch = +refs/heads/topic:refs/heads/topic\n",
+        client: |c| {
+            std::fs::create_dir(c.git_dir.join("rebase-apply")).expect("create directory");
+            std::fs::write(c.git_dir.join("rebase-apply/head-name"), "refs/heads/topic\n")
+                .expect("write head-name");
+        },
+        later: |s| { s.commit("refs/heads/topic", "t2"); },
+    }
+    head_setting_of_the_remote_first: {
+        remote: "fetch = +refs/heads/*:refs/remotes/origin/*\nfollowRemoteHEAD = always\n",
+        client: |c| c.configure("[fetch]\nfollowRemoteHEAD = never\n"),
+        later: |s| { s.git(&["symbolic-ref", "HEAD", "refs/heads/topic"]); },
+    }
+    head_setting_that_is_unknown: {
+        remote: "fetch = +refs/heads/*:refs/remotes/origin/*\nfollowRemoteHEAD = bogus\n",
+        client: |c| c.configure("[fetch]\nfollowRemoteHEAD = always\n"),
+        later: |s| { s.git(&["symbolic-ref", "HEAD", "refs/heads/topic"]); },
+    }
+    head_that_is_warned_about_except_for_a_branch: {
+        remote: "fetch = +refs/heads/*:refs/remotes/origin/*\n\
+                 followRemoteHEAD = warn-if-not-main\n",
+        later: |s| { s.git(&["symbolic-ref", "HEAD", "refs/heads/topic"]); },
+    }
+    tag_pruning_that_the_remote_turns_off: {
+        remote: "fetch = +refs/heads/*:refs/remotes/origin/*\npruneTags = false\n",
+        client: |c| {
+            tag(c, "mine", "origin/main");
+            c.configure("[fetch]\nprune = true\npruneTags = true\n");
+        },
+        later: |s| { s.git(&["branch", "-D", "topic"]); },
+    }
+    tag_pruning_without_refspecs: {
+        remote: "",
+        client: |c| {
+            tag(c, "mine", "FETCH_HEAD");
+            c.configure("[fetch]\nprune = true\npruneTags = true\n");
+        },
+        later: |s| tag(s, "v1", "main"),
+    }
+    objects_in_alternates: {
+        later: |s| { s.commit("refs/heads/main", "c3"); },
+        client: |c| {
+            let other = c.path.parent().expect("a parent").join("other.git");
+            let (from, to) = (git::shell_path(&c.path), git::shell_path(&other));
+            git::run(&c.path, &["clone", "--quiet", "--bare", &from, &to]);
+            let info = c.git_dir.join("objects/info");
+            std::fs::create_dir_all(&info).expect("create directory");
+            std::fs::write(info.join("alternates"), format!("{to}/objects\n")).expect("write it");
+        },
+    }
 }

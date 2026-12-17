@@ -449,7 +449,7 @@ impl<'repo> Writer<'repo> {
             let committer = self.committer.as_ref().map_err(String::clone)?;
             Some(reflog::line(&old, &new, committer, message.into()))
         };
-        let transaction = self.prepare(RefEdit {
+        let transaction = self.prepare([RefEdit {
             change: Change::Update {
                 log: LogChange {
                     mode: RefLog::AndReference,
@@ -461,7 +461,7 @@ impl<'repo> Writer<'repo> {
             },
             name: name.clone(),
             deref: false,
-        })?;
+        }])?;
         if let Some(line) = line {
             for (path, create) in to_append {
                 reflog::append(&path, create, &line)?;
@@ -471,23 +471,35 @@ impl<'repo> Writer<'repo> {
         Ok(())
     }
 
-    /// Delete the ref `name`, whose value is `value`, with its reflog.
-    pub(crate) fn delete(&self, name: &FullName, value: gix::ObjectId) -> Result<(), BoxError> {
-        self.prepare(RefEdit {
+    /// Delete `refs`, given with their values, with their reflogs. If this fails before anything is
+    /// changed or on the way, deleting one that is gone already succeeds.
+    pub(crate) fn delete(&self, refs: &[(FullName, gix::ObjectId)]) -> Result<(), BoxError> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        if let [(name, _)] = refs
+            && self.store.try_find(name.as_ref())?.is_none()
+        {
+            return Ok(());
+        }
+        let edits = refs.iter().map(|(name, value)| RefEdit {
             change: Change::Delete {
-                expected: PreviousValue::MustExistAndMatch(Target::Object(value)),
+                expected: PreviousValue::MustExistAndMatch(Target::Object(*value)),
                 log: RefLog::AndReference,
             },
             name: name.clone(),
             deref: false,
-        })?
-        .commit(None)?;
+        });
+        self.prepare(edits)?.commit(None)?;
         Ok(())
     }
 
-    fn prepare(&self, edit: RefEdit) -> Result<gix::refs::file::Transaction<'_, '_>, BoxError> {
+    fn prepare(
+        &self,
+        edits: impl IntoIterator<Item = RefEdit>,
+    ) -> Result<gix::refs::file::Transaction<'_, '_>, BoxError> {
         let (refs, packed) = self.timeouts;
-        Ok(self.store.transaction().prepare([edit], refs, packed)?)
+        Ok(self.store.transaction().prepare(edits, refs, packed)?)
     }
 }
 
