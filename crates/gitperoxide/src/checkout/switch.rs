@@ -136,7 +136,7 @@ pub(super) fn run(
     let outcome = super::run_engine(
         repo,
         &workdir,
-        Some(head_tree),
+        super::Start::Tree(head_tree),
         target.tree,
         mode,
         progress,

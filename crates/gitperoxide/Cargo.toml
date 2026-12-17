@@ -1,6 +1,6 @@
 [package]
 name = "gitperoxide"
-description = "push, checkout into an existing worktree, and fast-forward pull on top of gix"
+description = "push, fetch, clone, checkout into an existing worktree, and fast-forward pull on top of gix"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

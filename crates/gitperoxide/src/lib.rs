@@ -2,6 +2,7 @@
 //!
 //! - [`push`]: a receive-pack client over HTTP(S)
 //! - [`fetch`]: fetching from a remote over HTTP(S)
+//! - [`clone`]: cloning over HTTP(S), as one operation
 //! - [`checkout`]: checkout into an existing worktree (including switch / detach)
 //! - [`pull`]: fast-forward-only pull
 
@@ -12,12 +13,12 @@
 pub use gix;
 
 /// The `reqwest` that gix's HTTP transport uses, for configuring the client
-/// ([`push::Prepare::with_http_client()`], [`fetch::Prepare::with_http_client()`]) with types of
-/// the same version.
+/// ([`push::Prepare::with_http_client()`], [`fetch::Prepare::with_http_client()`],
+/// [`clone::Prepare::with_http_client()`]) with types of the same version.
 ///
 /// # TLS
 ///
-/// Enable the `rustls` or `native-tls` feature of gitperoxide to push or fetch over https.
+/// Enable the `rustls` or `native-tls` feature of gitperoxide to push, fetch or clone over https.
 /// Alternatively, enable reqwest's `rustls-no-provider` feature in your own dependency on reqwest
 /// 0.13 and install a rustls crypto provider (for example ring's) with `install_default()` before
 /// connecting; without an installed provider, building the HTTP client panics, even for `http://`
@@ -26,6 +27,7 @@ pub use gix;
 pub use reqwest;
 
 pub mod checkout;
+pub mod clone;
 mod connection;
 pub mod fetch;
 mod git_config;

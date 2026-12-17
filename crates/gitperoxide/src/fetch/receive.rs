@@ -21,13 +21,21 @@ fn agent() -> (&'static str, Option<String>) {
     )
 }
 
+/// What the remote listed.
+pub(crate) struct Listed {
+    pub(crate) refs: Vec<RemoteRef>,
+    /// What `HEAD` points to, if that does not exist, as in an empty repository. Only protocol v2
+    /// tells.
+    pub(crate) unborn_head: Option<BString>,
+}
+
 /// The remote's refs. Protocol v2 asks for those below `prefixes`; before it, the remote listed
 /// them all already.
-pub(super) fn list_refs(
+pub(crate) fn list_refs(
     connection: &mut Connection,
     prefixes: Vec<BString>,
     progress: &mut dyn gix::DynNestedProgress,
-) -> Result<Vec<RemoteRef>, Error> {
+) -> Result<Listed, Error> {
     let refs = match connection.handshake.refs.take() {
         Some(refs) => refs,
         None => {
@@ -46,7 +54,17 @@ pub(super) fn list_refs(
             .map_err(transport_error)?
         }
     };
-    Ok(refs.into_iter().filter_map(RemoteRef::new).collect())
+    let unborn_head = refs.iter().find_map(|entry| match entry {
+        gix::protocol::handshake::Ref::Unborn {
+            full_ref_name,
+            target,
+        } if full_ref_name == "HEAD" => Some(target.clone()),
+        _ => None,
+    });
+    Ok(Listed {
+        refs: refs.into_iter().filter_map(RemoteRef::new).collect(),
+        unborn_head,
+    })
 }
 
 fn transport_error(err: gix::Error) -> Error {
@@ -58,20 +76,20 @@ fn transport_error(err: gix::Error) -> Error {
 }
 
 /// What to ask the remote for, and what to tell it about the local repository.
-pub(super) struct Request {
-    pub(super) wants: Vec<ObjectId>,
+pub(crate) struct Request {
+    pub(crate) wants: Vec<ObjectId>,
     /// Commits that both sides have.
-    pub(super) common: Vec<ObjectId>,
+    pub(crate) common: Vec<ObjectId>,
     /// Commits to start from when telling the remote what is there.
-    pub(super) tips: Vec<ObjectId>,
+    pub(crate) tips: Vec<ObjectId>,
     /// Ask for annotated tags that point to what is sent.
-    pub(super) include_tag: bool,
-    pub(super) algorithm: Algorithm,
+    pub(crate) include_tag: bool,
+    pub(crate) algorithm: Algorithm,
 }
 
 /// Keeps a received pack from being removed until refs point to it. Dropping this ends that.
 #[derive(Default)]
-pub(super) struct Keep(Option<PathBuf>);
+pub(crate) struct Keep(Option<PathBuf>);
 
 impl Drop for Keep {
     fn drop(&mut self) {
@@ -82,7 +100,7 @@ impl Drop for Keep {
 }
 
 /// Receive what `request` asks for into the object database of `repo`.
-pub(super) fn receive(
+pub(crate) fn receive(
     repo: &gix::Repository,
     connection: &mut Connection,
     request: &Request,

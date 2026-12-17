@@ -4,6 +4,7 @@ A pure-Rust library built on [gitoxide](https://github.com/GitoxideLabs/gitoxide
 
 - push (a receive-pack client over HTTP(S))
 - fetch (over HTTP(S), with what git does around it: tags, pruning, `FETCH_HEAD`, reflogs)
+- clone (over HTTP(S), as one operation that leaves nothing behind if it fails)
 - checkout into an existing worktree (switch / detach)
 - pull (fast-forward only)
 
@@ -52,9 +53,26 @@ fetch that receives something adds a pack, and no maintenance is started. The do
 `fetch` module lists the settings that are followed, those with which a fetch is refused, and the
 differences from git.
 
+## Cloning
+
+`clone::prepare(url, directory)` makes a repository with a worktree, without `git`:
+
+```rust,ignore
+let outcome = gitperoxide::clone::prepare(url, directory)
+    .with_credentials(credentials)
+    .execute(&mut progress, &should_interrupt)?;
+let repo = outcome.repository;
+```
+
+If it fails or is interrupted, what it made is removed, and an empty directory that was there stays.
+Only if everything was received and the files cannot be checked out (`Error::Checkout`) is the
+repository kept. The documentation of the `clone` module says how to go on from there, for example
+for repositories that use Git LFS, and lists the settings that are followed and the differences
+from git.
+
 ## TLS
 
-No TLS implementation is enabled by default; choose one to push or fetch over https:
+No TLS implementation is enabled by default; choose one to push, fetch or clone over https:
 
 | Feature | TLS |
 |---|---|
@@ -63,7 +81,7 @@ No TLS implementation is enabled by default; choose one to push or fetch over ht
 
 To use another rustls crypto provider (such as ring), enable none of these. Instead, depend on
 reqwest 0.13 with its `rustls-no-provider` feature and install the provider with
-`install_default()` before pushing or fetching.
+`install_default()` before pushing, fetching or cloning.
 
 ## Conversions on checkout
 
