@@ -64,7 +64,8 @@ pub enum Auth {
     },
     /// A `Bearer` token.
     Bearer(String),
-    /// [`Auth::Token`] for POST requests that push or fetch only; other requests need no credentials.
+    /// [`Auth::Token`] for POST requests that push or fetch only; other requests need no
+    /// credentials.
     /// If `read_body` is false, the 401 is sent without reading the request body and the
     /// connection is closed.
     TokenOnPost {
@@ -146,6 +147,10 @@ pub enum OnFetch {
     Pack(Vec<u8>),
     /// Never answer.
     Stall,
+    /// Answer, with a pause before each of this many parts of the body.
+    Slowly(u32, Duration),
+    /// Answer as a remote that does not include annotated tags along with commits, once.
+    WithoutIncludeTag,
 }
 
 impl Server {
@@ -272,8 +277,8 @@ impl Server {
             .count()
     }
 
-    /// Leave `capabilities` out of advertisements of protocol v0 and v1 from now on, as a remote that
-    /// does not support them would. `git http-backend` always advertises some of them.
+    /// Leave `capabilities` out of advertisements of protocol v0 and v1 from now on, as a remote
+    /// that does not support them would. `git http-backend` always advertises some of them.
     pub fn hide_capabilities(&self, capabilities: &[&str]) {
         *self
             .shared
@@ -482,6 +487,19 @@ fn serve<S: Read + Write>(shared: &Shared, stream: S) {
                         stream.read_to_end(&mut Vec::new()).ok();
                         return;
                     }
+                    Intercepted::Slowly(parts, pause) => {
+                        let response = run_backend(shared, &head, body);
+                        write_slowly(stream.get_mut(), &response, parts, pause);
+                        return;
+                    }
+                    Intercepted::WithoutIncludeTag => {
+                        let mut body = body;
+                        let line = b"0010include-tag\n";
+                        let at = body.windows(line.len()).position(|bytes| bytes == line);
+                        let at = at.expect("the client asks for tags");
+                        body.drain(at..at + line.len());
+                        run_backend(shared, &head, body)
+                    }
                     Intercepted::No => run_backend(shared, &head, body),
                 },
             },
@@ -496,6 +514,8 @@ enum Intercepted {
     No,
     Answer(Response),
     Stall,
+    Slowly(u32, Duration),
+    WithoutIncludeTag,
 }
 
 /// Do what [`Server::on_fetch()`] set, if the request fetches objects.
@@ -512,6 +532,11 @@ fn intercept_fetch(shared: &Shared, path: &str, body: &[u8]) -> Intercepted {
             Intercepted::No
         }
         Some(OnFetch::Stall) => Intercepted::Stall,
+        Some(OnFetch::Slowly(parts, pause)) => Intercepted::Slowly(*parts, *pause),
+        Some(OnFetch::WithoutIncludeTag) => {
+            *on_fetch = None;
+            Intercepted::WithoutIncludeTag
+        }
         Some(OnFetch::Pack(pack)) => {
             let mut body = b"000dpackfile\n".to_vec();
             for chunk in pack.chunks(60000) {
@@ -637,6 +662,34 @@ fn write_response(stream: &mut impl Write, response: &Response, close: bool) -> 
     stream.write_all(head.as_bytes()).is_ok()
         && stream.write_all(&response.body).is_ok()
         && stream.flush().is_ok()
+}
+
+/// Write `response` and close the connection, with a pause before each of `parts` parts of the
+/// body.
+fn write_slowly(stream: &mut impl Write, response: &Response, parts: u32, pause: Duration) {
+    let empty = Response {
+        status: response.status,
+        headers: response.headers.clone(),
+        body: Vec::new(),
+    };
+    // The length of the body is told by the end of the connection.
+    let mut head = Vec::new();
+    write_response(&mut head, &empty, true);
+    let head = String::from_utf8(head)
+        .expect("a UTF-8 head")
+        .replace("Content-Length: 0\r\n", "");
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let size = response.body.len().div_ceil(parts as usize).max(1);
+    for part in response.body.chunks(size) {
+        stream.flush().ok();
+        std::thread::sleep(pause);
+        if stream.write_all(part).is_err() {
+            return;
+        }
+    }
+    stream.flush().ok();
 }
 
 /// The payload of the first packet line in `data`.

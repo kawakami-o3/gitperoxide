@@ -120,7 +120,8 @@ impl Fixture {
             .map(|line| format!("  echo '{line}'\n"))
             .collect();
         let text = format!(
-            "#!/bin/sh\ncat > /dev/null\necho \"$1\" >> '{}'\nif [ \"$1\" = get ]; then\n{answer}  :\nfi\n",
+            "#!/bin/sh\ncat > /dev/null\necho \"$1\" >> '{}'\n\
+             if [ \"$1\" = get ]; then\n{answer}  :\nfi\n",
             git::shell_path(&self.helper_log_path())
         );
         std::fs::write(&script, text).expect("write helper");

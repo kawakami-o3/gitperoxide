@@ -100,7 +100,8 @@ pub(crate) fn used_names(
             if !shared_ref(name.as_ref()) {
                 // Resolved in the ref store of that worktree, which this one does not read.
                 return Err(Error::Unsupported(format!(
-                    "the HEAD of the worktree at {}, which leads to the ref {name} of that worktree",
+                    "the HEAD of the worktree at {}, which leads to the ref {name} of that \
+                     worktree",
                     git_dir.display()
                 )));
             }

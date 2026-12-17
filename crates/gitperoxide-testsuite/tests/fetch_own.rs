@@ -378,16 +378,28 @@ fn objects_that_are_there_without_what_they_lead_to_are_fetched() {
 #[test]
 fn tags_follow_if_the_remote_cannot_include_them() {
     for format in Format::ALL {
-        let f = Fixture::new(format);
-        f.client.git(&["config", "protocol.version", "1"]);
-        f.server.hide_capabilities(&["include-tag", "symref"]);
-        f.srv.commit("refs/heads/main", "c3");
-        f.srv.git(&["tag", "-a", "-m", "v1", "v1", "main"]);
-        let outcome = f.fetch().expect("fetched");
-        assert!(outcome.is_complete());
-        // Only `main` has the value of HEAD.
-        assert_eq!(outcome.remote_head, Some("refs/heads/main".into()));
-        assert_eq!(f.client.id("refs/tags/v1"), f.srv.id("refs/tags/v1"));
+        for version in ["1", "2"] {
+            let f = Fixture::new(format);
+            f.client.git(&["config", "protocol.version", version]);
+            if version == "1" {
+                f.server.hide_capabilities(&["include-tag", "symref"]);
+            } else {
+                f.server.on_fetch(OnFetch::WithoutIncludeTag);
+            }
+            // Tags of branch tips are asked for along with the branches, others are not.
+            f.srv.commit("refs/heads/main", "c3");
+            f.srv.commit("refs/heads/main", "c4");
+            f.srv.git(&["tag", "-a", "-m", "v1", "v1", "main~1"]);
+            let posts = f.server.requests().len();
+            let outcome = f.fetch().expect("fetched");
+            assert!(outcome.is_complete(), "{outcome:#?}");
+            // With v1 the remote did not tell, but only `main` has the value of HEAD.
+            assert_eq!(outcome.remote_head, Some("refs/heads/main".into()));
+            assert_eq!(f.client.id("refs/tags/v1"), f.srv.id("refs/tags/v1"));
+            // The list of refs comes with a POST in v2, and each pack with one at least.
+            let posts = f.server.requests().len() - posts - 1;
+            assert!(posts >= if version == "1" { 2 } else { 3 }, "{posts}");
+        }
     }
 }
 
@@ -592,6 +604,21 @@ fn remotes_that_stop_answering_time_out() {
         "{default:?}"
     );
     assert!(f.client.leftovers().is_empty());
+}
+
+#[test]
+fn remotes_that_answer_slowly_do_not_time_out() {
+    let f = Fixture::new(Format::Sha1);
+    let tip = f.srv.commit("refs/heads/main", "c3");
+    f.server
+        .on_fetch(OnFetch::Slowly(6, Duration::from_secs(1)));
+    let outcome = fetch(&f.client.path, "origin", |prepare| {
+        prepare.with_http_client(Box::new(|builder| {
+            Ok(builder.no_proxy().timeout(Duration::from_secs(3)))
+        }))
+    });
+    assert!(outcome.expect("fetched").is_complete());
+    assert_eq!(f.client.id(MAIN), tip);
 }
 
 #[test]

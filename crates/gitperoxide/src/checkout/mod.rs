@@ -334,9 +334,9 @@
 //! These are refused with [`Error::Unsupported`] before anything changes, where git writes
 //! something gitperoxide does not:
 //!
-//! - a configured committer that is empty or that git would change by removing characters (a name or e-mail address that is empty, starts or ends with one of
-//!   `,:;<>"\'` or a byte up to 0x20, or has `<`, `>` or a newline in it), where a reflog line
-//!   is to be written
+//! - a configured committer that is empty or that git would change by removing characters (a name
+//!   or e-mail address that is empty, starts or ends with one of `,:;<>"\'` or a byte up to 0x20,
+//!   or has `<`, `>` or a newline in it), where a reflog line is to be written
 //! - configuration on which git fails as it reads it, whether a reflog line is written or not: a
 //!   `user.*`, `author.*` or `committer.*` name or e-mail key without a value, and a value of
 //!   `user.useConfigOnly` or `core.logAllRefUpdates` that git does not read

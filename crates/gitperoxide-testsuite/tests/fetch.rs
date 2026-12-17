@@ -300,7 +300,8 @@ scenarios! {
     }
     several_upstreams: {
         client: |c| c.configure(
-            "[branch \"main\"]\nremote = origin\nmerge = refs/heads/topic\nmerge = refs/heads/main\n"
+            "[branch \"main\"]\nremote = origin\nmerge = refs/heads/topic\n\
+             merge = refs/heads/main\n"
         ),
     }
     upstream_at_another_remote: {
