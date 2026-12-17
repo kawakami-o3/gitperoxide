@@ -1,0 +1,565 @@
+//! Fetching from a remote over HTTP(S) (protocol v0, v1 and v2).
+//!
+//! [`prepare()`] fetches from a configured remote what its fetch refspecs say, like
+//! `git fetch <name>`: it receives missing objects, writes `FETCH_HEAD`, removes refs the remote
+//! no longer has if pruning is on, updates refs and their reflogs, and records the branch that the
+//! remote's `HEAD` points to as `refs/remotes/<name>/HEAD`.
+//!
+//! Refs are only changed after everything they lead to was found to be there. Each is updated on
+//! its own: one that cannot be updated is reported in its [`Status`], and the others are updated
+//! ([`Outcome::is_complete()`] tells whether all were).
+//!
+//! # Where a fetch goes
+//!
+//! To the first `remote.<name>.url`, rewritten by `url.<base>.insteadOf`. The configuration is
+//! read as [`push`](crate::push#where-a-push-goes) reads it, with the same two exceptions.
+//!
+//! # Settings
+//!
+//! These are followed: `remote.<name>.fetch`, `tagOpt`, `prune`, `pruneTags` and
+//! `followRemoteHEAD`, `fetch.prune`, `fetch.pruneTags`, `fetch.followRemoteHEAD` and
+//! `fetch.negotiationAlgorithm`, `feature.experimental` for that, `protocol.version`,
+//! `branch.<name>.remote` and `merge` for what `FETCH_HEAD` marks as to be merged, and
+//! `core.logAllRefUpdates`.
+//!
+//! A fetch fails with [`Error::Unsupported`], before anything is sent or changed, if
+//!
+//! - gix does not fully trust the repository, such as one owned by another user that
+//!   `safe.directory` does not list, where git refuses to work,
+//! - a setting has a value, or lacks one, on which git fails when it reads it,
+//! - `remotes.<name>` makes the name a group of remotes, or `remote.<name>.vcs` names a program,
+//! - `transfer.credentialsInUrl` or `protocol.allow` (also per protocol, and
+//!   `GIT_ALLOW_PROTOCOL`) forbids the URL,
+//! - received objects are to be checked (`fetch.fsckObjects`, `transfer.fsckObjects`),
+//! - the repository is a partial clone, or any remote may leave out objects,
+//! - `remote.<name>.serverOption` is set, or `core.sharedRepository` gives files other permissions
+//!   than the umask,
+//! - git would run a `reference-transaction` hook, unless [`Prepare::skip_hooks()`] is used.
+//!
+//! The remote being a shallow repository makes it fail too, if that would make the local one
+//! shallow.
+//!
+//! # Differences from git
+//!
+//! Besides the refusals above, these cases have another result than in git 2.56:
+//!
+//! - Refs are pruned after objects were received, not before, so that a failed fetch removes
+//!   nothing. The branch that `HEAD` of a bare repository points to, and those that worktrees use,
+//!   are not pruned.
+//! - A ref that changed while objects were received is not overwritten.
+//! - Where `core.ignoreCase` is set, a ref whose name differs from that of another one only in
+//!   case is not stored, as both would be the same file ([`Rejection::CaseConflict`]).
+//! - Fetching into a branch that is checked out is also refused if the refspec names a symbolic
+//!   ref to it.
+//! - Tags that match a negative refspec are never fetched. git fetches those it finds only after
+//!   receiving the objects they point to.
+//! - `fetch.showForcedUpdates=false` is not followed. With it, git rewinds refs without `+`.
+//! - `http.followRedirects=true` is taken as `initial`: only the first request is redirected, so
+//!   that credentials are not sent to another host.
+//! - Submodules are not fetched, whatever `fetch.recurseSubmodules` says. Fetch in each.
+//! - In a bare repository with `remote.<name>.mirror`, `HEAD` is left as it is.
+//! - Reflog messages have `fetch: ` before them, as from `git fetch` without arguments, and
+//!   `GIT_REFLOG_ACTION` is not read.
+//! - Received objects stay in a pack of their own, whatever `fetch.unpackLimit` says, and no
+//!   maintenance is started. Every fetch that receives something adds a pack, so run
+//!   `git maintenance` or the like from time to time.
+//!
+//! If writing a received pack fails at its very end, a `.keep` file may remain in `objects/pack`.
+
+mod connected;
+mod error;
+mod fetch_head;
+mod map;
+mod receive;
+mod settings;
+mod update;
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gix::ObjectId;
+use gix::bstr::{BStr, BString, ByteSlice};
+use gix::refs::FullName;
+
+pub use crate::connection::ConfigureClientFn;
+use crate::connection::{self, Connection, Credentials, Purpose, Target, check_object_format};
+use crate::hooks;
+use crate::ref_update::{Refs, Writer, without_replacements};
+use crate::remote_config::{self, Remote, Remotes};
+
+pub use error::Error;
+
+use connected::Stop;
+use map::{Mapping, RemoteRef};
+use receive::{Keep, Request};
+use settings::Settings;
+use update::{InUse, RemoteHead, Updater};
+
+/// Why a ref was not updated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Rejection {
+    /// The update is not a fast-forward and the refspec has no `+`.
+    NonFastForward,
+    /// The tag exists with another value and the refspec has no `+`.
+    TagExists,
+    /// The ref is a branch and the new value is not a commit.
+    NotACommit,
+    /// There is a ref whose name is a directory of this one, or the other way around.
+    NameConflict,
+    /// There is a ref that the file system does not keep apart from this one, as their names, or
+    /// the directories in them, differ only in case.
+    CaseConflict,
+}
+
+/// What happened to a ref.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Status {
+    /// It had the value already.
+    UpToDate,
+    /// It was created.
+    New,
+    /// It was updated to a descendant of its old value.
+    FastForward,
+    /// It was updated to something else.
+    Forced,
+    /// No refspec stores it. It is only in `FETCH_HEAD`.
+    Fetched,
+    /// It was not changed.
+    Rejected(Rejection),
+    /// Receiving or updating it failed.
+    Failed(Arc<Error>),
+}
+
+/// The result for one ref of the remote.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RefOutcome {
+    /// The name of the ref on the remote, or the object id that a refspec names.
+    pub remote_ref: BString,
+    /// Where it is stored. `None` if it is only in `FETCH_HEAD`.
+    pub local_ref: Option<FullName>,
+    /// The value that the local ref had before.
+    pub old: Option<ObjectId>,
+    /// The value on the remote.
+    pub new: ObjectId,
+    /// Whether `FETCH_HEAD` marks it as to be merged into the current branch.
+    pub for_merge: bool,
+    /// What happened to the local ref.
+    pub status: Status,
+}
+
+/// A ref that was to be removed, as the remote no longer has what it was fetched from.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PrunedRef {
+    /// The full name of the local ref.
+    pub name: FullName,
+    /// Its value.
+    pub old: ObjectId,
+    /// Why it was not removed.
+    pub error: Option<Arc<Error>>,
+}
+
+/// The result of a fetch that received everything, except for what [`Status`] says.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Outcome {
+    /// The URL fetched from, after rewriting.
+    pub url: BString,
+    /// The refs fetched.
+    pub refs: Vec<RefOutcome>,
+    /// The refs removed, if pruning is on.
+    pub pruned: Vec<PrunedRef>,
+    /// The full name of the branch that the remote's `HEAD` points to, as far as the remote told.
+    /// This does not say whether `refs/remotes/<name>/HEAD` was changed.
+    pub remote_head: Option<BString>,
+}
+
+impl Outcome {
+    /// Whether every ref has the remote's value, and every one to be pruned is gone.
+    pub fn is_complete(&self) -> bool {
+        self.refs
+            .iter()
+            .all(|entry| !matches!(entry.status, Status::Rejected(_) | Status::Failed(_)))
+            && self.pruned.iter().all(|entry| entry.error.is_none())
+    }
+}
+
+/// Start configuring a fetch from the remote called `name` in the configuration of `repo`.
+///
+/// See the [module documentation](self) for the settings that are read. For a `gix::Remote`, pass
+/// its name; changes made to it in memory do not apply.
+pub fn prepare<'repo>(repo: &'repo gix::Repository, name: &BStr) -> Prepare<'repo> {
+    Prepare {
+        repo,
+        name: name.to_owned(),
+        credentials: Credentials::None,
+        configure_client: None,
+        prune: None,
+        skip_hooks: false,
+    }
+}
+
+/// A fetch that is being configured. Run it with [`Prepare::execute()`].
+pub struct Prepare<'repo> {
+    repo: &'repo gix::Repository,
+    name: BString,
+    credentials: Credentials,
+    configure_client: Option<Box<ConfigureClientFn>>,
+    prune: Option<bool>,
+    skip_hooks: bool,
+}
+
+impl Prepare<'_> {
+    /// Use `authenticate` to obtain credentials when the remote asks for them.
+    ///
+    /// This follows the rules of
+    /// [`push::Prepare::with_credentials()`](crate::push::Prepare::with_credentials): credentials
+    /// are only sent over https, to the host and port of the remote's URL. If a redirect leads
+    /// elsewhere and credentials are asked for there, the fetch fails with
+    /// [`Error::Authentication`]. To fetch from there, change the remote's URL.
+    ///
+    /// Without this or [`Prepare::with_credential_helpers()`], no credentials are sent and no
+    /// credential helper is run. The last of the two calls applies.
+    pub fn with_credentials(mut self, authenticate: gix::remote::AuthenticateFn<'static>) -> Self {
+        self.credentials = Credentials::Callback(authenticate);
+        self
+    }
+
+    /// Obtain credentials from the configured credential helpers (`credential.helper` and
+    /// `credential.<url>.*`), as git does, but without ever prompting the user: if the helpers do
+    /// not provide complete credentials, the fetch fails with [`Error::Authentication`].
+    pub fn with_credential_helpers(mut self) -> Self {
+        self.credentials = Credentials::Helpers;
+        self
+    }
+
+    /// Adjust the HTTP client before it is built.
+    ///
+    /// The client starts with reqwest's timeout of 30 seconds without receiving anything.
+    /// `configure` can set another one (`builder.timeout(..)`). This is also where to add root
+    /// certificates or a client certificate: git's `http.ssl*` settings are not read. Use the
+    /// `reqwest` re-exported as [`crate::reqwest`].
+    ///
+    /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
+    /// runs. `http.followRedirects=false` turns them off. Headers added here (with
+    /// `default_headers`) are also sent after a redirect to another host, so do not put
+    /// credentials in them.
+    pub fn with_http_client(mut self, configure: Box<ConfigureClientFn>) -> Self {
+        self.configure_client = Some(configure);
+        self
+    }
+
+    /// Whether to remove refs that the remote no longer has, whatever `remote.<name>.prune` and
+    /// `fetch.prune` say.
+    pub fn prune(mut self, prune: bool) -> Self {
+        self.prune = Some(prune);
+        self
+    }
+
+    /// Go on without running the hooks git would run, instead of failing if there are any.
+    pub fn skip_hooks(mut self, skip: bool) -> Self {
+        self.skip_hooks = skip;
+        self
+    }
+
+    /// Fetch.
+    ///
+    /// If this fails, no ref was changed. `FETCH_HEAD` is emptied before connecting, and stays
+    /// empty after a failure, so that what an earlier fetch got is not merged by mistake.
+    pub fn execute(
+        self,
+        progress: &mut dyn gix::DynNestedProgress,
+        should_interrupt: &AtomicBool,
+    ) -> Result<Outcome, Error> {
+        let Prepare {
+            repo,
+            name,
+            credentials,
+            configure_client,
+            prune,
+            skip_hooks,
+        } = self;
+        let Plan {
+            remote,
+            target,
+            settings,
+            mut updater,
+        } = plan(repo, name.as_bstr(), prune, skip_hooks)?;
+        check_interrupt(should_interrupt)?;
+
+        let fetch_head = fetch_head::path(repo);
+        std::fs::write(&fetch_head, b"").map_err(Error::FetchHead)?;
+        let url = target.written.clone();
+        let mut connection = connection::connect(
+            Purpose::Fetch,
+            settings.version,
+            target,
+            &mut credentials.into_fn(repo),
+            configure_client.map(|configure| Arc::new(Mutex::new(configure))),
+            progress,
+        )?;
+        check_object_format(repo.object_hash(), &connection.handshake.capabilities)?;
+        let remote_refs = receive::list_refs(&mut connection, map::prefixes(&settings), progress)?;
+        check_interrupt(should_interrupt)?;
+
+        // Replacements (`refs/replace/`) count for the fast-forward check, but what is received and
+        // checked is what is stored.
+        let stored = without_replacements(repo);
+        let has_object = |id: &gix::oid| stored.has_object(id);
+        let map = map::build(
+            &remote_refs,
+            &settings,
+            &updater.refs,
+            repo.object_hash(),
+            &has_object,
+        )?;
+        update::check_not_checked_out(&map, &updater.refs, &updater.in_use)?;
+        let remote_head = RemoteHead::new(repo, &remote, &settings, &remote_refs);
+        updater.check_committer(&map, &settings, remote_head.as_ref())?;
+
+        let mut known: HashSet<ObjectId> = updater.refs.ids().collect();
+        let mut receiver = Receiver {
+            repo: &stored,
+            connection,
+            remote_refs: &remote_refs,
+            settings: &settings,
+            progress,
+            should_interrupt,
+        };
+        // Packs are kept until refs point to what is in them.
+        let _keep = receiver.get(&map, &known, settings.follows_tags())?;
+
+        // The tags of what was received, which the remote did not send along.
+        let mut tags = Vec::new();
+        if settings.follows_tags() {
+            tags = map::following_tags(
+                &remote_refs,
+                &settings,
+                &updater.refs,
+                &map,
+                &has_object,
+                &HashSet::new(),
+            );
+        }
+        known.extend(map.iter().map(|mapping| mapping.id));
+        let (_keep_tags, tags_error) = match receiver.get(&tags, &known, false) {
+            Ok(keep) => (keep, None),
+            Err(Error::Interrupted) => return Err(Error::Interrupted),
+            Err(err) => (Keep::default(), Some(Arc::new(err))),
+        };
+        drop(receiver);
+        check_interrupt(should_interrupt)?;
+
+        let received = map
+            .iter()
+            .chain(tags.iter().filter(|_| tags_error.is_none()));
+        let lines: Vec<fetch_head::Line<'_>> = received
+            .map(|mapping| fetch_head::Line {
+                id: mapping.id,
+                merge: mapping.merge && connected::commit(repo, mapping.id).is_some(),
+                remote: mapping.remote.as_bstr(),
+            })
+            .collect();
+        let content = fetch_head::content(&lines, url.as_bstr());
+        std::fs::write(&fetch_head, content).map_err(Error::FetchHead)?;
+
+        let pruned = if settings.prune {
+            updater.prune(&settings, &map)
+        } else {
+            Vec::new()
+        };
+        let mut refs = Vec::with_capacity(map.len() + tags.len());
+        for mapping in &map {
+            let (old, status) = updater.update(mapping);
+            refs.push(outcome(mapping, old, status));
+        }
+        for tag in &tags {
+            let (old, status) = match &tags_error {
+                Some(err) => (None, Status::Failed(err.clone())),
+                None => updater.update(tag),
+            };
+            refs.push(outcome(tag, old, status));
+        }
+        if let Some(head) = &remote_head {
+            updater.set_remote_head(head);
+        }
+        Ok(Outcome {
+            url,
+            refs,
+            pruned,
+            remote_head: map::head_branch(&remote_refs),
+        })
+    }
+}
+
+fn outcome(mapping: &Mapping, old: Option<ObjectId>, status: Status) -> RefOutcome {
+    RefOutcome {
+        remote_ref: mapping.remote.clone(),
+        local_ref: mapping.local.clone(),
+        old,
+        new: mapping.id,
+        for_merge: mapping.merge,
+        status,
+    }
+}
+
+fn check_interrupt(should_interrupt: &AtomicBool) -> Result<(), Error> {
+    if should_interrupt.load(Ordering::Relaxed) {
+        return Err(Error::Interrupted);
+    }
+    Ok(())
+}
+
+/// What is known before connecting.
+struct Plan<'repo> {
+    remote: Remote,
+    target: Target,
+    settings: Settings,
+    updater: Updater<'repo>,
+}
+
+/// Read the configuration and the refs, and fail for everything that can be known before
+/// connecting.
+fn plan<'repo>(
+    repo: &'repo gix::Repository,
+    name: &BStr,
+    prune: Option<bool>,
+    skip_hooks: bool,
+) -> Result<Plan<'repo>, Error> {
+    let snapshot = repo.config_snapshot();
+    let config = snapshot.plumbing();
+    connection::check_repository(repo, config)?;
+    let remotes = Remotes::from_config(config, repo.object_hash()).map_err(Error::Unsupported)?;
+    remote_config::check_http(config).map_err(|err| Error::Configure(err.into()))?;
+    let shown = remote_config::shown(name);
+    if remote_config::is_group(config, name).map_err(Error::Unsupported)? {
+        return Err(Error::Unsupported(format!(
+            "the group of remotes {shown} (remotes.{shown})"
+        )));
+    }
+    let remote = remotes.find(name).ok_or(Error::RemoteNotFound)?;
+    if remote.vcs {
+        return Err(Error::Unsupported(format!("remote.{shown}.vcs")));
+    }
+    let urls = remotes.fetch_urls(remote);
+    remote_config::check_credentials_in_urls(config, &urls).map_err(Error::Unsupported)?;
+    let url = urls.into_iter().next().ok_or(Error::NoUrl)?;
+    let target = connection::target(Purpose::Fetch, repo, config, url, Some(name))?;
+
+    crate::git_config::check_shared_repository(&snapshot).map_err(Error::Unsupported)?;
+    if !skip_hooks && hooks::exists(repo, "reference-transaction").map_err(Error::Unsupported)? {
+        return Err(Error::Unsupported(
+            "a reference-transaction hook, which is not run".into(),
+        ));
+    }
+    let ignore_case = crate::git_config::boolean(config, "core", None, "ignorecase")
+        .map_err(Error::Unsupported)?
+        .unwrap_or_default();
+    let refs = Refs::read(repo, ignore_case).map_err(Error::Objects)?;
+    let settings =
+        Settings::read(repo, config, &remotes, remote, &refs, prune).map_err(Error::Unsupported)?;
+    let in_use = InUse::read(repo, &refs, ignore_case).map_err(|err| match err {
+        crate::worktrees::Error::Unsupported(what) => Error::Unsupported(what),
+        crate::worktrees::Error::Ref(err) => Error::Objects(err),
+    })?;
+    let writer = Writer::new(repo).map_err(Error::Unsupported)?;
+    Ok(Plan {
+        remote: remote.clone(),
+        target,
+        settings,
+        updater: Updater {
+            repo,
+            refs,
+            writer,
+            in_use,
+        },
+    })
+}
+
+/// Gets objects from the remote and checks that they are complete.
+struct Receiver<'a> {
+    repo: &'a gix::Repository,
+    connection: Connection,
+    remote_refs: &'a [RemoteRef],
+    settings: &'a Settings,
+    progress: &'a mut dyn gix::DynNestedProgress,
+    should_interrupt: &'a AtomicBool,
+}
+
+impl Receiver<'_> {
+    /// Make everything that `map` leads to available. `known` are the ids of refs, whose objects
+    /// are taken as complete.
+    fn get(
+        &mut self,
+        map: &[Mapping],
+        known: &HashSet<ObjectId>,
+        include_tag: bool,
+    ) -> Result<Keep, Error> {
+        let mut seen = HashSet::new();
+        let ids: Vec<ObjectId> = map
+            .iter()
+            .map(|mapping| mapping.id)
+            .filter(|id| seen.insert(*id))
+            .collect();
+        let (present, mut missing): (Vec<_>, Vec<_>) =
+            ids.iter().partition(|id| self.repo.has_object(**id));
+        let commits = |ids: &mut dyn Iterator<Item = ObjectId>| -> Vec<ObjectId> {
+            let mut seen = HashSet::new();
+            ids.filter_map(|id| connected::commit(self.repo, id))
+                .filter(|id| seen.insert(*id))
+                .collect()
+        };
+        let mut common = Vec::new();
+        let mut tips = Vec::new();
+        match connected::check(
+            self.repo,
+            present.iter().copied(),
+            known.iter().copied(),
+            self.should_interrupt,
+        ) {
+            Ok(()) => {
+                if missing.is_empty() {
+                    return Ok(Keep::default());
+                }
+                let present: HashSet<ObjectId> = present.into_iter().collect();
+                common = commits(
+                    &mut self
+                        .remote_refs
+                        .iter()
+                        .map(|entry| entry.id)
+                        .filter(|id| present.contains(id) || known.contains(id)),
+                );
+                tips = commits(&mut known.iter().copied());
+            }
+            // Something is there without what it leads to. If the remote were told what is there,
+            // it could leave out what is missing, so ask for everything.
+            Err(Stop::Incomplete) => missing.clone_from(&ids),
+            Err(Stop::Interrupted) => return Err(Error::Interrupted),
+        }
+        let request = Request {
+            wants: missing,
+            common,
+            tips,
+            include_tag,
+            algorithm: self.settings.algorithm,
+        };
+        let keep = receive::receive(
+            self.repo,
+            &mut self.connection,
+            &request,
+            &mut *self.progress,
+            self.should_interrupt,
+        )?;
+        connected::check(self.repo, ids, known.iter().copied(), self.should_interrupt).map_err(
+            |stop| match stop {
+                Stop::Incomplete => Error::Incomplete,
+                Stop::Interrupted => Error::Interrupted,
+            },
+        )?;
+        Ok(keep)
+    }
+}

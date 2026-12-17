@@ -3,6 +3,7 @@
 A pure-Rust library built on [gitoxide](https://github.com/GitoxideLabs/gitoxide) (gix) that provides:
 
 - push (a receive-pack client over HTTP(S))
+- fetch (over HTTP(S), with what git does around it: tags, pruning, `FETCH_HEAD`, reflogs)
 - checkout into an existing worktree (switch / detach)
 - pull (fast-forward only)
 
@@ -35,9 +36,25 @@ Like git since 2.56, a push to a URL also updates the remote-tracking refs of th
 pushes there, if there is exactly one. The documentation of the `push` module lists the settings
 that are read and those with which a push is refused.
 
+## Fetching
+
+`fetch::prepare(&repo, name)` fetches from a configured remote what its fetch refspecs say:
+
+```rust,ignore
+let outcome = gitperoxide::fetch::prepare(&repo, "origin".into())
+    .with_credentials(credentials)
+    .execute(&mut progress, &should_interrupt)?;
+```
+
+`execute()` fails without having changed a ref, or returns an `Outcome` with the status of every
+ref. One that was not updated does not stop the others, so look at `Outcome::is_complete()`. Every
+fetch that receives something adds a pack, and no maintenance is started. The documentation of the
+`fetch` module lists the settings that are followed, those with which a fetch is refused, and the
+differences from git.
+
 ## TLS
 
-No TLS implementation is enabled by default; choose one to push over https:
+No TLS implementation is enabled by default; choose one to push or fetch over https:
 
 | Feature | TLS |
 |---|---|
@@ -46,7 +63,7 @@ No TLS implementation is enabled by default; choose one to push over https:
 
 To use another rustls crypto provider (such as ring), enable none of these. Instead, depend on
 reqwest 0.13 with its `rustls-no-provider` feature and install the provider with
-`install_default()` before pushing.
+`install_default()` before pushing or fetching.
 
 ## Conversions on checkout
 
@@ -78,7 +95,7 @@ checked only where gix reads it: not with isolated options, nor with `GIT_ATTR_N
 
 ## Acknowledgements
 
-gitperoxide depends on gitoxide for everything else: repository access, the object database, transports, fetch and more.
+gitperoxide depends on gitoxide for everything else: repository access, the object database, transports, receiving packs and more.
 Thanks to the gitoxide maintainers and contributors.
 
 ## License

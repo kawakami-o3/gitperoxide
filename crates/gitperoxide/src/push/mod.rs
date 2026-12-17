@@ -68,6 +68,7 @@ pub use crate::connection::ConfigureClientFn;
 use crate::connection::{
     self, Connection, Credentials, Purpose, SharedConfigureClientFn, Target, check_object_format,
 };
+use crate::ref_update::{is_ancestor, without_replacements};
 use crate::remote_config::{self, Remotes};
 
 pub use error::{Error, Failure};
@@ -839,7 +840,7 @@ fn decide(
     ) else {
         return rejected(Rejection::NeedsForce);
     };
-    if !is_ancestor(repo, old_commit, new_commit)? {
+    if !is_ancestor(repo, old_commit, new_commit).map_err(Error::Objects)? {
         return rejected(Rejection::NonFastForward);
     }
     Ok(None)
@@ -1014,14 +1015,6 @@ fn send(
     Ok(report)
 }
 
-/// `repo` with objects read as they are stored: as in git, replacements (`refs/replace/`) apply to
-/// the fast-forward check, but objects are selected and packed as they are stored.
-fn without_replacements(repo: &gix::Repository) -> gix::Repository {
-    let mut stored = repo.clone();
-    stored.objects.ignore_replacements = true;
-    stored
-}
-
 /// The commit `new` leads to, and the tags on the way.
 fn commit_to_push(
     stored: &gix::Repository,
@@ -1115,17 +1108,6 @@ fn advertised_alternates(
         } if full_ref_name == ".have" => Some(*object),
         _ => None,
     })
-}
-
-fn is_ancestor(
-    repo: &gix::Repository,
-    ancestor: gix::ObjectId,
-    descendant: gix::ObjectId,
-) -> Result<bool, Error> {
-    match repo.merge_base(ancestor, descendant) {
-        Ok(base) => Ok(base.map(gix::Id::detach) == Some(ancestor)),
-        Err(err) => Err(Error::Objects(err.into())),
-    }
 }
 
 #[cfg(test)]

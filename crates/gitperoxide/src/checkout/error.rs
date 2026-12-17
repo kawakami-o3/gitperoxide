@@ -289,3 +289,12 @@ impl std::error::Error for Error {
         }
     }
 }
+
+impl From<crate::worktrees::Error> for Error {
+    fn from(err: crate::worktrees::Error) -> Self {
+        match err {
+            crate::worktrees::Error::Unsupported(what) => Error::Unsupported(what),
+            crate::worktrees::Error::Ref(err) => Error::Head(err),
+        }
+    }
+}

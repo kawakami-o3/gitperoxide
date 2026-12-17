@@ -69,6 +69,11 @@ impl Policy {
 /// outside `refs/`, and `refs/bisect/`, `refs/worktree/` and `refs/rewritten/`) have it in the
 /// worktree's git directory, others in the common directory.
 pub(crate) fn path(repo: &gix::Repository, name: &BStr) -> Result<PathBuf, String> {
+    Ok(logs(repo, name).join(native(name)?))
+}
+
+/// The directory `logs` that the reflog of the ref `name` is in.
+pub(crate) fn logs(repo: &gix::Repository, name: &BStr) -> PathBuf {
     let per_worktree = !name.starts_with(b"refs/")
         || ["refs/bisect/", "refs/worktree/", "refs/rewritten/"]
             .iter()
@@ -78,7 +83,7 @@ pub(crate) fn path(repo: &gix::Repository, name: &BStr) -> Result<PathBuf, Strin
     } else {
         repo.common_dir()
     };
-    Ok(base.join("logs").join(native(name)?))
+    base.join("logs")
 }
 
 /// `name` as a path of the platform.

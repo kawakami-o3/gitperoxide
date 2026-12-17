@@ -6,15 +6,17 @@
 //! the engine checks and checks out the tree under the index lock, and only then is the reflog
 //! line appended and `HEAD` updated, while it is still locked.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use gix::bstr::{BStr, BString, ByteSlice};
+use gix::bstr::{BString, ByteSlice};
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 use gix::refs::{FullName, FullNameRef, Target};
 
 use super::{Error, Mode, Operation, Outcome};
+use crate::ref_update::{MAX_REFS_READ, lock_timeouts};
 use crate::reflog;
+use crate::worktrees;
 
 /// What `HEAD` is moved to.
 pub(super) enum Goal {
@@ -26,10 +28,6 @@ pub(super) enum Goal {
 
 /// The files that git removes from the git directory after a switch (`remove_branch_state`).
 const BRANCH_STATE: [&str; 4] = ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG"];
-
-/// The most refs read to resolve one ref, the first one included, as git's `SYMREF_MAXDEPTH`: a
-/// chain of five symbolic refs cannot be resolved.
-const MAX_REFS_READ: usize = 5;
 
 pub(super) fn run(
     repo: &gix::Repository,
@@ -106,7 +104,7 @@ pub(super) fn run(
     // appended here.
     let mut store = repo.refs.clone();
     store.write_reflog = gix::refs::store::WriteReflog::Disable;
-    let (ref_lock, packed_lock) = lock_timeouts(&config)?;
+    let (ref_lock, packed_lock) = lock_timeouts(&config).map_err(Error::Unsupported)?;
     let edit = RefEdit {
         change: Change::Update {
             log: LogChange {
@@ -198,7 +196,7 @@ fn resolve_target(repo: &gix::Repository, goal: &Goal) -> Result<Resolved, Error
             let Some(short) = branch.as_bstr().strip_prefix(b"refs/heads/") else {
                 return Err(Error::NotABranch(branch.clone()));
             };
-            let Some(reference) = find_ref(repo, branch.as_ref())? else {
+            let Some(reference) = worktrees::find_ref(repo, branch.as_ref())? else {
                 return Err(Error::NotABranch(branch.clone()));
             };
             // git cannot resolve a branch with too many symbolic refs either.
@@ -262,8 +260,8 @@ struct Head {
 
 fn read_head(repo: &gix::Repository) -> Result<Head, Error> {
     let head: &FullNameRef = "HEAD".try_into().expect("HEAD is a valid ref name");
-    let reference =
-        find_ref(repo, head)?.ok_or_else(|| Error::Head("HEAD does not exist".into()))?;
+    let reference = worktrees::find_ref(repo, head)?
+        .ok_or_else(|| Error::Head("HEAD does not exist".into()))?;
     let raw = reference.target.clone();
     let (end, value) = follow(repo, reference)?;
     Ok(Head { raw, end, value })
@@ -301,19 +299,6 @@ fn old_name(repo: &gix::Repository, head: &Head) -> BString {
         )
 }
 
-/// Find the ref `name` exactly, loose or packed.
-fn find_ref(
-    repo: &gix::Repository,
-    name: &FullNameRef,
-) -> Result<Option<gix::refs::Reference>, Error> {
-    let found = repo
-        .refs
-        .try_find(name)
-        .map_err(Error::boxed(Error::Head))?;
-    // A partial name may be looked up below other prefixes too.
-    Ok(found.filter(|reference| reference.name.as_ref() == name))
-}
-
 /// Follow the symbolic refs from `reference`: the last ref name it leads to (`None` if it is not
 /// symbolic), and the value at the end (`None` if that ref does not exist).
 fn follow(
@@ -327,7 +312,7 @@ fn follow(
         match reference.target {
             Target::Object(id) => return Ok((end, Some(id))),
             Target::Symbolic(name) if read < MAX_REFS_READ => {
-                let found = find_ref(repo, name.as_ref())?;
+                let found = worktrees::find_ref(repo, name.as_ref())?;
                 end = Some(name);
                 match found {
                     Some(next) => reference = next,
@@ -394,50 +379,7 @@ fn check_worktrees(
     branch: &FullNameRef,
     end: Option<&FullName>,
 ) -> Result<(), Error> {
-    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let unreadable = |path: &Path, err: std::io::Error| {
-        Error::Unsupported(format!(
-            "the worktree administration file {} that cannot be read: {err}",
-            path.display()
-        ))
-    };
-    // gix may give the common directory of a linked worktree as `<its git dir>/../..`.
-    let common = &canonical(repo.common_dir());
-    let current = canonical(repo.git_dir());
-    let mut others: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if *common != current && repo.config_snapshot().boolean("core.bare") != Some(true) {
-        let worktree = match common.file_name() {
-            Some(name) if name == ".git" => common.parent().unwrap_or(common),
-            _ => common,
-        };
-        others.push((common.to_owned(), worktree.to_owned()));
-    }
-    let linked = common.join("worktrees");
-    match std::fs::read_dir(&linked) {
-        Ok(entries) => {
-            for entry in entries {
-                let dir = entry.map_err(|err| unreadable(&linked, err))?.path();
-                // git follows a symbolic link to a directory there.
-                let is_dir = match std::fs::metadata(&dir) {
-                    Ok(metadata) => metadata.is_dir(),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(err) => return Err(unreadable(&dir, err)),
-                };
-                if !is_dir || canonical(&dir) == current {
-                    continue;
-                }
-                let gitdir = dir.join("gitdir");
-                let content = std::fs::read(&gitdir).map_err(|err| unreadable(&gitdir, err))?;
-                let path = gix::path::from_bstr(content.trim().as_bstr())
-                    .map_err(|err| unreadable(&gitdir, std::io::Error::other(err)))?;
-                let path = dir.join(path);
-                let worktree = path.parent().unwrap_or(&path).to_owned();
-                others.push((dir, worktree));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(unreadable(&linked, err)),
-    }
+    let others = worktrees::others(repo)?;
 
     let short = branch
         .as_bstr()
@@ -445,7 +387,7 @@ fn check_worktrees(
         .unwrap_or_default();
     let hex_name = short.len() >= 4 && short.iter().all(u8::is_ascii_hexdigit);
     for (git_dir, worktree) in others {
-        let (names, hex_content) = used_names(repo, &git_dir, &unreadable)?;
+        let (names, hex_content) = worktrees::used_names(repo, &git_dir)?;
         let used = names
             .iter()
             .any(|name| name == branch.as_bstr() || end.is_some_and(|end| name == end.as_bstr()));
@@ -456,112 +398,4 @@ fn check_worktrees(
         }
     }
     Ok(())
-}
-
-/// The branch names that the worktree whose git directory is `git_dir` uses: where its `HEAD`
-/// leads, and the content of `rebase-merge/head-name`, `rebase-apply/head-name` and
-/// `BISECT_START`, trimmed, as it is and below `refs/heads/`. Also whether one of these files
-/// holds hexadecimal digits only.
-fn used_names(
-    repo: &gix::Repository,
-    git_dir: &Path,
-    unreadable: &dyn Fn(&Path, std::io::Error) -> Error,
-) -> Result<(Vec<BString>, bool), Error> {
-    let mut names = Vec::new();
-    let head_path = git_dir.join("HEAD");
-    let is_link = std::fs::symlink_metadata(&head_path)
-        .map_err(|err| unreadable(&head_path, err))?
-        .is_symlink();
-    if is_link {
-        // git reads it as a symbolic ref, to the branch the link points to.
-        return Err(Error::Unsupported(format!(
-            "the symbolic link {} of another worktree",
-            head_path.display()
-        )));
-    }
-    let head = std::fs::read(&head_path).map_err(|err| unreadable(&head_path, err))?;
-    if let Some(name) = head.strip_prefix(b"ref:") {
-        // Every name on the way is collected: git compares the last one it reaches, within the
-        // refs it reads.
-        let mut name = BString::from(name.trim());
-        for _ in 1..MAX_REFS_READ {
-            if !shared_ref(name.as_ref()) {
-                // Resolved in the ref store of that worktree, which this one does not read.
-                return Err(Error::Unsupported(format!(
-                    "the HEAD of another worktree at {}, which leads to the ref {name} of that \
-                     worktree",
-                    git_dir.display()
-                )));
-            }
-            names.push(name.clone());
-            let Ok(full) = FullName::try_from(name.clone()) else {
-                break;
-            };
-            match find_ref(repo, full.as_ref())? {
-                Some(gix::refs::Reference {
-                    target: Target::Symbolic(next),
-                    ..
-                }) => name = next.as_bstr().to_owned(),
-                _ => break,
-            }
-        }
-        names.push(name);
-    }
-    let hex_len = repo.object_hash().len_in_hex();
-    let mut hex = false;
-    for file in [
-        "rebase-merge/head-name",
-        "rebase-apply/head-name",
-        "BISECT_START",
-    ] {
-        let path = git_dir.join(file);
-        let content = match std::fs::read(&path) {
-            Ok(content) => content,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(unreadable(&path, err)),
-        };
-        let name = content.trim();
-        if name.is_empty() {
-            continue;
-        }
-        // git reads an id from the first digits, whatever follows them.
-        hex |= name.iter().all(u8::is_ascii_hexdigit)
-            || name
-                .get(..hex_len)
-                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit));
-        let mut below_heads = BString::from("refs/heads/");
-        below_heads.extend_from_slice(name);
-        names.push(name.into());
-        names.push(below_heads);
-    }
-    Ok((names, hex))
-}
-
-/// Whether the ref `name` is shared by all worktrees, so that the ref store of this worktree
-/// reads the same as that of another one.
-fn shared_ref(name: &BStr) -> bool {
-    name.starts_with(b"refs/")
-        && !["refs/worktree/", "refs/bisect/", "refs/rewritten/"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix.as_bytes()))
-}
-
-/// The lock timeouts of loose refs and of `packed-refs`, from `core.filesRefLockTimeout` and
-/// `core.packedRefsTimeout`, as gix's own ref edits read them.
-fn lock_timeouts(
-    config: &gix::config::Snapshot<'_>,
-) -> Result<(gix::lock::acquire::Fail, gix::lock::acquire::Fail), Error> {
-    use gix::config::tree::Core;
-    use gix::lock::acquire::Fail;
-    use std::time::Duration;
-
-    let refs = Core::FILES_REF_LOCK_TIMEOUT
-        .try_into_lock_timeout(config.try_integer("core.filesRefLockTimeout"))
-        .map_err(|_| Error::Unsupported("a core.filesRefLockTimeout that is not a number".into()))?
-        .unwrap_or(Fail::AfterDurationWithBackoff(Duration::from_millis(100)));
-    let packed = Core::PACKED_REFS_TIMEOUT
-        .try_into_lock_timeout(config.try_integer("core.packedRefsTimeout"))
-        .map_err(|_| Error::Unsupported("a core.packedRefsTimeout that is not a number".into()))?
-        .unwrap_or(Fail::AfterDurationWithBackoff(Duration::from_millis(1000)));
-    Ok((refs, packed))
 }
