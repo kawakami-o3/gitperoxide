@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use gix::bstr::{BStr, ByteSlice};
+
 use crate::ref_update::BoxError;
 
 /// `err` as it is, unless it shows a URL with a user name, password or query. Then an error with
@@ -63,6 +65,21 @@ impl std::error::Error for Redacted {
     }
 }
 
+/// Shows a URL without what may be secret.
+pub(crate) struct Url<'a>(pub(crate) &'a BStr);
+
+impl fmt::Display for Url<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&without_secrets(&self.0.to_str_lossy()))
+    }
+}
+
+impl fmt::Debug for Url<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.to_string())
+    }
+}
+
 /// The only query that gix adds itself.
 const SERVICE: &str = "service=git-";
 
@@ -74,15 +91,18 @@ fn without_secrets(text: &str) -> String {
         let (before, after) = rest.split_at(at + 3);
         out.push_str(before);
         let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '`' | '<' | '>'))
             .unwrap_or(after.len());
+        // These can be in a URL, but at its end they belong to the sentence.
+        let end = after[..end]
+            .trim_end_matches(['\'', ')', ',', '.', ':', ';'])
+            .len();
         let (url, after) = after.split_at(end);
         let (path, query) = match url.find(['?', '#']) {
             Some(at) => (&url[..at], Some(&url[at..])),
             None => (url, None),
         };
-        // A password may have a slash in it that should have been escaped.
-        match path.rfind('@') {
+        match path[..userinfo_search_end(path)].rfind('@') {
             Some(at) => {
                 out.push('…');
                 out.push_str(&path[at..]);
@@ -103,6 +123,20 @@ fn without_secrets(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Up to where in `path`, which starts with the host, an `@` ends a user name or password. That is
+/// where the host ends, unless what would be the port shows that this is a password with a slash in
+/// it, which should have been escaped.
+fn userinfo_search_end(path: &str) -> usize {
+    let end = path.find('/').unwrap_or(path.len());
+    let authority = &path[..end];
+    let is_password = !authority.contains('@')
+        && !authority.ends_with(']')
+        && authority
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| !port.bytes().all(|byte| byte.is_ascii_digit()));
+    if is_password { path.len() } else { end }
 }
 
 #[cfg(test)]
@@ -126,6 +160,11 @@ mod tests {
             ),
             ("https://h/r?service=git-x&token=s", "https://h/r?…"),
             ("https://t@a http://h?x y", "https://…@a http://h?… y"),
+            ("(https://h/r?t=a)b)", "(https://h/r?…)"),
+            ("'https://u:a'b)c@h/r': x", "'https://…@h/r': x"),
+            ("https://h:1/@scope/r", "https://h:1/@scope/r"),
+            ("https://[::1]/@scope/r", "https://[::1]/@scope/r"),
+            ("https://u@h/@scope/r", "https://…@h/@scope/r"),
         ] {
             assert_eq!(without_secrets(text), expected);
         }

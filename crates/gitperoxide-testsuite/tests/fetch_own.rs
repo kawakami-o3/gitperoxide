@@ -299,6 +299,60 @@ fn checked_out_branches_are_not_pruned_and_the_others_are() {
 }
 
 #[test]
+fn refs_that_change_during_the_fetch_are_not_pruned() {
+    for format in Format::ALL {
+        let f = Fixture::new(format);
+        f.client.git(&["config", "remote.origin.prune", "true"]);
+        f.client.git(&["branch", "old", "origin/topic"]);
+        f.client
+            .git(&["update-ref", "refs/remotes/origin/gone", MAIN]);
+        f.srv.git(&["branch", "-D", "topic"]);
+        f.srv.commit("refs/heads/main", "c3");
+        let (path, mine) = (f.client.path.clone(), f.client.id(MAIN));
+        let value = mine.clone();
+        f.server.on_fetch(OnFetch::Call(Box::new(move || {
+            git::run(&path, &["update-ref", "refs/remotes/origin/topic", &value]);
+        })));
+        let outcome = f.fetch().expect("the fetch itself succeeds");
+        let pruned: Vec<_> = outcome
+            .pruned
+            .iter()
+            .map(|entry| (entry.name.to_string(), entry.error.is_none()))
+            .collect();
+        assert_eq!(
+            pruned,
+            [
+                ("refs/remotes/origin/gone".to_owned(), true),
+                ("refs/remotes/origin/topic".into(), false),
+            ]
+        );
+        assert_eq!(f.client.id("refs/remotes/origin/topic"), mine);
+    }
+}
+
+#[test]
+fn locked_packed_refs_are_waited_for_once() {
+    let f = Fixture::new(Format::Sha1);
+    f.client.git(&["config", "remote.origin.prune", "true"]);
+    f.client.git(&["config", "core.packedRefsTimeout", "1000"]);
+    for n in 0..30 {
+        let name = format!("refs/remotes/origin/old{n}");
+        f.client.git(&["update-ref", &name, MAIN]);
+    }
+    f.client.git(&["pack-refs", "--all"]);
+    let lock = f.client.git_dir.join("packed-refs.lock");
+    std::fs::write(&lock, "").expect("write lock file");
+    let start = Instant::now();
+    let outcome = fetch(&f.client.path, "origin", |prepare| prepare).expect("fetched");
+    let elapsed = start.elapsed();
+    std::fs::remove_file(&lock).expect("remove lock file");
+    assert_eq!(outcome.pruned.len(), 30);
+    assert!(outcome.pruned.iter().all(|entry| entry.error.is_some()));
+    assert!(f.refs().contains("origin/old29"));
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+}
+
+#[test]
 fn linked_worktrees_have_their_own_fetch_head() {
     for format in Format::ALL {
         let f = Fixture::new(format);
@@ -638,9 +692,9 @@ fn failures_to_connect_leave_fetch_head_empty() {
 }
 
 /// `err` and its sources, as a log may show them.
-fn everything_shown(err: &Error) -> String {
+fn everything_shown(err: &dyn std::error::Error) -> String {
     let mut shown = format!("{err} {err:?}");
-    let mut source = std::error::Error::source(err);
+    let mut source = err.source();
     while let Some(err) = source {
         shown.push_str(&format!(" {err} {err:?}"));
         source = err.source();
@@ -669,6 +723,21 @@ fn errors_do_not_show_secrets_in_urls() {
     ] {
         f.client.git(&["config", "remote.origin.url", &url]);
         let shown = everything_shown(&f.fetch().expect_err("it fails"));
+        assert!(!shown.contains("SECRET"), "{shown}");
+
+        let update = push::Update {
+            local: Some(gix::ObjectId::from_hex(f.client.id(MAIN).as_bytes()).expect("an id")),
+            remote_ref: "refs/heads/new".try_into().expect("a ref name"),
+            expect: push::Expect::FastForward,
+        };
+        let remote = Remote::Named("origin".into());
+        let failure =
+            push_with_gitperoxide(&f.client.path, &remote, vec![update]).expect_err("it fails");
+        let shown = everything_shown(&failure);
+        assert!(
+            shown.contains("could not push to http://127.0.0.1"),
+            "{shown}"
+        );
         assert!(!shown.contains("SECRET"), "{shown}");
     }
 }

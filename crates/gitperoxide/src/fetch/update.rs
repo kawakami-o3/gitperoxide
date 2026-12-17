@@ -174,12 +174,13 @@ impl Updater<'_> {
             .filter(|(_, refusal)| refusal.is_none())
             .map(|(entry, _)| entry.clone())
             .collect();
-        // Together, packed refs are written once. If one cannot be deleted, the others still are.
-        let mut results = match self.writer.delete(&to_delete) {
+        // Together, packed refs are written once. If one cannot be deleted, the others still
+        // are, without waiting for the same locks once for each.
+        let mut results = match self.writer.delete(&to_delete, true) {
             Ok(()) => to_delete.iter().map(|_| None).collect(),
             Err(_) => to_delete
                 .iter()
-                .map(|entry| self.writer.delete(std::slice::from_ref(entry)).err())
+                .map(|entry| self.writer.delete(std::slice::from_ref(entry), false).err())
                 .collect::<Vec<_>>(),
         }
         .into_iter();

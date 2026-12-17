@@ -177,7 +177,7 @@ pub struct PrunedRef {
 }
 
 /// The result of a fetch that received everything, except for what [`Status`] says.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Outcome {
     /// The URL fetched from, after rewriting.
@@ -189,6 +189,24 @@ pub struct Outcome {
     /// The full name of the branch that the remote's `HEAD` points to, as far as the remote told.
     /// This does not say whether `refs/remotes/<name>/HEAD` was changed.
     pub remote_head: Option<BString>,
+}
+
+impl std::fmt::Debug for Outcome {
+    /// Shows no user name, password and query of the URL.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Outcome {
+            url,
+            refs,
+            pruned,
+            remote_head,
+        } = self;
+        f.debug_struct("Outcome")
+            .field("url", &crate::redact::Url(url.as_ref()))
+            .field("refs", refs)
+            .field("pruned", pruned)
+            .field("remote_head", remote_head)
+            .finish()
+    }
 }
 
 impl Outcome {

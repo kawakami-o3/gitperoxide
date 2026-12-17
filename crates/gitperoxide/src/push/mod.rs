@@ -168,7 +168,7 @@ pub struct RefOutcome {
 }
 
 /// The result of a push to one URL.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Destination {
     /// The URL pushed to, after rewriting.
@@ -178,6 +178,22 @@ pub struct Destination {
     pub updates: Vec<RefOutcome>,
     /// Why the push to this URL failed, other than by the remote refusing updates.
     pub error: Option<Arc<Error>>,
+}
+
+impl std::fmt::Debug for Destination {
+    /// Shows no user name, password and query of the URL.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Destination {
+            url,
+            updates,
+            error,
+        } = self;
+        f.debug_struct("Destination")
+            .field("url", &crate::redact::Url(url.as_ref()))
+            .field("updates", updates)
+            .field("error", error)
+            .finish()
+    }
 }
 
 /// The result of a push that failed for none of its URLs. A remote may have refused updates,

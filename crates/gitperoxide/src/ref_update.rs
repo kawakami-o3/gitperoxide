@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gix::bstr::{BStr, BString, ByteSlice};
+use gix::lock::acquire::Fail;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 use gix::refs::{FullName, Target};
 
@@ -103,11 +104,8 @@ pub(crate) fn check_name_conflicts(
 
 /// The lock timeouts of loose refs and of `packed-refs`, from `core.filesRefLockTimeout` and
 /// `core.packedRefsTimeout`, as gix's own ref edits read them.
-pub(crate) fn lock_timeouts(
-    config: &gix::config::Snapshot<'_>,
-) -> Result<(gix::lock::acquire::Fail, gix::lock::acquire::Fail), String> {
+pub(crate) fn lock_timeouts(config: &gix::config::Snapshot<'_>) -> Result<(Fail, Fail), String> {
     use gix::config::tree::Core;
-    use gix::lock::acquire::Fail;
     use std::time::Duration;
 
     let refs = Core::FILES_REF_LOCK_TIMEOUT
@@ -338,7 +336,7 @@ pub(crate) struct Writer<'repo> {
     policy: reflog::Policy,
     /// The committer of reflog lines, or why there is none, which matters only if one is written.
     committer: Result<reflog::Committer, String>,
-    timeouts: (gix::lock::acquire::Fail, gix::lock::acquire::Fail),
+    timeouts: (Fail, Fail),
 }
 
 impl<'repo> Writer<'repo> {
@@ -449,19 +447,22 @@ impl<'repo> Writer<'repo> {
             let committer = self.committer.as_ref().map_err(String::clone)?;
             Some(reflog::line(&old, &new, committer, message.into()))
         };
-        let transaction = self.prepare([RefEdit {
-            change: Change::Update {
-                log: LogChange {
-                    mode: RefLog::AndReference,
-                    force_create_reflog: false,
-                    message: BString::default(),
+        let transaction = self.prepare(
+            [RefEdit {
+                change: Change::Update {
+                    log: LogChange {
+                        mode: RefLog::AndReference,
+                        force_create_reflog: false,
+                        message: BString::default(),
+                    },
+                    expected,
+                    new: target,
                 },
-                expected,
-                new: target,
-            },
-            name: name.clone(),
-            deref: false,
-        }])?;
+                name: name.clone(),
+                deref: false,
+            }],
+            self.timeouts,
+        )?;
         if let Some(line) = line {
             for (path, create) in to_append {
                 reflog::append(&path, create, &line)?;
@@ -473,7 +474,12 @@ impl<'repo> Writer<'repo> {
 
     /// Delete `refs`, given with their values, with their reflogs. If this fails before anything is
     /// changed or on the way, deleting one that is gone already succeeds.
-    pub(crate) fn delete(&self, refs: &[(FullName, gix::ObjectId)]) -> Result<(), BoxError> {
+    /// With `wait` false, locks that others hold are not waited for.
+    pub(crate) fn delete(
+        &self,
+        refs: &[(FullName, gix::ObjectId)],
+        wait: bool,
+    ) -> Result<(), BoxError> {
         if refs.is_empty() {
             return Ok(());
         }
@@ -490,15 +496,20 @@ impl<'repo> Writer<'repo> {
             name: name.clone(),
             deref: false,
         });
-        self.prepare(edits)?.commit(None)?;
+        let timeouts = if wait {
+            self.timeouts
+        } else {
+            (Fail::Immediately, Fail::Immediately)
+        };
+        self.prepare(edits, timeouts)?.commit(None)?;
         Ok(())
     }
 
     fn prepare(
         &self,
         edits: impl IntoIterator<Item = RefEdit>,
+        (refs, packed): (Fail, Fail),
     ) -> Result<gix::refs::file::Transaction<'_, '_>, BoxError> {
-        let (refs, packed) = self.timeouts;
         Ok(self.store.transaction().prepare(edits, refs, packed)?)
     }
 }
