@@ -79,12 +79,12 @@
 //!
 //! If writing a received pack fails at its very end, a `.keep` file may remain in `objects/pack`.
 
-mod connected;
+pub(crate) mod connected;
 mod error;
 mod fetch_head;
-mod map;
-mod receive;
-mod settings;
+pub(crate) mod map;
+pub(crate) mod receive;
+pub(crate) mod settings;
 mod update;
 
 use std::collections::HashSet;
@@ -334,7 +334,8 @@ impl Prepare<'_> {
             progress,
         )?;
         check_object_format(repo.object_hash(), &connection.handshake.capabilities)?;
-        let remote_refs = receive::list_refs(&mut connection, map::prefixes(&settings), progress)?;
+        let remote_refs =
+            receive::list_refs(&mut connection, map::prefixes(&settings), progress)?.refs;
         check_interrupt(should_interrupt)?;
 
         // Replacements (`refs/replace/`) count for the fast-forward check, but what is received and
@@ -450,7 +451,7 @@ fn outcome(
     }
 }
 
-fn check_interrupt(should_interrupt: &AtomicBool) -> Result<(), Error> {
+pub(crate) fn check_interrupt(should_interrupt: &AtomicBool) -> Result<(), Error> {
     if should_interrupt.load(Ordering::Relaxed) {
         return Err(Error::Interrupted);
     }
@@ -458,16 +459,16 @@ fn check_interrupt(should_interrupt: &AtomicBool) -> Result<(), Error> {
 }
 
 /// What is known before connecting.
-struct Plan<'repo> {
-    remote: Remote,
-    target: Target,
-    settings: Settings,
-    updater: Updater<'repo>,
+pub(crate) struct Plan<'repo> {
+    pub(crate) remote: Remote,
+    pub(crate) target: Target,
+    pub(crate) settings: Settings,
+    pub(crate) updater: Updater<'repo>,
 }
 
 /// Read the configuration and the refs, and fail for everything that can be known before
 /// connecting.
-fn plan<'repo>(
+pub(crate) fn plan<'repo>(
     repo: &'repo gix::Repository,
     name: &BStr,
     prune: Option<bool>,
@@ -521,19 +522,19 @@ fn plan<'repo>(
 }
 
 /// Gets objects from the remote and checks that they are complete.
-struct Receiver<'a> {
-    repo: &'a gix::Repository,
-    connection: Connection,
-    remote_refs: &'a [RemoteRef],
-    settings: &'a Settings,
-    progress: &'a mut dyn gix::DynNestedProgress,
-    should_interrupt: &'a AtomicBool,
+pub(crate) struct Receiver<'a> {
+    pub(crate) repo: &'a gix::Repository,
+    pub(crate) connection: Connection,
+    pub(crate) remote_refs: &'a [RemoteRef],
+    pub(crate) settings: &'a Settings,
+    pub(crate) progress: &'a mut dyn gix::DynNestedProgress,
+    pub(crate) should_interrupt: &'a AtomicBool,
 }
 
 impl Receiver<'_> {
     /// Make everything that `map` leads to available. `known` are the ids of refs, whose objects
     /// are taken as complete.
-    fn get(
+    pub(crate) fn get(
         &mut self,
         map: &[Mapping],
         known: &HashSet<ObjectId>,

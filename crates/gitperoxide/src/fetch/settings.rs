@@ -9,30 +9,30 @@ use crate::ref_update::Refs;
 use crate::remote_config::{FetchDefaults, FollowHead, Operation, Refspec, Remote, Remotes, Tags};
 
 /// What the configuration says about fetching from one remote.
-pub(super) struct Settings {
+pub(crate) struct Settings {
     /// `remote.<name>.fetch`, and the refspec for all tags with `pruneTags`.
-    pub(super) refspecs: Vec<Refspec>,
-    pub(super) tags: Tags,
-    pub(super) prune: bool,
-    pub(super) follow_head: FollowHead,
-    pub(super) merge: Merge,
-    pub(super) algorithm: Algorithm,
-    pub(super) version: Protocol,
+    pub(crate) refspecs: Vec<Refspec>,
+    pub(crate) tags: Tags,
+    pub(crate) prune: bool,
+    pub(crate) follow_head: FollowHead,
+    pub(crate) merge: Merge,
+    pub(crate) algorithm: Algorithm,
+    pub(crate) version: Protocol,
 }
 
 /// What `branch.<name>.remote` and `merge` of the current branch say.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct Merge {
+pub(crate) struct Merge {
     /// Whether both are set, for whichever remote.
-    pub(super) configured: bool,
+    pub(crate) configured: bool,
     /// The refs to merge, if they are those of the remote fetched from.
-    pub(super) names: Vec<BString>,
+    pub(crate) names: Vec<BString>,
 }
 
 impl Settings {
     /// Read the settings for `remote`. `prune` is the caller's choice. The error says which
     /// setting is not supported, or makes git fail.
-    pub(super) fn read(
+    pub(crate) fn read(
         repo: &gix::Repository,
         config: &gix::config::File,
         remotes: &Remotes,
@@ -64,7 +64,7 @@ impl Settings {
     }
 
     /// Whether a refspec stores refs, with which tags follow.
-    pub(super) fn stores_refs(&self) -> bool {
+    pub(crate) fn stores_refs(&self) -> bool {
         self.refspecs.iter().any(|refspec| {
             refspec
                 .destination
@@ -74,18 +74,18 @@ impl Settings {
     }
 
     /// Whether tags that point to fetched objects are fetched too.
-    pub(super) fn follows_tags(&self) -> bool {
+    pub(crate) fn follows_tags(&self) -> bool {
         self.tags == Tags::Following && self.stores_refs()
     }
 
     /// Whether the remote's `HEAD` is recorded as `refs/remotes/<name>/HEAD`.
-    pub(super) fn follows_head(&self) -> bool {
+    pub(crate) fn follows_head(&self) -> bool {
         self.follow_head != FollowHead::Never && !self.refspecs.is_empty()
     }
 }
 
 /// `refs/tags/*:refs/tags/*`.
-pub(super) fn all_tags(object_hash: gix::hash::Kind) -> Refspec {
+pub(crate) fn all_tags(object_hash: gix::hash::Kind) -> Refspec {
     Refspec::parse(
         "refs/tags/*:refs/tags/*".into(),
         Operation::Fetch,

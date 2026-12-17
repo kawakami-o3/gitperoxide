@@ -420,6 +420,37 @@ impl<'repo> Writer<'repo> {
         )
     }
 
+    /// Set `HEAD` of a new repository, where its value does not matter, to the commit `id`.
+    pub(crate) fn detach_new_head(&self, id: gix::ObjectId, message: &str) -> Result<(), BoxError> {
+        self.write(
+            &FullName::try_from("HEAD")?,
+            Target::Object(id),
+            PreviousValue::Any,
+            &["HEAD".into()],
+            (None, id),
+            message,
+        )
+    }
+
+    /// Make `HEAD` of a new repository point to `branch`, without a reflog line, as git does.
+    pub(crate) fn point_new_head_to(&self, branch: FullName) -> Result<(), BoxError> {
+        let edit = RefEdit {
+            change: Change::Update {
+                log: LogChange {
+                    mode: RefLog::AndReference,
+                    force_create_reflog: false,
+                    message: BString::default(),
+                },
+                expected: PreviousValue::Any,
+                new: Target::Symbolic(branch),
+            },
+            name: FullName::try_from("HEAD")?,
+            deref: false,
+        };
+        self.prepare([edit], self.timeouts)?.commit(None)?;
+        Ok(())
+    }
+
     fn write(
         &self,
         name: &FullName,
@@ -512,6 +543,45 @@ impl<'repo> Writer<'repo> {
     ) -> Result<gix::refs::file::Transaction<'_, '_>, BoxError> {
         Ok(self.store.transaction().prepare(edits, refs, packed)?)
     }
+}
+
+/// Write `refs`, by name, as the packed refs of a new repository, which has no other refs.
+///
+/// gix 0.91 locks each ref with a file of its own even if it only writes packed refs. Besides the
+/// time that takes for many refs, it fails where the file system ignores case and two names differ
+/// only in case, which packed refs can hold.
+pub(crate) fn write_new_packed_refs(
+    repo: &gix::Repository,
+    refs: &BTreeMap<BString, gix::ObjectId>,
+) -> Result<(), BoxError> {
+    use std::io::Write;
+
+    if refs.is_empty() {
+        return Ok(());
+    }
+    if let Some(name) = refs.keys().find(|name| conflicts(refs, name.as_bstr())) {
+        return Err(format!("'{name}' is a directory of another ref, or has one as it").into());
+    }
+    let mut content = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+    for (name, id) in refs {
+        content.extend_from_slice(format!("{id} ").as_bytes());
+        content.extend_from_slice(name);
+        content.push(b'\n');
+        let object = repo.find_object(*id)?;
+        if object.kind == gix::object::Kind::Tag {
+            let end = object.peel_tags_to_end()?.id;
+            content.extend_from_slice(format!("^{end}\n").as_bytes());
+        }
+    }
+    let mut lock = gix::lock::File::acquire_to_update_resource(
+        repo.common_dir().join("packed-refs"),
+        Fail::Immediately,
+        None,
+        Default::default(),
+    )?;
+    lock.write_all(&content)?;
+    lock.commit().map_err(|err| err.error)?;
+    Ok(())
 }
 
 /// Remove `path` and the directories below it if it is a directory with no files in it.

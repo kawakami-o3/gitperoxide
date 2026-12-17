@@ -500,7 +500,7 @@ impl Prepare<'_> {
                 run_engine(
                     repo,
                     &workdir,
-                    None,
+                    Start::Head,
                     target_tree,
                     mode,
                     progress,
@@ -525,12 +525,40 @@ impl Prepare<'_> {
     }
 }
 
-/// Check out `target_tree` into the index and the worktree with the engine, from `head_tree`, or
-/// if it is `None`, from the tree of `HEAD` as it is once the index is locked.
+/// Check out the tree of `commit` into the new repository `repo`, which has no index. Files that
+/// are there are not overwritten. `submodule.recurse` is not read, as git's clone does not.
+pub(crate) fn fresh(
+    repo: &gix::Repository,
+    commit: gix::ObjectId,
+    progress: &mut dyn gix::DynNestedProgress,
+    should_interrupt: &AtomicBool,
+) -> Result<Outcome, Error> {
+    let workdir = repo.workdir().ok_or(Error::NoWorktree)?.to_owned();
+    run_engine(
+        repo,
+        &workdir,
+        Start::Nothing,
+        peel_to_tree(repo, commit)?,
+        Mode::Safe,
+        progress,
+        should_interrupt,
+    )
+}
+
+/// What the index and the worktree are taken to have before a checkout.
+enum Start {
+    /// The tree of `HEAD`, as it is once the index is locked.
+    Head,
+    Tree(gix::ObjectId),
+    /// Nothing, in a new repository.
+    Nothing,
+}
+
+/// Check out `target_tree` into the index and the worktree with the engine.
 fn run_engine(
     repo: &gix::Repository,
     workdir: &Path,
-    head_tree: Option<gix::ObjectId>,
+    start: Start,
     target_tree: gix::ObjectId,
     mode: Mode,
     progress: &mut dyn gix::DynNestedProgress,
@@ -555,9 +583,11 @@ fn run_engine(
     // With the lock held, read the index and HEAD again: they may have changed since `repo`
     // was opened, and nobody else can change the index until it is written.
     let index = read_index(repo)?;
-    let head_tree = match head_tree {
-        Some(tree) => tree,
-        None => self::head_tree(repo)?,
+    let is_clone = matches!(start, Start::Nothing);
+    let head_tree = match start {
+        Start::Head => head_tree(repo)?,
+        Start::Tree(tree) => tree,
+        Start::Nothing => gix::ObjectId::empty_tree(repo.object_hash()),
     };
     let head = repo
         .index_from_tree(&head_tree)
@@ -582,6 +612,7 @@ fn run_engine(
                 Mode::Force => engine::Rule::Reset { head: head.into() },
             },
             target: target.into(),
+            is_clone,
         },
         progress,
         should_interrupt,

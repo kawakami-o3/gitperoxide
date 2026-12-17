@@ -6,16 +6,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gix::ObjectId;
 use gix::object::Kind;
 
+/// git's default for `core.deltaBaseCacheLimit`.
+const PACK_CACHE_BYTES: usize = 96 << 20;
+
 /// Why [`check()`] did not find everything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Stop {
+pub(crate) enum Stop {
     /// An object is missing or cannot be read.
     Incomplete,
     Interrupted,
 }
 
 /// The commit `id` leads to, directly or through tags. `None` also if an object cannot be read.
-pub(super) fn commit(repo: &gix::Repository, id: ObjectId) -> Option<ObjectId> {
+pub(crate) fn commit(repo: &gix::Repository, id: ObjectId) -> Option<ObjectId> {
     match end_of_tags(repo, id)? {
         (id, Kind::Commit) => Some(id),
         _ => None,
@@ -29,12 +32,21 @@ fn end_of_tags(repo: &gix::Repository, id: ObjectId) -> Option<(ObjectId, Kind)>
 
 /// Check that everything `ids` lead to is there, as far as it is not reachable from `known`, the
 /// values of the repository's refs. Those that lead to no commit that can be read are left out.
-pub(super) fn check(
+pub(crate) fn check(
     repo: &gix::Repository,
     ids: impl IntoIterator<Item = ObjectId>,
     known: impl IntoIterator<Item = ObjectId>,
     should_interrupt: &AtomicBool,
 ) -> Result<(), Stop> {
+    // Trees of one history are mostly stored as differences from each other. Keeping what they are
+    // based on halves the time for a large repository.
+    let mut repo = repo.clone();
+    repo.objects.set_pack_cache(|| {
+        Box::new(gix_pack::cache::lru::MemoryCappedHashmap::new(
+            PACK_CACHE_BYTES,
+        ))
+    });
+    let repo = &repo;
     let mut objects = Objects {
         repo,
         seen: HashSet::new(),

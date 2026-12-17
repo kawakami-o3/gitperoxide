@@ -264,24 +264,33 @@ pub(crate) fn connect(
     })
 }
 
+/// The object format of the remote's repository.
+pub(crate) fn object_format(
+    capabilities: &gix::protocol::transport::client::Capabilities,
+) -> Result<gix::hash::Kind, Error> {
+    Ok(
+        match capabilities
+            .capability("object-format")
+            .and_then(|c| c.value().map(|v| v.to_owned()))
+        {
+            Some(value) => value
+                .to_str()
+                .ok()
+                .and_then(|v| v.parse::<gix::hash::Kind>().ok())
+                .ok_or_else(|| {
+                    Error::Protocol(format!("unknown object format advertised: {value:?}"))
+                })?,
+            None => gix::hash::Kind::Sha1,
+        },
+    )
+}
+
 /// Fail unless the remote's repository uses the object format `local`.
 pub(crate) fn check_object_format(
     local: gix::hash::Kind,
     capabilities: &gix::protocol::transport::client::Capabilities,
 ) -> Result<(), Error> {
-    let remote = match capabilities
-        .capability("object-format")
-        .and_then(|c| c.value().map(|v| v.to_owned()))
-    {
-        Some(value) => value
-            .to_str()
-            .ok()
-            .and_then(|v| v.parse::<gix::hash::Kind>().ok())
-            .ok_or_else(|| {
-                Error::Protocol(format!("unknown object format advertised: {value:?}"))
-            })?,
-        None => gix::hash::Kind::Sha1,
-    };
+    let remote = object_format(capabilities)?;
     if remote != local {
         return Err(Error::ObjectFormatMismatch { local, remote });
     }
