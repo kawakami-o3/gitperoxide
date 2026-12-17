@@ -72,6 +72,8 @@ enum Shows {
     /// Not on Windows, where git checks out the scenario as git2 does. `DIFFERENCES.md` says
     /// why for each scenario.
     NotWindows,
+    /// Only on Windows, where the native line endings are CRLF.
+    Windows,
     /// Where the filesystem ignores case: with `core.ignorecase` false, git refuses the scenario
     /// as git2 does.
     CaseInsensitive,
@@ -392,6 +394,8 @@ const DIFFERENCES: &[(&str, Shows)] = &[
     ),
     ("co6_eol_crlf safe", Shows::Everywhere),
     ("co6_eol_crlf force", Shows::Everywhere),
+    ("co6_text_native safe", Shows::Windows),
+    ("co6_text_native force", Shows::Windows),
     ("co6_text_auto_crlf_blob safe", Shows::Everywhere),
     ("co6_text_auto_crlf_blob force", Shows::Everywhere),
     ("co6_text_auto_lf_blob safe", Shows::Everywhere),
@@ -423,10 +427,10 @@ const DIFFERENCES: &[(&str, Shows)] = &[
     ("co6_encoding_without_value force", Shows::Everywhere),
     ("co6_ident_expanded_space safe", Shows::Everywhere),
     ("co6_ident_expanded_space force", Shows::Everywhere),
-    ("co6_eol_bogus safe", Shows::NotWindows),
-    ("co6_eol_bogus force", Shows::NotWindows),
-    ("co6_eol_without_value safe", Shows::NotWindows),
-    ("co6_eol_without_value force", Shows::NotWindows),
+    ("co6_eol_bogus safe", Shows::Everywhere),
+    ("co6_eol_bogus force", Shows::Everywhere),
+    ("co6_eol_without_value safe", Shows::Everywhere),
+    ("co6_eol_without_value force", Shows::Everywhere),
     ("co6_long_line_2048 safe", Shows::Everywhere),
     ("co6_long_line_2048 force", Shows::Everywhere),
     ("co6_long_line_2048_crlf safe", Shows::Everywhere),
@@ -474,6 +478,7 @@ fn expected_differences() -> Vec<&'static str> {
             Shows::CaseSensitive => case_sensitive,
             Shows::CaseInsensitive => !case_sensitive,
             Shows::NotWindows => !cfg!(windows),
+            Shows::Windows => cfg!(windows),
             Shows::ListingOrder => false,
         })
         .map(|(id, _)| *id)
