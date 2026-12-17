@@ -6,8 +6,9 @@
 //! update refs through a transaction that writes no reflog, and append the lines here while the
 //! ref is locked, before the transaction is committed, as git's files backend does.
 //!
-//! The committer of a line is resolved here too, as git resolves it, refusing the identities
-//! that git would make up or change (from the login and host names, or by removing characters).
+//! The committer of a line is resolved here too, as git resolves it. Where none is configured, it
+//! is made up from the login and host names. Configured identities that git would change by
+//! removing characters are refused.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -215,15 +216,21 @@ pub(crate) struct Committer {
 
 impl Committer {
     /// Resolve the committer from the environment of the process and from `identity`, as git's
-    /// `git_committer_info` does without its fallbacks.
+    /// `git_committer_info` does.
+    ///
+    /// A name that is not given is the login name, and an e-mail address that is not given is
+    /// `<login name>@<host name>`. git takes the name from the user's full name and the host from
+    /// `/etc/mailname` or DNS; no network is used here.
     pub(crate) fn resolve(identity: &IdentityConfig) -> Result<Committer, String> {
-        Committer::resolve_with(identity, &|name| std::env::var_os(name))
+        Committer::resolve_with(identity, &|name| std::env::var_os(name), &system_names)
     }
 
-    /// [`Committer::resolve`] with the environment variables that `env` gives.
+    /// [`Committer::resolve`] with the environment variables that `env` gives, and the login and
+    /// host names that `names` gives.
     fn resolve_with(
         identity: &IdentityConfig,
         env: &dyn Fn(&str) -> Option<OsString>,
+        names: &dyn Fn() -> (BString, BString),
     ) -> Result<Committer, String> {
         let var = |name: &str| -> Result<Option<BString>, String> {
             env(name)
@@ -234,22 +241,43 @@ impl Committer {
                 .transpose()
         };
         let non_empty = |value: &Option<BString>| value.clone().filter(|value| !value.is_empty());
+        // What is configured counts before what is made up, also if it is empty, which is refused
+        // below.
+        let configured = |committer: &Option<BString>, user: &Option<BString>| {
+            non_empty(committer)
+                .or_else(|| user.clone())
+                .or_else(|| committer.clone())
+        };
         let name = match var("GIT_COMMITTER_NAME")? {
             Some(name) => Some(name),
-            None => non_empty(&identity.committer_name).or_else(|| non_empty(&identity.user_name)),
+            None => configured(&identity.committer_name, &identity.user_name),
         };
         let email = match var("GIT_COMMITTER_EMAIL")? {
             Some(email) => Some(email),
-            None => match non_empty(&identity.committer_email) {
-                Some(email) => Some(email),
-                None if identity.email_given => identity.user_email.clone(),
-                None => var("EMAIL")?,
+            None => match configured(&identity.committer_email, &identity.user_email) {
+                None if !identity.email_given => non_empty(&var("EMAIL")?),
+                email => email,
             },
         };
-        let name = name.ok_or("no committer name, which git would make up")?;
-        let email = email.ok_or("no committer e-mail, which git would make up")?;
-        check_ident_part(name.as_bstr(), "name")?;
-        check_ident_part(email.as_bstr(), "e-mail")?;
+        let name = match name {
+            Some(name) => {
+                check_ident_part(name.as_bstr(), "name")?;
+                name
+            }
+            None => without_crud(names().0.as_bstr()),
+        };
+        let email = match email {
+            Some(email) => {
+                check_ident_part(email.as_bstr(), "e-mail")?;
+                email
+            }
+            None => {
+                let (mut email, host) = names();
+                email.push_byte(b'@');
+                email.push_str(host);
+                without_crud(email.as_bstr())
+            }
+        };
         let date = var("GIT_COMMITTER_DATE")?
             .map(|date| {
                 parse_date(date.as_bstr()).ok_or_else(|| {
@@ -278,16 +306,44 @@ impl Committer {
     }
 }
 
+/// The login name of the user running this process, and the host name.
+fn system_names() -> (BString, BString) {
+    let login = whoami::username_os()
+        .ok()
+        .and_then(|name| gix::path::os_string_into_bstring(name).ok())
+        .filter(|name| !without_crud(name.as_bstr()).is_empty())
+        .unwrap_or_else(|| "unknown".into());
+    let host = whoami::hostname()
+        .ok()
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| "(none)".into(), BString::from);
+    (login, host)
+}
+
+/// Whether git removes `byte` from the ends of a name or an e-mail address.
+fn is_crud(byte: &u8) -> bool {
+    *byte <= 0x20 || b",:;<>\"\\'".contains(byte)
+}
+
+/// `value` as git writes a name or an e-mail address: without the characters it removes.
+fn without_crud(value: &BStr) -> BString {
+    let start = value.iter().position(|byte| !is_crud(byte));
+    let end = value.iter().rposition(|byte| !is_crud(byte));
+    let (Some(start), Some(end)) = (start, end) else {
+        return BString::default();
+    };
+    let mut kept = BString::from(&value[start..=end]);
+    kept.retain(|byte| !matches!(byte, b'<' | b'>' | b'\n'));
+    kept
+}
+
 /// Refuse a name or e-mail that git would write otherwise: empty, with a character git removes
 /// at either end (bytes up to 0x20 and `,:;<>"\'`), or with `<`, `>` or a line feed in it.
 fn check_ident_part(value: &BStr, what: &str) -> Result<(), String> {
-    let crud = |byte: &u8| *byte <= 0x20 || b",:;<>\"\\'".contains(byte);
     if value.is_empty() {
-        return Err(format!(
-            "an empty committer {what}, which git would make up"
-        ));
+        return Err(format!("an empty committer {what}"));
     }
-    if value.first().is_some_and(crud) || value.last().is_some_and(crud) {
+    if value.first().is_some_and(is_crud) || value.last().is_some_and(is_crud) {
         return Err(format!(
             "the committer {what} '{value}', from whose ends git removes characters"
         ));
@@ -415,11 +471,12 @@ mod tests {
             .iter()
             .map(|(name, value)| (name.to_string(), OsString::from(value)))
             .collect();
-        Committer::resolve_with(&identity, &|name| {
+        let var = |name: &str| {
             env.iter()
                 .find(|(var, _)| var == name)
                 .map(|(_, value)| value.clone())
-        })
+        };
+        Committer::resolve_with(&identity, &var, &|| ("login".into(), "host".into()))
     }
 
     fn name_and_email(config: &str, env: &[(&str, &str)]) -> Result<(String, String), String> {
@@ -518,7 +575,10 @@ mod tests {
             pair("B", "a@x")
         );
         // Sections with a subsection are other keys.
-        assert!(name_and_email("[user \"x\"]\n\tname = U\n\temail = u@x\n", &[]).is_err());
+        assert_eq!(
+            name_and_email("[user \"x\"]\n\tname = U\n\temail = u@x\n", &[]),
+            pair("login", "login@host")
+        );
     }
 
     #[test]
@@ -527,9 +587,16 @@ mod tests {
             name_and_email("[user]\n\tname = U\n", &[("EMAIL", "env@x")]),
             pair("U", "env@x")
         );
+        // git writes an empty address here, with only the author's configured.
+        assert_eq!(
+            name_and_email(
+                "[user]\n\tname = U\n[author]\n\temail = a@x\n",
+                &[("EMAIL", "env@x")]
+            ),
+            pair("U", "login@host")
+        );
         for config in [
             "[user]\n\tname = U\n\temail =\n",
-            "[user]\n\tname = U\n[author]\n\temail = a@x\n",
             "[user]\n\tname = U\n[committer]\n\temail =\n",
         ] {
             assert!(
@@ -537,28 +604,39 @@ mod tests {
                 "{config:?}"
             );
         }
-        assert!(name_and_email("[user]\n\tname = U\n", &[("EMAIL", "")]).is_err());
     }
 
     #[test]
-    fn missing_and_empty_identities_are_refused() {
-        assert!(name_and_email("", &[]).is_err());
-        assert!(name_and_email("[user]\n\tname = U\n", &[]).is_err());
-        assert!(name_and_email("[user]\n\temail = u@x\n", &[]).is_err());
-        assert!(
-            name_and_email(
-                "[user]\n\tname = U\n\temail = u@x\n",
-                &[("GIT_COMMITTER_NAME", "")]
-            )
-            .is_err()
+    fn missing_identities_are_made_up_and_empty_ones_refused() {
+        assert_eq!(name_and_email("", &[]), pair("login", "login@host"));
+        assert_eq!(
+            name_and_email("[user]\n\tname = U\n", &[("EMAIL", "")]),
+            pair("U", "login@host")
         );
-        assert!(
-            name_and_email(
-                "[user]\n\tname = U\n\temail = u@x\n",
-                &[("GIT_COMMITTER_EMAIL", "")]
-            )
-            .is_err()
+        assert_eq!(
+            name_and_email("[user]\n\temail = u@x\n", &[]),
+            pair("login", "u@x")
         );
+        let config = "[user]\n\tname = U\n\temail = u@x\n";
+        assert!(name_and_email(config, &[("GIT_COMMITTER_NAME", "")]).is_err());
+        assert!(name_and_email(config, &[("GIT_COMMITTER_EMAIL", "")]).is_err());
+        assert!(name_and_email("[user]\n\tname =\n\temail = u@x\n", &[]).is_err());
+        assert!(name_and_email("[committer]\n\tname =\n[user]\n\temail = u@x\n", &[]).is_err());
+    }
+
+    #[test]
+    fn made_up_identities_have_no_characters_that_git_removes() {
+        let identity = IdentityConfig::default();
+        let names = || (" a<b>\n, ".into(), "host.".into());
+        let made_up = Committer::resolve_with(&identity, &|_| None, &names).expect("a committer");
+        assert_eq!(made_up.name, "ab");
+        assert_eq!(made_up.email, "ab, @host.");
+    }
+
+    #[test]
+    fn the_system_has_names() {
+        let (login, host) = system_names();
+        assert!(!login.is_empty() && !host.is_empty());
     }
 
     #[test]

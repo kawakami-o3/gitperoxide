@@ -19,6 +19,7 @@ gix = { workspace = true, features = [
 ] }
 gix-pack.workspace = true
 reqwest.workspace = true
+whoami.workspace = true
 
 [features]
 # No TLS implementation is enabled by default: choose one, or enable reqwest's `rustls-no-provider`
