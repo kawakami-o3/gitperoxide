@@ -70,7 +70,11 @@ pub(crate) struct Url<'a>(pub(crate) &'a BStr);
 
 impl fmt::Display for Url<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&without_secrets(&self.0.to_str_lossy()))
+        let url = self.0.to_str_lossy();
+        match url.split_once("://") {
+            Some((scheme, rest)) => write!(f, "{scheme}://{}", url_without_secrets(rest)),
+            None => f.write_str(&url),
+        }
     }
 }
 
@@ -91,37 +95,44 @@ fn without_secrets(text: &str) -> String {
         let (before, after) = rest.split_at(at + 3);
         out.push_str(before);
         let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '`' | '<' | '>'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
             .unwrap_or(after.len());
         // These can be in a URL, but at its end they belong to the sentence.
         let end = after[..end]
-            .trim_end_matches(['\'', ')', ',', '.', ':', ';'])
+            .trim_end_matches(['\'', '`', ')', ',', '.', ':', ';'])
             .len();
         let (url, after) = after.split_at(end);
-        let (path, query) = match url.find(['?', '#']) {
-            Some(at) => (&url[..at], Some(&url[at..])),
-            None => (url, None),
-        };
-        match path[..userinfo_search_end(path)].rfind('@') {
-            Some(at) => {
-                out.push('…');
-                out.push_str(&path[at..]);
-            }
-            None => out.push_str(path),
-        }
-        match query {
-            Some(query) if query[1..].starts_with(SERVICE) && !query.contains('&') => {
-                out.push_str(query);
-            }
-            Some(query) => {
-                out.push_str(&query[..1]);
-                out.push('…');
-            }
-            None => {}
-        }
+        out.push_str(&url_without_secrets(url));
         rest = after;
     }
     out.push_str(rest);
+    out
+}
+
+/// `url`, which is what follows `://`, with `…` for what may be secret.
+fn url_without_secrets(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    let (path, query) = match url.find(['?', '#']) {
+        Some(at) => (&url[..at], Some(&url[at..])),
+        None => (url, None),
+    };
+    match path[..userinfo_search_end(path)].rfind('@') {
+        Some(at) => {
+            out.push('…');
+            out.push_str(&path[at..]);
+        }
+        None => out.push_str(path),
+    }
+    match query {
+        Some(query) if query[1..].starts_with(SERVICE) && !query.contains('&') => {
+            out.push_str(query);
+        }
+        Some(query) => {
+            out.push_str(&query[..1]);
+            out.push('…');
+        }
+        None => {}
+    }
     out
 }
 
@@ -168,6 +179,14 @@ mod tests {
         ] {
             assert_eq!(without_secrets(text), expected);
         }
+    }
+
+    #[test]
+    fn a_url_alone_is_shown_to_its_end() {
+        let shown = |url: &str| Url(url.into()).to_string();
+        assert_eq!(shown("http://h/r.git?t=a\"b <c>`d"), "http://h/r.git?…");
+        assert_eq!(shown("http://h/r.git"), "http://h/r.git");
+        assert_eq!(shown("/a/path"), "/a/path");
     }
 
     #[test]
