@@ -12,7 +12,7 @@
 //! # Where a fetch goes
 //!
 //! To the first `remote.<name>.url`, rewritten by `url.<base>.insteadOf`. The configuration is
-//! read as [`push`](crate::push#where-a-push-goes) reads it, with the same two exceptions.
+//! read as [`push`](crate::push#where-a-push-goes) reads it, with the same three exceptions.
 //!
 //! # Settings
 //!
@@ -38,7 +38,9 @@
 //! - the repository is a partial clone, or any remote may leave out objects,
 //! - `remote.<name>.serverOption` is set, or `core.sharedRepository` gives files other permissions
 //!   than the umask,
-//! - git would run a `reference-transaction` hook, unless [`Prepare::skip_hooks()`] is used.
+//! - git would run a `reference-transaction` hook, or whether it would cannot be read from the
+//!   settings of hooks, unless [`Prepare::skip_hooks()`] is used. Hooks are looked for as
+//!   [`push`](crate::push#where-a-push-goes) does.
 //!
 //! It fails after the remote's refs were listed, before objects are received, if a reflog line is
 //! to be written and the configured committer is empty or has characters that git removes.

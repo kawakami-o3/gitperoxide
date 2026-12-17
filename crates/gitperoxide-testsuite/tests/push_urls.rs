@@ -948,6 +948,275 @@ fn redirects_to_protocols_only_for_the_user_are_not_followed() {
     );
 }
 
+/// Write a hook that adds a line to a file, and return that file.
+fn write_hook(f: &Fixture, hook: &Path) -> PathBuf {
+    let ran = f.dir.path().join("ran");
+    std::fs::create_dir_all(hook.parent().expect("a parent")).expect("create directory");
+    let script = format!("#!/bin/sh\necho ran >> '{}'\n", git::shell_path(&ran));
+    std::fs::write(hook, script).expect("write hook");
+    #[cfg(unix)]
+    set_mode(hook, 0o755);
+    ran
+}
+
+/// Write a hook that would stop the push.
+fn write_failing_hook(hook: &Path) {
+    std::fs::create_dir_all(hook.parent().expect("a parent")).expect("create directory");
+    std::fs::write(hook, "#!/bin/sh\nexit 1\n").expect("write hook");
+    #[cfg(unix)]
+    set_mode(hook, 0o755);
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("set the mode");
+}
+
+/// Where git runs a `pre-push` hook, nothing is sent, unless the caller goes on without it.
+#[test]
+fn pushes_with_a_hook_are_refused() {
+    let configured = "[hook \"x\"]\nevent = pre-push\ncommand = echo ran >> ../ran\n";
+    let cases = [
+        ("file", Some(".git/hooks/pre-push"), ""),
+        (
+            "core.hooksPath",
+            Some("my hooks/pre-push"),
+            "[core]\nhooksPath = my hooks\n",
+        ),
+        ("configuration", None, configured),
+    ];
+    for (name, hook, config) in cases {
+        for (value, pushed) in [("new", true), ("up to date", false)] {
+            let name = format!("{name}, {value}");
+            let fixture = || {
+                let f = Fixture::new(Format::Sha1);
+                if let Some(hook) = hook {
+                    write_hook(&f, &f.client.join(hook));
+                }
+                f.configure(&format!("{ORIGIN}{config}"));
+                let ran = f.dir.path().join("ran");
+                (f, ran)
+            };
+            let commit = |f: &Fixture| if pushed { f.c2.clone() } else { f.c1.clone() };
+
+            let (f, ran) = fixture();
+            let update = UpdateSpec::new(&commit(&f), MAIN, Expect::FastForward);
+            let request = PushRequest::new(f.to("origin"), vec![update]);
+            f.run(&GitCli, "", &request);
+            assert!(ran.exists(), "git runs the hook: {name}");
+            assert_eq!(f.is_pushed("srv.git"), pushed, "git: {name}");
+
+            let (f, ran) = fixture();
+            let before = f.state();
+            let push = |skip: bool| {
+                run_gitperoxide(
+                    &f.client,
+                    &f.to("origin"),
+                    vec![f.update(&commit(&f), MAIN)],
+                    |prepare| prepare.skip_hooks(skip),
+                    &mut gix::progress::Discard,
+                )
+            };
+            let failure = push(false).expect_err(&name);
+            let push::Error::Unsupported(what) = &*failure.error else {
+                panic!("{name}: {failure:?}");
+            };
+            assert!(what.contains("pre-push"), "{name}: {what}");
+            assert!(failure.destinations.is_empty(), "{name}");
+            assert!(f.server.requests().is_empty(), "{name}: something was sent");
+            assert_eq!(f.state(), before, "{name}");
+
+            push(true).expect(&name);
+            assert_eq!(f.is_pushed("srv.git"), pushed, "{name}");
+            assert!(!ran.exists(), "{name}: the hook was run");
+        }
+    }
+}
+
+/// Push with git, and with gitperoxide from a fresh fixture. Returns whether git ran the hook,
+/// whether it pushed, and whether gitperoxide refused.
+fn hook_case(prepare: &dyn Fn(&Fixture)) -> (bool, bool, bool) {
+    let f = Fixture::new(Format::Sha1);
+    prepare(&f);
+    f.run(&GitCli, "", &f.request("origin"));
+    let ran = f.dir.path().join("ran").exists();
+    let pushed = f.is_pushed("srv.git");
+
+    let f = Fixture::new(Format::Sha1);
+    prepare(&f);
+    let refused = match f.push("origin") {
+        Ok(_) => false,
+        Err(failure) => {
+            assert!(matches!(*failure.error, push::Error::Unsupported(_)));
+            true
+        }
+    };
+    assert_eq!(f.is_pushed("srv.git"), !refused);
+    assert!(!f.dir.path().join("ran").exists(), "gitperoxide ran a hook");
+    (ran, pushed, refused)
+}
+
+/// Settings that decide whether and where git finds hooks: gitperoxide refuses where git runs one.
+#[test]
+fn hooks_are_found_where_git_finds_them() {
+    let hook = "[hook \"x\"]\nevent = pre-push\ncommand = echo ran >> ../ran\n";
+    let cases: &[(&str, &[&str], String, bool)] = &[
+        (
+            "optional directory",
+            &["my/pre-push"],
+            "[core]\nhooksPath = :(optional)my\n".into(),
+            true,
+        ),
+        (
+            "optional directory without the hook",
+            &["my/pre-commit", ".git/hooks/pre-push"],
+            "[core]\nhooksPath = :(optional)my\n".into(),
+            false,
+        ),
+        (
+            "optional directory that is missing",
+            &[".git/hooks/pre-push"],
+            "[core]\nhooksPath = :(optional)my\n".into(),
+            true,
+        ),
+        (
+            "optional directory without a name",
+            &[".git/hooks/pre-push"],
+            "[core]\nhooksPath = :(optional)\n".into(),
+            true,
+        ),
+        (
+            "empty path",
+            &[".git/hooks/pre-push"],
+            "[core]\nhooksPath =\n".into(),
+            false,
+        ),
+        (
+            "event turned off",
+            &[],
+            format!("{hook}[hook \"pre-push\"]\nenabled = false\n"),
+            false,
+        ),
+        (
+            "name of an event that is a hook",
+            &[],
+            format!("{hook}[hook \"pre-push\"]\nenabled = false\ncommand = true\n"),
+            true,
+        ),
+    ];
+    for (name, files, config, expected) in cases {
+        let (ran, pushed, refused) = hook_case(&|f| {
+            for file in *files {
+                write_hook(f, &f.client.join(file));
+            }
+            f.configure(&format!("{ORIGIN}{config}"));
+        });
+        assert_eq!((ran, pushed), (*expected, true), "git: {name}");
+        assert_eq!(refused, *expected, "{name}");
+    }
+
+    // git finds this one too, and gitperoxide cannot tell.
+    let (ran, _, refused) = hook_case(&|f| {
+        std::fs::write(f.client.join(".git/more"), hook).expect("write configuration");
+        let top = git::run(&f.client, &["rev-parse", "--show-toplevel"]);
+        f.configure(&format!(
+            "{ORIGIN}[includeIf \"worktree:{top}\"]\npath = more\n"
+        ));
+    });
+    assert!(ran && refused);
+    let f = Fixture::new(Format::Sha1);
+    f.configure(&format!(
+        "{ORIGIN}[core]\nhooksPath = %(prefix)/no-such-directory\n"
+    ));
+    let failure = f.push("origin").expect_err("git is not looked for");
+    assert!(
+        matches!(&*failure.error, push::Error::Unsupported(what) if what.contains("%(prefix)")),
+        "{failure:?}"
+    );
+}
+
+/// What git does not run as a `pre-push` hook does not stop a push.
+#[test]
+fn files_and_settings_that_are_no_hook_for_a_push_do_not_stop_it() {
+    let hook = "[hook \"x\"]\ncommand = exit 1\n";
+    let cases = [
+        ("sample", Some("pre-push.sample"), String::new()),
+        ("another hook", Some("pre-commit"), String::new()),
+        ("another event", None, format!("{hook}event = pre-commit\n")),
+        (
+            "disabled",
+            None,
+            format!("{hook}event = pre-push\nenabled = false\n"),
+        ),
+    ];
+    for (name, file, config) in cases {
+        check(
+            name,
+            "origin",
+            &format!("{ORIGIN}{config}"),
+            |f| {
+                if let Some(file) = file {
+                    write_failing_hook(&f.client.join(".git/hooks").join(file));
+                }
+            },
+            &[PushResult::Ok],
+            [true, false],
+            true,
+        );
+    }
+    #[cfg(unix)]
+    check(
+        "not executable",
+        "origin",
+        ORIGIN,
+        |f| {
+            let hook = f.client.join(".git/hooks/pre-push");
+            write_failing_hook(&hook);
+            set_mode(&hook, 0o644);
+        },
+        &[PushResult::Ok],
+        [true, false],
+        true,
+    );
+}
+
+/// Settings on which git fails when it looks for hooks are read only if hooks are not skipped.
+#[test]
+fn hooks_that_cannot_be_read_are_refused_unless_skipped() {
+    for config in [
+        "[hook \"x\"]\nevent\n",
+        "[hook \"x\"]\nevent = post-commit\n",
+        "[core]\nhooksPath\n",
+    ] {
+        let (_, pushed, refused) = hook_case(&|f| f.configure(&format!("{ORIGIN}{config}")));
+        assert!(!pushed, "git fails: {config}");
+        assert!(refused, "{config}");
+
+        let f = Fixture::new(Format::Sha1);
+        f.configure(&format!("{ORIGIN}{config}"));
+        run_gitperoxide(
+            &f.client,
+            &f.to("origin"),
+            vec![f.update(&f.c2, MAIN)],
+            |prepare| prepare.skip_hooks(true),
+            &mut gix::progress::Discard,
+        )
+        .expect(config);
+        assert!(f.is_pushed("srv.git"), "{config}");
+    }
+
+    // git finds a directory with the name of the hook, and fails to run it.
+    #[cfg(unix)]
+    {
+        let (_, pushed, refused) = hook_case(&|f| {
+            std::fs::create_dir_all(f.client.join(".git/hooks/pre-push")).expect("a directory");
+            f.configure(ORIGIN);
+        });
+        assert!(!pushed && refused);
+    }
+}
+
 #[test]
 fn missing_remotes_and_urls_are_errors() {
     let f = Fixture::new(Format::Sha1);
