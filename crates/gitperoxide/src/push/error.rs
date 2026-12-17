@@ -121,6 +121,8 @@ pub enum Error {
     TrackingRef(BoxError),
 }
 
+crate::connection::impl_from_connection_error!(Error);
+
 impl Error {
     pub(crate) fn boxed<E>(variant: fn(BoxError) -> Error) -> impl FnOnce(E) -> Error
     where

@@ -24,8 +24,10 @@ pub use gix;
 pub use reqwest;
 
 pub mod checkout;
+mod connection;
 mod git_config;
 pub mod pull;
 pub mod push;
+mod ref_update;
 mod reflog;
 mod remote_config;
