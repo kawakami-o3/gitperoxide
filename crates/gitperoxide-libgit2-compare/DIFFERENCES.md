@@ -250,10 +250,10 @@ attribute files that git reads in another way than gix).
   removes the empty directory at the removed path, as git2 does (seen on the Windows runner of
   the CI). gitperoxide leaves it there and reports the path in `Outcome::not_removed`.
 
-  `co6_eol_bogus` and `co6_eol_without_value` are expected not to differ either: git ignores the
-  setting and writes the native line endings, which are CRLF there, as git2 writes them. This
-  is inferred from the runs on Linux and macOS, and has not been run on Windows; a run on the
-  Windows runner would confirm it.
+  `co6_text_native` (both modes) differs here only: the target adds a `.gitattributes` with
+  `* text`, and the native line endings are CRLF. git (and gitperoxide) writes the
+  `.gitattributes` itself with CRLF, by its own attributes, and git2 writes it with LF, as it is
+  in the blob (seen on the Windows runner of the CI).
 
 - **Filesystems that distinguish case**, again: `staged_file_target_dir` does not differ with
   `safe()`. With `core.ignorecase` false, git refuses it too ("Untracked working tree file 's'
