@@ -12,18 +12,18 @@ use crate::remote_config::{Refspec, Tags, candidates};
 
 /// A ref the remote listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct RemoteRef {
-    pub(super) name: BString,
-    pub(super) id: gix::ObjectId,
+pub(crate) struct RemoteRef {
+    pub(crate) name: BString,
+    pub(crate) id: gix::ObjectId,
     /// What an annotated tag points to in the end.
-    pub(super) peeled: Option<gix::ObjectId>,
+    pub(crate) peeled: Option<gix::ObjectId>,
     /// The ref a symbolic ref points to.
-    pub(super) symbolic: Option<BString>,
+    pub(crate) symbolic: Option<BString>,
 }
 
 impl RemoteRef {
     /// `None` for a symbolic ref without a value, as `HEAD` in an empty repository.
-    pub(super) fn new(reference: gix::protocol::handshake::Ref) -> Option<RemoteRef> {
+    pub(crate) fn new(reference: gix::protocol::handshake::Ref) -> Option<RemoteRef> {
         use gix::protocol::handshake::Ref;
         Some(match reference {
             Ref::Peeled {
@@ -63,20 +63,20 @@ impl RemoteRef {
 
 /// A ref to fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Mapping {
+pub(crate) struct Mapping {
     /// The name of the remote's ref, or an object id that a refspec names.
-    pub(super) remote: BString,
-    pub(super) id: gix::ObjectId,
+    pub(crate) remote: BString,
+    pub(crate) id: gix::ObjectId,
     /// Where to store it. `None` if it is only recorded in `FETCH_HEAD`.
-    pub(super) local: Option<FullName>,
+    pub(crate) local: Option<FullName>,
     /// Whether the refspec allows updates that are not fast-forwards.
-    pub(super) force: bool,
+    pub(crate) force: bool,
     /// Whether `FETCH_HEAD` marks it as to be merged.
-    pub(super) merge: bool,
+    pub(crate) merge: bool,
 }
 
 /// The prefixes of the refs to ask the remote for. It may list others too.
-pub(super) fn prefixes(settings: &Settings) -> Vec<BString> {
+pub(crate) fn prefixes(settings: &Settings) -> Vec<BString> {
     let mut prefixes = Vec::new();
     for refspec in &settings.refspecs {
         if refspec.negative || refspec.object_id.is_some() {
@@ -108,7 +108,7 @@ fn source(refspec: &Refspec) -> &BStr {
 
 /// Find what to fetch. Tags that follow are added for what is there, as `has_object` tells, and
 /// for what this fetch gets.
-pub(super) fn build(
+pub(crate) fn build(
     remote_refs: &[RemoteRef],
     settings: &Settings,
     refs: &Refs,
@@ -168,7 +168,7 @@ pub(super) fn build(
 /// The remote's tags that are not in `map` and point, directly or in the end, to an object that is
 /// there, as `has_object` tells, or is in `fetched`. Sorted by name. Those that exist are left out,
 /// unless their object is missing.
-pub(super) fn following_tags(
+pub(crate) fn following_tags(
     remote_refs: &[RemoteRef],
     settings: &Settings,
     refs: &Refs,
@@ -351,7 +351,7 @@ fn use_stored_spelling(map: &mut [Mapping], refs: &Refs) {
 
 /// The refs to remove because the remote no longer has what they were fetched from, with their
 /// values.
-pub(super) fn stale(
+pub(crate) fn stale(
     settings: &Settings,
     refs: &Refs,
     map: &[Mapping],
@@ -388,7 +388,7 @@ pub(super) fn stale(
 }
 
 /// The branch that the remote's `HEAD` leads to, as a full name.
-pub(super) fn head_branch(remote_refs: &[RemoteRef]) -> Option<BString> {
+pub(crate) fn head_branch(remote_refs: &[RemoteRef]) -> Option<BString> {
     let head = remote_refs.iter().find(|entry| entry.name == "HEAD")?;
     let mut branches = remote_refs
         .iter()

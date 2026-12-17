@@ -50,6 +50,10 @@ pub(crate) struct Update<'a> {
     pub rule: Rule,
     /// The index to move to, with stage 0 entries only.
     pub target: gix::index::State,
+    /// This is the checkout of a clone. Nothing is in the way of the files in its new worktree, so
+    /// what another program puts there meanwhile is not replaced. `submodule.recurse` is not read,
+    /// as `git clone` does not.
+    pub is_clone: bool,
 }
 
 /// Run `update`, checking `should_interrupt` until the first change.
@@ -65,6 +69,7 @@ pub(crate) fn update(
         index,
         rule,
         target,
+        is_clone,
     } = update;
     let (mode, head) = rule.parts();
 
@@ -95,7 +100,11 @@ pub(crate) fn update(
     ] {
         check_entries(state, what, fs.executable_bit, symlinks_setting)?;
     }
-    check_gitlinks(repo, [&target, &index, head])?;
+    let states = [&target, &index, head];
+    if !is_clone {
+        check_recurse(repo, states)?;
+    }
+    check_gitlinks(states)?;
     let key = |path: &BStr| fs_key(path, fs.ignore_case, fs.precompose_unicode);
     check_same_names(entry_paths(&target), "the target tree", key)?;
     check_file_directory_changes([&target, &index, head])?;
@@ -149,8 +158,11 @@ pub(crate) fn update(
             });
         }
     }
-    let (written, failed) =
-        write_files(repo, &mut converter, workdir, &plan, fs.symlink, &mut files);
+    let how = Writing {
+        symlinks: fs.symlink,
+        replace: !is_clone,
+    };
+    let (written, failed) = write_files(repo, &mut converter, workdir, &plan, how, &mut files);
     outcome.files_written = written.len();
     if !failed.is_empty() {
         // Dropping the lock leaves the index as it was.
@@ -1195,28 +1207,11 @@ fn check_entries(
     Ok(())
 }
 
-/// Refuse submodules (gitlinks, `160000`) that the checkout does not handle, among `states`
-/// (the target tree, the index with all its stages, and `HEAD`):
-///
-/// - any gitlink while `submodule.recurse` is set to anything but false: git then updates the
-///   content of submodules, which gitperoxide never does. A value that is not a boolean is
-///   refused too, as git fails on it.
-/// - a gitlink among the unmerged entries of the index.
-/// - a gitlink whose path, or a path whose parent, differs from another path of `states` only
-///   in case or Unicode composition (`Sub` and `sub`), whatever `core.ignoreCase` and
-///   `core.precomposeUnicode` say.
-fn check_gitlinks(repo: &gix::Repository, states: [&gix::index::State; 3]) -> Result<(), Error> {
-    let gitlinks: Vec<&BStr> = states
-        .iter()
-        .flat_map(|state| {
-            state
-                .entries()
-                .iter()
-                .filter(|entry| entry.mode == EntryMode::COMMIT)
-                .map(|entry| entry.path(state))
-        })
-        .collect();
-    if gitlinks.is_empty() {
+/// Refuse submodules among `states` while `submodule.recurse` is set to anything but false: git
+/// then updates the content of submodules, which gitperoxide never does. A value that is not a
+/// boolean is refused too, as git fails on it.
+fn check_recurse(repo: &gix::Repository, states: [&gix::index::State; 3]) -> Result<(), Error> {
+    if gitlinks(states).is_empty() {
         return Ok(());
     }
     match repo.config_snapshot().try_boolean("submodule.recurse") {
@@ -1231,6 +1226,34 @@ fn check_gitlinks(repo: &gix::Repository, states: [&gix::index::State; 3]) -> Re
                 "submodules with a submodule.recurse value that is not a boolean".into(),
             ));
         }
+    }
+    Ok(())
+}
+
+fn gitlinks(states: [&gix::index::State; 3]) -> Vec<&BStr> {
+    states
+        .into_iter()
+        .flat_map(|state| {
+            state
+                .entries()
+                .iter()
+                .filter(|entry| entry.mode == EntryMode::COMMIT)
+                .map(|entry| entry.path(state))
+        })
+        .collect()
+}
+
+/// Refuse submodules (gitlinks, `160000`) that the checkout does not handle, among `states` (the
+/// target tree, the index with all its stages, and `HEAD`):
+///
+/// - a gitlink among the unmerged entries of the index.
+/// - a gitlink whose path, or a path whose parent, differs from another path of `states` only
+///   in case or Unicode composition (`Sub` and `sub`), whatever `core.ignoreCase` and
+///   `core.precomposeUnicode` say.
+fn check_gitlinks(states: [&gix::index::State; 3]) -> Result<(), Error> {
+    let gitlinks = gitlinks(states);
+    if gitlinks.is_empty() {
+        return Ok(());
     }
     let [_, index, _] = states;
     if let Some(entry) = index
@@ -2298,6 +2321,16 @@ fn changed_since_checked(name: &BStr) -> std::io::Error {
     std::io::Error::other(format!("'{name}' changed since the worktree was checked"))
 }
 
+/// How files are written.
+#[derive(Clone, Copy)]
+struct Writing {
+    /// `core.symlinks`: whether symbolic links are created, rather than files with their target.
+    symlinks: bool,
+    /// Whether what is at the path, or in the way of its parents, is removed. Otherwise it stays,
+    /// and the file is not written.
+    replace: bool,
+}
+
 /// Write the new and modified files, and return the metadata of the files written, and the
 /// files that could not be written.
 fn write_files(
@@ -2305,25 +2338,25 @@ fn write_files(
     converter: &mut Converter<'_>,
     workdir: &Path,
     plan: &Plan,
-    symlinks: bool,
+    how: Writing,
     progress: &mut impl gix::Count,
 ) -> (HashMap<BString, Stat>, Vec<PathError>) {
     let mut written = HashMap::new();
     let mut failed = Vec::new();
     for write in &plan.writes {
         let result = if write.mode == EntryMode::COMMIT {
-            write_gitlink(workdir, write)
+            write_gitlink(workdir, write, how)
         } else {
             repo.find_blob(write.id)
                 .map_err(std::io::Error::other)
                 .and_then(|blob| {
                     if write.mode == EntryMode::SYMLINK {
-                        return write_file(workdir, write, &blob.data, symlinks);
+                        return write_file(workdir, write, &blob.data, how);
                     }
                     let (data, _) = converter
                         .convert_to_worktree(&blob.data, write.path.as_bstr())
                         .map_err(std::io::Error::other)?;
-                    write_file(workdir, write, &data, symlinks)
+                    write_file(workdir, write, &data, how)
                 })
                 .map(Some)
         };
@@ -2344,20 +2377,23 @@ fn write_files(
 
 /// Write `data` as the file of `write`: a regular file, created with the permissions git gives
 /// it (`0777` for an executable file, `0666` otherwise, both reduced by the umask), or, for a
-/// symbolic link with `symlinks` (`core.symlinks`), a link to `data`. Without `symlinks`, a
+/// symbolic link with [`Writing::symlinks`], a link to `data`. Without it, a
 /// symbolic link is written as a regular file with `data`, as git does. `data` is what to write:
 /// the blob of a regular or executable file converted for the worktree, and the blob of a
 /// symbolic link as it is.
 ///
-/// Like git, whatever is at the path is removed first, and the file is created anew rather than
-/// changed in place, also when only the mode changes: other hard links to the file keep their
-/// content and permissions. Return the metadata of the file, not following a link.
-fn write_file(workdir: &Path, write: &Write, data: &[u8], symlinks: bool) -> std::io::Result<Stat> {
+/// Like git, whatever is at the path is removed first (with [`Writing::replace`]), and the file is
+/// created anew rather than changed in place, also when only the mode changes: other hard links to
+/// the file keep their content and permissions. Return the metadata of the file, not following a
+/// link.
+fn write_file(workdir: &Path, write: &Write, data: &[u8], how: Writing) -> std::io::Result<Stat> {
     use std::io::Write as _;
 
-    let file_path = prepare_write(workdir, write)?;
-    remove_if_present(&file_path)?;
-    if write.mode == EntryMode::SYMLINK && symlinks {
+    let file_path = prepare_write(workdir, write, how)?;
+    if how.replace {
+        remove_if_present(&file_path)?;
+    }
+    if write.mode == EntryMode::SYMLINK && how.symlinks {
         create_symlink(data, &file_path)?;
     } else {
         let mut options = std::fs::OpenOptions::new();
@@ -2380,12 +2416,12 @@ fn write_file(workdir: &Path, write: &Write, data: &[u8], symlinks: bool) -> std
 
 /// Remove the file or symbolic link in the way of a parent of `write`, if any, create the missing
 /// parent directories, and return the path to write to.
-fn prepare_write(workdir: &Path, write: &Write) -> std::io::Result<PathBuf> {
+fn prepare_write(workdir: &Path, write: &Write, how: Writing) -> std::io::Result<PathBuf> {
     let invalid = |_| std::io::Error::other("path is not valid on this platform");
     let file_path = worktree_path(workdir, write.path.as_bstr()).map_err(invalid)?;
     // A file or symbolic link in the way is removed itself; symbolic links are not followed.
     // Several new paths may share it, so it may already have been replaced by the directory.
-    if let Some(clear) = &write.clear {
+    if let Some(clear) = write.clear.as_ref().filter(|_| how.replace) {
         let clear = worktree_path(workdir, clear.as_bstr()).map_err(invalid)?;
         if !std::fs::symlink_metadata(&clear).is_ok_and(|metadata| metadata.is_dir()) {
             remove_if_present(&clear)?;
@@ -2399,11 +2435,12 @@ fn prepare_write(workdir: &Path, write: &Write) -> std::io::Result<PathBuf> {
 /// with the permissions `0777` reduced by the umask, after removing a file or symbolic link at
 /// its path. A directory that is there is left as it is, whatever it holds; nothing in it is
 /// read. Return the metadata of the directory if it was created.
-fn write_gitlink(workdir: &Path, write: &Write) -> std::io::Result<Option<Stat>> {
-    let dir_path = prepare_write(workdir, write)?;
+fn write_gitlink(workdir: &Path, write: &Write, how: Writing) -> std::io::Result<Option<Stat>> {
+    let dir_path = prepare_write(workdir, write, how)?;
     match std::fs::symlink_metadata(&dir_path) {
         Ok(metadata) if metadata.is_dir() => return Ok(None),
-        Ok(_) => std::fs::remove_file(&dir_path)?,
+        Ok(_) if how.replace => std::fs::remove_file(&dir_path)?,
+        Ok(_) => return Err(std::io::ErrorKind::AlreadyExists.into()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
@@ -2953,6 +2990,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn files_are_not_written_through_a_parent_replaced_by_a_symbolic_link() {
+        let how = Writing {
+            symlinks: true,
+            replace: true,
+        };
         let root = std::env::temp_dir().join(format!(
             "gitperoxide-engine-parent-link-{}",
             std::process::id()
@@ -2974,7 +3015,7 @@ mod tests {
                 mode,
                 clear: None,
             };
-            let err = write_file(&workdir, &write, b"inside\n", true).expect_err(path);
+            let err = write_file(&workdir, &write, b"inside\n", how).expect_err(path);
             assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory, "{path}");
         }
         let gitlink = Write {
@@ -2983,7 +3024,7 @@ mod tests {
             mode: EntryMode::COMMIT,
             clear: None,
         };
-        let err = write_gitlink(&workdir, &gitlink).expect_err("a submodule");
+        let err = write_gitlink(&workdir, &gitlink, how).expect_err("a submodule");
         assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
         // Nor is a submodule's directory removed through it.
         std::fs::create_dir(outside.join("sub")).expect("create outside");

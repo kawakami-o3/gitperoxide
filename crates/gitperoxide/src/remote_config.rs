@@ -33,7 +33,7 @@ pub(crate) struct Branch {
 pub(crate) struct Remote {
     pub(crate) name: BString,
     /// As configured, before rewriting.
-    urls: Vec<BString>,
+    pub(crate) urls: Vec<BString>,
     /// As configured, before rewriting.
     push_urls: Vec<BString>,
     /// `remote.<name>.fetch`.

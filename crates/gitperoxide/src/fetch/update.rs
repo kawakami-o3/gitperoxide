@@ -15,7 +15,7 @@ use crate::remote_config::FollowHead;
 use crate::worktrees::{self, Incomplete};
 
 /// The refs that a fetch leaves alone because worktrees use them.
-pub(super) struct InUse {
+pub(crate) struct InUse {
     /// Checked out, or used by a rebase or bisection.
     checked_out: HashSet<BString>,
     /// What `HEAD` of a bare repository leads to.
@@ -116,10 +116,10 @@ pub(super) fn check_not_checked_out(
 }
 
 /// Changes the refs of one repository, and keeps `refs` as they are after each change.
-pub(super) struct Updater<'a> {
+pub(crate) struct Updater<'a> {
     pub(super) repo: &'a gix::Repository,
-    pub(super) refs: Refs,
-    pub(super) writer: Writer<'a>,
+    pub(crate) refs: Refs,
+    pub(crate) writer: Writer<'a>,
     pub(super) in_use: InUse,
 }
 
