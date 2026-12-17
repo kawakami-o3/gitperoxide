@@ -4,6 +4,7 @@ use std::sync::Arc;
 use gix::bstr::BString;
 
 use super::Destination;
+use crate::redact;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -11,7 +12,9 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 ///
 /// [`Prepare::execute()`](super::Prepare::execute()) describes after which failures the next URL is
 /// tried.
-#[derive(Debug, Clone)]
+///
+/// What `Display` and `Debug` show has no user names, passwords and queries of URLs in it.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Failure {
     /// The first failure.
@@ -33,6 +36,25 @@ impl Failure {
     }
 }
 
+impl fmt::Debug for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Failure {
+            error,
+            destinations,
+            not_tried,
+        } = self;
+        let not_tried: Vec<_> = not_tried
+            .iter()
+            .map(|url| redact::Url(url.as_ref()))
+            .collect();
+        f.debug_struct("Failure")
+            .field("error", error)
+            .field("destinations", destinations)
+            .field("not_tried", &not_tried)
+            .finish()
+    }
+}
+
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let failed = self.destinations.iter().find(|destination| {
@@ -42,7 +64,11 @@ impl fmt::Display for Failure {
                 .is_some_and(|error| Arc::ptr_eq(error, &self.error))
         });
         match failed {
-            Some(destination) => write!(f, "could not push to {}", destination.url),
+            Some(destination) => write!(
+                f,
+                "could not push to {}",
+                redact::Url(destination.url.as_ref())
+            ),
             None => f.write_str("could not push"),
         }
     }
@@ -120,6 +146,8 @@ pub enum Error {
     /// [`RefOutcome`](super::RefOutcome).
     TrackingRef(BoxError),
 }
+
+crate::connection::impl_from_connection_error!(Error);
 
 impl Error {
     pub(crate) fn boxed<E>(variant: fn(BoxError) -> Error) -> impl FnOnce(E) -> Error

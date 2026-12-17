@@ -1,9 +1,10 @@
 //! Updating remote-tracking refs after the remote accepted an update.
 
-use gix::bstr::{BStr, ByteSlice};
+use gix::bstr::BStr;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 
 use super::Error;
+use crate::ref_update::{Resolved, check_name_conflicts, resolve};
 
 /// The reflog message git writes for remote-tracking refs updated by a push.
 const REFLOG_MESSAGE: &str = "update by push";
@@ -12,58 +13,6 @@ const REFLOG_MESSAGE: &str = "update by push";
 /// five rounds as a guard against cycles, and each round follows one symbolic ref.
 const GIX_DEREF_LIMIT: usize = 4;
 
-/// A remote-tracking ref and the chain of symbolic refs leading from it to the ref holding a value.
-struct Resolved {
-    /// The remote-tracking ref.
-    name: gix::refs::FullName,
-    /// Each symbolic ref on the way, with the name it points to.
-    symbolic: Vec<(gix::refs::FullName, gix::refs::FullName)>,
-    /// The ref at the end of the chain, which may not exist.
-    final_name: gix::refs::FullName,
-    /// The value of the final ref, if it exists.
-    value: Option<gix::ObjectId>,
-}
-
-/// Follow the remote-tracking ref `name` to the ref holding its value.
-///
-/// Like git, a symbolic remote-tracking ref is followed however long the chain is.
-fn resolve(repo: &gix::Repository, name: &BStr) -> Result<Resolved, Error> {
-    let name: gix::refs::FullName = name
-        .try_into()
-        .map_err(|err: gix::validate::reference::name::Error| Error::TrackingRef(err.into()))?;
-
-    let mut symbolic = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut current = name.clone();
-    let value = loop {
-        if !seen.insert(current.clone()) {
-            return Err(Error::TrackingRef(
-                format!("symbolic refs from '{}' form a cycle", name.as_bstr()).into(),
-            ));
-        }
-        let Some(existing) = repo
-            .try_find_reference(current.as_ref())
-            .map_err(|err| Error::TrackingRef(err.into()))?
-        else {
-            break None;
-        };
-        match existing.target() {
-            gix::refs::TargetRef::Object(id) => break Some(id.to_owned()),
-            gix::refs::TargetRef::Symbolic(next) => {
-                let next = next.to_owned();
-                symbolic.push((current, next.clone()));
-                current = next;
-            }
-        }
-    };
-    Ok(Resolved {
-        name,
-        symbolic,
-        final_name: current,
-        value,
-    })
-}
-
 /// Point the remote-tracking ref `name` at `new`.
 pub(crate) fn update(repo: &gix::Repository, name: &BStr, new: gix::ObjectId) -> Result<(), Error> {
     let Resolved {
@@ -71,9 +20,9 @@ pub(crate) fn update(repo: &gix::Repository, name: &BStr, new: gix::ObjectId) ->
         symbolic,
         final_name,
         value: current_value,
-    } = resolve(repo, name)?;
+    } = resolve(repo, name).map_err(Error::TrackingRef)?;
     if current_value.is_none() {
-        check_name_conflicts(repo, &final_name)?;
+        check_name_conflicts(repo, &final_name).map_err(Error::TrackingRef)?;
     }
     let changes = current_value != Some(new);
     if !changes && symbolic.is_empty() {
@@ -139,7 +88,7 @@ pub(crate) fn delete(repo: &gix::Repository, name: &BStr) -> Result<(), Error> {
         final_name,
         value,
         ..
-    } = resolve(repo, name)?;
+    } = resolve(repo, name).map_err(Error::TrackingRef)?;
     let mut edits = Vec::new();
     if let Some(value) = value {
         // A `deref` deletion is not used: gix would delete the reflogs of the symbolic refs.
@@ -181,54 +130,5 @@ fn commit(repo: &gix::Repository, edits: Vec<RefEdit>) -> Result<(), Error> {
         .map_err(|err| Error::TrackingRef(err.into()))?;
     repo.edit_references(edits)
         .map_err(|err| Error::TrackingRef(err.into()))?;
-    Ok(())
-}
-
-/// Fail if creating `name` would conflict with an existing ref that is a directory of it or has it
-/// as a directory (`a` and `a/b`), as git refuses.
-///
-/// Both loose refs and packed refs are checked. A gix 0.91 ref transaction detects such a conflict
-/// with loose refs only, and would otherwise create `a/b` next to a packed `a`.
-fn check_name_conflicts(repo: &gix::Repository, name: &gix::refs::FullName) -> Result<(), Error> {
-    let conflict = |other: &[u8]| {
-        Error::TrackingRef(
-            format!(
-                "cannot create '{}' because '{}' exists",
-                name.as_bstr(),
-                other.as_bstr()
-            )
-            .into(),
-        )
-    };
-    let bytes = name.as_bstr().as_bytes();
-    let slashes = bytes
-        .iter()
-        .enumerate()
-        .filter(|(pos, byte)| **byte == b'/' && *pos > "refs".len())
-        .map(|(pos, _)| pos);
-    for pos in slashes {
-        let prefix = &bytes[..pos];
-        let Ok(prefix_name) = gix::refs::FullName::try_from(prefix.as_bstr()) else {
-            continue;
-        };
-        if repo
-            .try_find_reference(prefix_name.as_ref())
-            .map_err(|err| Error::TrackingRef(err.into()))?
-            .is_some()
-        {
-            return Err(conflict(prefix));
-        }
-    }
-    let below = format!("{}/", name.as_bstr());
-    let references = repo
-        .references()
-        .map_err(|err| Error::TrackingRef(err.into()))?;
-    let mut iter = references
-        .prefixed(below.as_str())
-        .map_err(|err| Error::TrackingRef(err.into()))?;
-    if let Some(existing) = iter.next() {
-        let existing = existing.map_err(|err| Error::TrackingRef(err.into()))?;
-        return Err(conflict(existing.name().as_bstr()));
-    }
     Ok(())
 }

@@ -238,6 +238,8 @@
 //!   the checkout, such as `A` and `a/x`, whatever `core.ignoreCase` says
 //! - sparse checkout, entries marked skip-worktree, sparse indexes, and
 //!   `extensions.compatObjectFormat`
+//! - refs stored in another format than files (`extensions.refStorage`, or
+//!   `GIT_REFERENCE_BACKEND`), which gix does not read
 //! - a repository that gix does not fully trust, such as one owned by another user that
 //!   `safe.directory` does not list, also for a checkout without conversions: git refuses to
 //!   work in it, and gix reads only part of its configuration. The trust is the one gix gave the
@@ -326,16 +328,17 @@
 //! refers to it and does not change it. The committer is read as git reads it, from
 //! `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL` and `EMAIL` in the environment of the process,
 //! whatever permissions the repository was opened with, and from `committer.*` and `user.*` in the
-//! configuration; `author.*` is not used for the committer. The date is the current time with the
+//! configuration; `author.*` is not used for the committer. A name that none of these give is the
+//! login name, and an e-mail address `<login name>@<host name>`; git may use the user's full name
+//! and look up the host's domain instead. The date is the current time with the
 //! local offset, or `GIT_COMMITTER_DATE` in the form `@<seconds> <+hhmm or -hhmm>`.
 //!
 //! These are refused with [`Error::Unsupported`] before anything changes, where git writes
-//! something gitperoxide does not, or makes up what it writes:
+//! something gitperoxide does not:
 //!
-//! - a committer that git would make up from the login and host names, or change by removing
-//!   characters (a name or e-mail address that is empty, starts or ends with one of
-//!   `,:;<>"\'` or a byte up to 0x20, or has `<`, `>` or a newline in it), where a reflog line
-//!   is to be written
+//! - a configured committer that is empty or that git would change by removing characters (a name
+//!   or e-mail address that is empty, starts or ends with one of `,:;<>"\'` or a byte up to 0x20,
+//!   or has `<`, `>` or a newline in it), where a reflog line is to be written
 //! - configuration on which git fails as it reads it, whether a reflog line is written or not: a
 //!   `user.*`, `author.*` or `committer.*` name or e-mail key without a value, and a value of
 //!   `user.useConfigOnly` or `core.logAllRefUpdates` that git does not read
@@ -488,6 +491,8 @@ impl Prepare<'_> {
         should_interrupt: &AtomicBool,
     ) -> Result<Outcome, Error> {
         let Prepare { repo, target, mode } = self;
+        crate::git_config::check_ref_storage(repo.config_snapshot().plumbing())
+            .map_err(Error::Unsupported)?;
         match target {
             Target::Tree(tree_ish) => {
                 let workdir = repo.workdir().ok_or(Error::NoWorktree)?.to_owned();

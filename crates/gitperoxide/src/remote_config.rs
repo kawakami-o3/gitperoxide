@@ -7,7 +7,7 @@
 
 use gix::bstr::{BStr, BString, ByteSlice};
 
-use crate::git_config::{Entry, entries, git_bool, last_entry};
+use crate::git_config::{Entry, boolean, entries, git_bool, last_entry};
 
 /// The remotes and URL rewrites of the configuration.
 #[derive(Debug, Default)]
@@ -17,6 +17,15 @@ pub(crate) struct Remotes {
     /// `url.<base>.pushInsteadOf`, likewise.
     push_rewrites: Vec<(BString, Vec<BString>)>,
     remotes: Vec<Remote>,
+    branches: Vec<(BString, Branch)>,
+}
+
+/// The settings of one `branch.<name>` that a fetch reads.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Branch {
+    pub(crate) remote: Option<BString>,
+    /// `branch.<name>.merge`, as configured.
+    pub(crate) merge: Vec<BString>,
 }
 
 /// The settings of one `remote.<name>`.
@@ -28,11 +37,83 @@ pub(crate) struct Remote {
     /// As configured, before rewriting.
     push_urls: Vec<BString>,
     /// `remote.<name>.fetch`.
-    fetch: Vec<Refspec>,
+    pub(crate) fetch: Vec<Refspec>,
     /// The last value of `remote.<name>.mirror`.
     pub(crate) mirror: bool,
     /// Whether `remote.<name>.vcs` is set.
     pub(crate) vcs: bool,
+    pub(crate) prune: Option<bool>,
+    pub(crate) prune_tags: Option<bool>,
+    /// `remote.<name>.tagOpt`.
+    pub(crate) tags: Tags,
+    pub(crate) follow_head: Option<FollowHead>,
+    /// Whether `remote.<name>.serverOption` has values.
+    pub(crate) server_options: bool,
+    /// Whether the remote may leave out objects (`promisor` or `partialCloneFilter`).
+    pub(crate) partial: bool,
+}
+
+/// Which tags a fetch gets in addition to what the refspecs name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Tags {
+    /// Those that point to what is there or is fetched.
+    #[default]
+    Following,
+    /// `--tags`.
+    All,
+    /// `--no-tags`.
+    None,
+}
+
+/// What a fetch does with `refs/remotes/<name>/HEAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FollowHead {
+    Never,
+    /// Also for `warn` and `warn-if-not-<branch>`, which differ in what git prints.
+    #[default]
+    Create,
+    Always,
+}
+
+impl FollowHead {
+    /// `None` for a value git does not know, which it warns about and ignores.
+    fn parse(value: &BStr) -> Option<FollowHead> {
+        match value.as_bytes() {
+            b"never" => Some(FollowHead::Never),
+            b"create" | b"warn" => Some(FollowHead::Create),
+            b"always" => Some(FollowHead::Always),
+            value if value.starts_with(b"warn-if-not-") => Some(FollowHead::Create),
+            _ => None,
+        }
+    }
+}
+
+/// `fetch.prune`, `fetch.pruneTags` and `fetch.followRemoteHEAD`, which count for remotes without
+/// their own settings.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct FetchDefaults {
+    pub(crate) prune: Option<bool>,
+    pub(crate) prune_tags: Option<bool>,
+    pub(crate) follow_head: Option<FollowHead>,
+}
+
+impl FetchDefaults {
+    pub(crate) fn from_config(config: &gix::config::File) -> Result<FetchDefaults, String> {
+        let follow_head = match last_entry(config, "fetch", None, "followremotehead")? {
+            Some(Entry {
+                value: Some(value), ..
+            }) => FollowHead::parse(value.as_bstr()),
+            Some(_) => {
+                return Err("fetch.followRemoteHEAD without a value, on which git fails".into());
+            }
+            None => None,
+        };
+        Ok(FetchDefaults {
+            prune: boolean(config, "fetch", None, "prune")?,
+            prune_tags: boolean(config, "fetch", None, "prunetags")?,
+            follow_head,
+        })
+    }
 }
 
 impl Remotes {
@@ -74,6 +155,19 @@ impl Remotes {
                         {
                             return Err(no_value("branch", branch, &key));
                         }
+                        let settings =
+                            match out.branches.iter().position(|(name, _)| name == branch) {
+                                Some(index) => &mut out.branches[index].1,
+                                None => {
+                                    out.branches.push((branch.to_owned(), Branch::default()));
+                                    &mut out.branches.last_mut().expect("just added").1
+                                }
+                            };
+                        match key.as_str() {
+                            "remote" => settings.remote = value,
+                            "merge" => settings.merge.extend(value),
+                            _ => {}
+                        }
                     }
                 }
                 (b"remote", None) => {
@@ -111,6 +205,19 @@ impl Remotes {
     /// The remote called `name`.
     pub(crate) fn find(&self, name: &BStr) -> Option<&Remote> {
         self.remotes.iter().find(|remote| remote.name == name)
+    }
+
+    /// The settings of the branch with the short name `name`.
+    pub(crate) fn branch(&self, name: &BStr) -> Option<&Branch> {
+        self.branches
+            .iter()
+            .find(|(branch, _)| branch == name)
+            .map(|(_, settings)| settings)
+    }
+
+    /// Whether any remote may leave out objects.
+    pub(crate) fn any_partial(&self) -> bool {
+        self.remotes.iter().any(|remote| remote.partial)
     }
 
     /// The URLs a push to `remote` goes to, after rewriting: `pushurl` with `insteadOf` applied;
@@ -184,6 +291,12 @@ impl Remote {
             fetch: Vec::new(),
             mirror: false,
             vcs: false,
+            prune: None,
+            prune_tags: None,
+            tags: Tags::default(),
+            follow_head: None,
+            server_options: false,
+            partial: false,
         }
     }
 
@@ -199,10 +312,18 @@ impl Remote {
                             shown(self.name.as_bstr())
                         )
                     })?;
-                if key == "mirror" {
-                    self.mirror = on;
+                match key.as_str() {
+                    "mirror" => self.mirror = on,
+                    "prune" => self.prune = Some(on),
+                    "prunetags" => self.prune_tags = Some(on),
+                    _ => {}
                 }
             }
+            "promisor" => {
+                self.partial |=
+                    git_bool(value.as_ref().map(|value| value.as_bstr())) != Some(false);
+            }
+            "partialclonefilter" => self.partial = true,
             "url"
             | "pushurl"
             | "push"
@@ -222,6 +343,18 @@ impl Remote {
                     "url" => add_url(&mut self.urls, value),
                     "pushurl" => add_url(&mut self.push_urls, value),
                     "vcs" => self.vcs = true,
+                    "tagopt" => match value.as_bytes() {
+                        b"--no-tags" => self.tags = Tags::None,
+                        b"--tags" => self.tags = Tags::All,
+                        _ => {}
+                    },
+                    "followremotehead" => {
+                        if let Some(follow) = FollowHead::parse(value.as_bstr()) {
+                            self.follow_head = Some(follow);
+                        }
+                    }
+                    // An empty value removes those before it.
+                    "serveroption" => self.server_options = !value.is_empty(),
                     "push" | "fetch" => {
                         let operation = if key == "push" {
                             Operation::Push
@@ -313,24 +446,33 @@ fn rewrite(rewrites: &[(BString, Vec<BString>)], url: &BStr) -> Option<BString> 
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Operation {
+pub(crate) enum Operation {
     Fetch,
     Push,
 }
 
 /// A refspec, as git's `parse_refspec` reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Refspec {
-    negative: bool,
+pub(crate) struct Refspec {
+    /// Whether it starts with `+`.
+    pub(crate) force: bool,
+    pub(crate) negative: bool,
     /// Both sides contain one `*` (only the source, if negative).
-    pattern: bool,
-    source: BString,
-    destination: Option<BString>,
+    pub(crate) pattern: bool,
+    /// The source, if it is an object id.
+    pub(crate) object_id: Option<gix::ObjectId>,
+    pub(crate) source: BString,
+    pub(crate) destination: Option<BString>,
 }
 
 impl Refspec {
     /// `None` if git does not accept `spec`.
-    fn parse(spec: &BStr, operation: Operation, object_hash: gix::hash::Kind) -> Option<Refspec> {
+    pub(crate) fn parse(
+        spec: &BStr,
+        operation: Operation,
+        object_hash: gix::hash::Kind,
+    ) -> Option<Refspec> {
+        let force = spec.first() == Some(&b'+');
         let (negative, spec) = match spec.first() {
             Some(b'+') => (false, &spec[1..]),
             Some(b'^') => (true, &spec[1..]),
@@ -346,8 +488,10 @@ impl Refspec {
         if operation == Operation::Push && spec == b":" {
             // Push the refs that exist on both sides.
             return Some(Refspec {
+                force,
                 negative,
                 pattern: false,
+                object_id: None,
                 source: BString::default(),
                 destination: Some(BString::default()),
             });
@@ -373,8 +517,12 @@ impl Refspec {
             }
         };
         valid.then(|| Refspec {
+            force,
             negative,
             pattern,
+            object_id: is_object_id
+                .then(|| gix::ObjectId::from_hex(source).ok())
+                .flatten(),
             source: source.into(),
             destination: destination.map(Into::into),
         })
@@ -389,7 +537,7 @@ impl Refspec {
         name.strip_prefix(before)?.strip_suffix(after)
     }
 
-    fn matches(&self, name: &BStr) -> bool {
+    pub(crate) fn matches(&self, name: &BStr) -> bool {
         self.capture(name).is_some()
     }
 
@@ -397,7 +545,7 @@ impl Refspec {
     ///
     /// An empty destination stores nothing, like a missing one. git 2.56 does not go on to the next
     /// refspec after it.
-    fn map(&self, name: &BStr) -> Option<BString> {
+    pub(crate) fn map(&self, name: &BStr) -> Option<BString> {
         let destination = self.destination.as_ref().filter(|name| !name.is_empty())?;
         let capture = self.capture(name)?;
         if !self.pattern {
@@ -406,6 +554,33 @@ impl Refspec {
         let (before, after) = destination.split_once_str("*")?;
         Some([before, capture, after].concat().into())
     }
+
+    /// The name that the refspec stores as `destination`, if there is one: [`Refspec::map()`]
+    /// backwards.
+    pub(crate) fn source_of(&self, destination: &BStr) -> Option<BString> {
+        let own = self.destination.as_ref().filter(|name| !name.is_empty())?;
+        if !self.pattern {
+            return (own == destination).then(|| self.source.clone());
+        }
+        let (before, after) = own.split_once_str("*")?;
+        let capture = destination.strip_prefix(before)?.strip_suffix(after)?;
+        let (before, after) = self.source.split_once_str("*")?;
+        Some([before, capture, after].concat().into())
+    }
+}
+
+/// The names that the short ref name `short` may stand for, in the order in which git looks them
+/// up.
+pub(crate) fn candidates(short: &BStr) -> [BString; 6] {
+    [
+        ("", ""),
+        ("refs/", ""),
+        ("refs/tags/", ""),
+        ("refs/heads/", ""),
+        ("refs/remotes/", ""),
+        ("refs/remotes/", "/HEAD"),
+    ]
+    .map(|(before, after)| [before.as_bytes(), short, after.as_bytes()].concat().into())
 }
 
 /// Whether git's `check_refname_format` accepts `name`, which may have a single component, and one

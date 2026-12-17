@@ -164,9 +164,17 @@ pub struct ReflogLine {
 
 /// Read the reflogs below `refs/remotes/` from disk, so that refs git cannot resolve are included.
 pub fn remote_reflogs(repo: &Path) -> Vec<ReflogLine> {
-    let root = repo.join(".git/logs");
+    reflogs_below(&repo.join(".git/logs"), "refs/remotes")
+}
+
+/// Read all reflogs of the git directory `git_dir` from disk.
+pub fn reflogs(git_dir: &Path) -> Vec<ReflogLine> {
+    reflogs_below(&git_dir.join("logs"), "")
+}
+
+fn reflogs_below(root: &Path, below: &str) -> Vec<ReflogLine> {
     let mut files = Vec::new();
-    let mut dirs = vec![root.join("refs/remotes")];
+    let mut dirs = vec![root.join(below)];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -184,7 +192,7 @@ pub fn remote_reflogs(repo: &Path) -> Vec<ReflogLine> {
     let mut lines = Vec::new();
     for file in files {
         let name = file
-            .strip_prefix(&root)
+            .strip_prefix(root)
             .expect("below the logs directory")
             .to_str()
             .expect("UTF-8 ref name")

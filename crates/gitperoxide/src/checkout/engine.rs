@@ -1116,21 +1116,7 @@ fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
             "sparse checkout (core.sparseCheckout)".into(),
         ));
     }
-    // git reads the key without a value as `true`, which shares the repository with the group.
-    let value = config.string("core.sharedRepository");
-    if value.is_none() && config.boolean("core.sharedRepository") == Some(true) {
-        return Err(Error::Unsupported(
-            "core.sharedRepository without a value".into(),
-        ));
-    }
-    if let Some(value) = value {
-        let permissions = gix::config::tree::Core::SHARED_REPOSITORY
-            .try_into_shared_repository(Some(value.as_bstr()));
-        // The default policy, `umask`, is the default value of the type.
-        if !permissions.is_ok_and(|permissions| permissions == Default::default()) {
-            return Err(Error::Unsupported(format!("core.sharedRepository={value}")));
-        }
-    }
+    crate::git_config::check_shared_repository(&config).map_err(Error::Unsupported)?;
     // Linked worktrees use the file of the repository they belong to, as git does.
     let info_attributes = repo.common_dir().join("info").join("attributes");
     match std::fs::symlink_metadata(&info_attributes) {

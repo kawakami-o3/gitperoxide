@@ -64,7 +64,8 @@ pub enum Auth {
     },
     /// A `Bearer` token.
     Bearer(String),
-    /// [`Auth::Token`] for receive-pack POST requests only; other requests need no credentials.
+    /// [`Auth::Token`] for POST requests that push or fetch only; other requests need no
+    /// credentials.
     /// If `read_body` is false, the 401 is sent without reading the request body and the
     /// connection is closed.
     TokenOnPost {
@@ -88,7 +89,7 @@ impl Auth {
     /// Whether `request` needs credentials under this requirement.
     fn applies_to(&self, method: &str, path: &str) -> bool {
         match self {
-            Auth::TokenOnPost { .. } => method == "POST" && path.ends_with("/git-receive-pack"),
+            Auth::TokenOnPost { .. } => method == "POST" && path.contains("/git-"),
             _ => true,
         }
     }
@@ -122,7 +123,7 @@ pub struct Server {
 struct Shared {
     root: PathBuf,
     requests: Mutex<Vec<Request>>,
-    /// Capabilities to leave out of the receive-pack advertisement.
+    /// Capabilities to leave out of advertisements.
     hidden_capabilities: Mutex<Vec<String>>,
     /// The bodies of receive-pack POST requests, in order.
     receive_pack_bodies: Mutex<Vec<Vec<u8>>>,
@@ -134,6 +135,22 @@ struct Shared {
     failing_posts: Mutex<Vec<String>>,
     /// Path prefixes below the root, and what `info/refs` requests are answered with.
     advertisements: Mutex<Vec<(String, Vec<u8>)>>,
+    /// What to do with POST requests that fetch objects.
+    on_fetch: Mutex<Option<OnFetch>>,
+}
+
+/// What to do with a POST request that fetches objects, instead of only answering it.
+pub enum OnFetch {
+    /// Call this first, then answer.
+    Call(Box<dyn FnMut() + Send>),
+    /// Answer with this pack, whatever was asked for. Only for protocol v2.
+    Pack(Vec<u8>),
+    /// Never answer.
+    Stall,
+    /// Answer, with a pause before each of this many parts of the body.
+    Slowly(u32, Duration),
+    /// Answer as a remote that does not include annotated tags along with commits, once.
+    WithoutIncludeTag,
 }
 
 impl Server {
@@ -237,6 +254,11 @@ impl Server {
             .push(prefix.to_owned());
     }
 
+    /// Do `on_fetch` with each POST request that fetches objects from now on.
+    pub fn on_fetch(&self, on_fetch: OnFetch) {
+        *self.shared.on_fetch.lock().expect("fetch action") = Some(on_fetch);
+    }
+
     /// The port the server listens on, on `127.0.0.1`.
     pub fn port(&self) -> u16 {
         self.port
@@ -255,8 +277,8 @@ impl Server {
             .count()
     }
 
-    /// Leave `capabilities` out of the receive-pack advertisement from now on, as a remote that
-    /// does not support them would. `git http-backend` always advertises some of them.
+    /// Leave `capabilities` out of advertisements of protocol v0 and v1 from now on, as a remote
+    /// that does not support them would. `git http-backend` always advertises some of them.
     pub fn hide_capabilities(&self, capabilities: &[&str]) {
         *self
             .shared
@@ -458,11 +480,78 @@ fn serve<S: Read + Write>(shared: &Shared, stream: S) {
                     )],
                     body,
                 },
-                None => run_backend(shared, &head, body),
+                None => match intercept_fetch(shared, &path, &body) {
+                    Intercepted::Answer(response) => response,
+                    Intercepted::Stall => {
+                        // The client gives up and closes the connection.
+                        stream.read_to_end(&mut Vec::new()).ok();
+                        return;
+                    }
+                    Intercepted::Slowly(parts, pause) => {
+                        let response = run_backend(shared, &head, body);
+                        write_slowly(stream.get_mut(), &response, parts, pause);
+                        return;
+                    }
+                    Intercepted::WithoutIncludeTag => {
+                        let mut body = body;
+                        let line = b"0010include-tag\n";
+                        let at = body.windows(line.len()).position(|bytes| bytes == line);
+                        let at = at.expect("the client asks for tags");
+                        body.drain(at..at + line.len());
+                        run_backend(shared, &head, body)
+                    }
+                    Intercepted::No => run_backend(shared, &head, body),
+                },
             },
         };
         if !write_response(stream.get_mut(), &response, close) || close {
             return;
+        }
+    }
+}
+
+enum Intercepted {
+    No,
+    Answer(Response),
+    Stall,
+    Slowly(u32, Duration),
+    WithoutIncludeTag,
+}
+
+/// Do what [`Server::on_fetch()`] set, if the request fetches objects.
+fn intercept_fetch(shared: &Shared, path: &str, body: &[u8]) -> Intercepted {
+    let mut on_fetch = shared.on_fetch.lock().expect("fetch action");
+    // `ls-refs` goes to the same path. git compresses long bodies, which are never `ls-refs`.
+    if !path.ends_with("/git-upload-pack") || body.windows(7).any(|bytes| bytes == b"ls-refs") {
+        return Intercepted::No;
+    }
+    match &mut *on_fetch {
+        None => Intercepted::No,
+        Some(OnFetch::Call(call)) => {
+            call();
+            Intercepted::No
+        }
+        Some(OnFetch::Stall) => Intercepted::Stall,
+        Some(OnFetch::Slowly(parts, pause)) => Intercepted::Slowly(*parts, *pause),
+        Some(OnFetch::WithoutIncludeTag) => {
+            *on_fetch = None;
+            Intercepted::WithoutIncludeTag
+        }
+        Some(OnFetch::Pack(pack)) => {
+            let mut body = b"000dpackfile\n".to_vec();
+            for chunk in pack.chunks(60000) {
+                body.extend_from_slice(format!("{:04x}\x01", chunk.len() + 5).as_bytes());
+                body.extend_from_slice(chunk);
+            }
+            body.extend_from_slice(b"0000");
+            Intercepted::Answer(Response {
+                status: 200,
+                headers: vec![(
+                    "Content-Type".into(),
+                    "application/x-git-upload-pack-result".into(),
+                )],
+                body,
+            })
         }
     }
 }
@@ -575,13 +664,41 @@ fn write_response(stream: &mut impl Write, response: &Response, close: bool) -> 
         && stream.flush().is_ok()
 }
 
+/// Write `response` and close the connection, with a pause before each of `parts` parts of the
+/// body.
+fn write_slowly(stream: &mut impl Write, response: &Response, parts: u32, pause: Duration) {
+    let empty = Response {
+        status: response.status,
+        headers: response.headers.clone(),
+        body: Vec::new(),
+    };
+    // The length of the body is told by the end of the connection.
+    let mut head = Vec::new();
+    write_response(&mut head, &empty, true);
+    let head = String::from_utf8(head)
+        .expect("a UTF-8 head")
+        .replace("Content-Length: 0\r\n", "");
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let size = response.body.len().div_ceil(parts as usize).max(1);
+    for part in response.body.chunks(size) {
+        stream.flush().ok();
+        std::thread::sleep(pause);
+        if stream.write_all(part).is_err() {
+            return;
+        }
+    }
+    stream.flush().ok();
+}
+
 /// The payload of the first packet line in `data`.
 fn first_packet_line(data: &[u8]) -> Option<&[u8]> {
     let len = usize::from_str_radix(std::str::from_utf8(data.get(..4)?).ok()?, 16).ok()?;
     data.get(4..len)
 }
 
-/// Remove `hidden` capabilities from a receive-pack advertisement (`info/refs`): they follow the
+/// Remove `hidden` capabilities from an advertisement (`info/refs`): they follow the
 /// NUL of the first ref line, after the service line and its flush packet.
 fn hide_capabilities(body: Vec<u8>, hidden: &[String]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len());
@@ -632,7 +749,7 @@ fn run_backend(shared: &Shared, head: &Head, body: Vec<u8>) -> Response {
             .expect("body log")
             .push(body.clone());
     }
-    let advertisement = query.contains("service=git-receive-pack");
+    let advertisement = query.contains("service=git-");
 
     let mut cmd = Command::new("git");
     git::isolate(&mut cmd);

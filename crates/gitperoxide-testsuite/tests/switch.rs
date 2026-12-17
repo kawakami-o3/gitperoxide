@@ -744,10 +744,56 @@ fn committers_from_the_configuration() {
     check_both_modes(email, switch("feature"), with_email, both_ok);
 }
 
-/// git makes up a committer from the login and host names, or removes characters from it, where
-/// gitperoxide refuses. Without a reflog line to write, both succeed.
+/// Without a configured identity, the committer is made up. git takes the name from the user's
+/// full name and may look up the host's domain, so the names are not compared, only the rest.
 #[test]
-fn committers_that_git_makes_up_or_changes_are_not_supported() {
+fn committers_are_made_up_where_none_is_configured() {
+    let nobody = |format| {
+        let repo = basic(format);
+        repo.git(&["config", "--unset", "user.name"]);
+        repo.git(&["config", "--unset", "user.email"]);
+        repo
+    };
+    let helper = GitperoxideSwitch {
+        helper: Path::new(HELPER),
+    };
+    // The line of the reflog without the committer, and the committer's name and e-mail address.
+    let switched = |driver: &dyn SwitchDriver, format| {
+        let repo = nobody(format);
+        let op = switch("feature")(&repo);
+        let result = driver.switch(&repo.path, &op, Mode::Safe, NO_COMMITTER);
+        assert_eq!(result, ok(), "{format:?} {}", driver.name());
+        let log = std::fs::read_to_string(repo.git_dir().join("logs/HEAD")).expect("a reflog");
+        let line = log.lines().last().expect("a line").to_owned();
+        let (before, rest) = line.split_once(" <").expect("an e-mail address");
+        let (email, after) = rest.split_once("> ").expect("the end of the address");
+        let (ids, name) = before.split_at(2 * (repo.rev("HEAD").len() + 1));
+        (format!("{ids}{after}"), name.to_owned(), email.to_owned())
+    };
+    for format in Format::ALL {
+        let (git_line, ..) = switched(&GitSwitch, format);
+        let (line, name, email) = switched(&helper, format);
+        assert_eq!(line, git_line, "{format:?}");
+        assert!(!name.is_empty(), "{format:?}");
+        let host = email.strip_prefix(&format!("{name}@"));
+        assert!(
+            host.is_some_and(|host| !host.is_empty()),
+            "{format:?}: {email}"
+        );
+    }
+    let without_reflog = |format| {
+        let repo = nobody(format);
+        repo.git(&["config", "core.logAllRefUpdates", "false"]);
+        std::fs::remove_file(repo.git_dir().join("logs/HEAD")).expect("remove the reflog");
+        repo
+    };
+    check_both_modes(without_reflog, switch("feature"), NO_COMMITTER, both_ok);
+}
+
+/// git writes a configured identity that is empty, or removes characters from it, where
+/// gitperoxide refuses.
+#[test]
+fn committers_that_are_empty_or_that_git_changes_are_not_supported() {
     let empty_email = |format| {
         let repo = basic(format);
         repo.git(&["config", "user.email", ""]);
@@ -761,27 +807,6 @@ fn committers_that_git_makes_up_or_changes_are_not_supported() {
     check_both_modes(empty_email, switch("feature"), with_email, || {
         Differ(ok(), unsupported())
     });
-    let nobody = |format| {
-        let repo = basic(format);
-        repo.git(&["config", "--unset", "user.name"]);
-        repo.git(&["config", "--unset", "user.email"]);
-        repo
-    };
-    check_both_modes(nobody, switch("feature"), NO_COMMITTER, || {
-        Differ(ok(), unsupported())
-    });
-    let nobody_without_reflog = |format| {
-        let repo = nobody(format);
-        repo.git(&["config", "core.logAllRefUpdates", "false"]);
-        std::fs::remove_file(repo.git_dir().join("logs/HEAD")).expect("remove the reflog");
-        repo
-    };
-    check_both_modes(
-        nobody_without_reflog,
-        switch("feature"),
-        NO_COMMITTER,
-        both_ok,
-    );
     for name in [" Test User", "Test User;", "Test <User>"] {
         let env: Env<'_> = &[("GIT_COMMITTER_NAME", Some(name))];
         check_both_modes(basic, switch("feature"), env, || {

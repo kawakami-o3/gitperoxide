@@ -1,0 +1,209 @@
+//! Listing the remote's refs and receiving objects, through gix-protocol.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gix::ObjectId;
+use gix::bstr::BString;
+use gix::negotiate::Algorithm;
+use gix::protocol::fetch::negotiate;
+use gix::protocol::fetch::{Arguments, Context, Negotiate, Options, Response, Shallow, Tags};
+
+use super::Error;
+use super::map::RemoteRef;
+use crate::connection::Connection;
+use crate::redact;
+
+fn agent() -> (&'static str, Option<String>) {
+    (
+        "agent",
+        Some(concat!("gitperoxide/", env!("CARGO_PKG_VERSION")).into()),
+    )
+}
+
+/// The remote's refs. Protocol v2 asks for those below `prefixes`; before it, the remote listed
+/// them all already.
+pub(super) fn list_refs(
+    connection: &mut Connection,
+    prefixes: Vec<BString>,
+    progress: &mut dyn gix::DynNestedProgress,
+) -> Result<Vec<RemoteRef>, Error> {
+    let refs = match connection.handshake.refs.take() {
+        Some(refs) => refs,
+        None => {
+            let mut wanted = gix::protocol::ls_refs::RefPrefixes::new();
+            wanted.extend(prefixes);
+            gix::protocol::LsRefsCommand::new(
+                Some(wanted),
+                &connection.handshake.capabilities,
+                agent(),
+            )
+            .invoke_blocking(
+                &mut connection.transport,
+                &mut progress.add_child("list refs".into()),
+                false,
+            )
+            .map_err(transport_error)?
+        }
+    };
+    Ok(refs.into_iter().filter_map(RemoteRef::new).collect())
+}
+
+fn transport_error(err: gix::Error) -> Error {
+    if err.is_unauthenticated() {
+        Error::Authentication(redact::error(err))
+    } else {
+        Error::Transport(redact::error(err))
+    }
+}
+
+/// What to ask the remote for, and what to tell it about the local repository.
+pub(super) struct Request {
+    pub(super) wants: Vec<ObjectId>,
+    /// Commits that both sides have.
+    pub(super) common: Vec<ObjectId>,
+    /// Commits to start from when telling the remote what is there.
+    pub(super) tips: Vec<ObjectId>,
+    /// Ask for annotated tags that point to what is sent.
+    pub(super) include_tag: bool,
+    pub(super) algorithm: Algorithm,
+}
+
+/// Keeps a received pack from being removed until refs point to it. Dropping this ends that.
+#[derive(Default)]
+pub(super) struct Keep(Option<PathBuf>);
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Receive what `request` asks for into the object database of `repo`.
+pub(super) fn receive(
+    repo: &gix::Repository,
+    connection: &mut Connection,
+    request: &Request,
+    progress: &mut dyn gix::DynNestedProgress,
+    should_interrupt: &AtomicBool,
+) -> Result<Keep, Error> {
+    let pack_dir = repo.objects.store_ref().path().join("pack");
+    std::fs::create_dir_all(&pack_dir).map_err(|err| Error::Pack(err.into()))?;
+    let graph = repo.commit_graph_if_enabled().ok().flatten();
+    let mut graph = repo.revision_graph(graph.as_ref());
+    let mut negotiation = Negotiation {
+        request,
+        graph: &mut graph,
+        negotiator: request.algorithm.into_negotiator(),
+    };
+    let mut keep = Keep::default();
+    let mut pack_error = None;
+    let received = gix::protocol::fetch(
+        &mut negotiation,
+        |reader, progress, should_interrupt| {
+            let written = gix::odb::pack::Bundle::write_to_directory(
+                reader,
+                Some(&pack_dir),
+                progress,
+                should_interrupt,
+                // A thin pack leaves out objects that are there already.
+                Some(Box::new(repo.objects.clone())),
+                repo.object_hash(),
+                gix::odb::pack::bundle::write::Options {
+                    thread_limit: None,
+                    index_version: Default::default(),
+                    iteration_mode: gix::odb::pack::data::input::Mode::Verify,
+                    alloc_limit_bytes: None,
+                    compression: Default::default(),
+                    shared_repository_permissions: Default::default(),
+                },
+            );
+            match written {
+                Ok(written) => {
+                    keep = Keep(written.keep_path);
+                    // Read what follows the pack, so that the connection can be used again.
+                    Ok(true)
+                }
+                Err(err) => {
+                    pack_error = Some(err);
+                    Err(gix::error::message("the pack could not be written").validation_error())
+                }
+            }
+        },
+        progress.add_child("fetch".into()),
+        should_interrupt,
+        Context {
+            handshake: &mut connection.handshake,
+            transport: &mut connection.transport,
+            user_agent: agent(),
+            trace_packetlines: false,
+        },
+        Options {
+            shallow_file: repo
+                .shallow_file()
+                .map_err(|err| Error::Objects(err.into()))?,
+            shared_repository_permissions: Default::default(),
+            shallow: &Shallow::NoChange,
+            // `include-tag` is asked for below, as gix fails if the remote does not offer it.
+            tags: Tags::None,
+            reject_shallow_remote: true,
+        },
+    );
+    match received {
+        Ok(_) => Ok(keep),
+        Err(_) if should_interrupt.load(Ordering::Relaxed) => Err(Error::Interrupted),
+        Err(err) => Err(match pack_error {
+            Some(err) => Error::Pack(redact::error(err)),
+            None => transport_error(err),
+        }),
+    }
+}
+
+struct Negotiation<'a, 'graph, 'cache> {
+    request: &'a Request,
+    graph: &'a mut gix::negotiate::Graph<'graph, 'cache>,
+    negotiator: Box<dyn gix::negotiate::Negotiator>,
+}
+
+impl Negotiate for Negotiation<'_, '_, '_> {
+    fn mark_complete_and_common_ref(&mut self) -> gix::Result<negotiate::Action> {
+        // gix's own function only looks at whether objects exist, so that it fetches nothing
+        // where what they lead to is missing, and fails on a local ref whose object is missing.
+        for id in &self.request.common {
+            self.negotiator.known_common(*id, self.graph)?;
+        }
+        for id in &self.request.tips {
+            self.negotiator.add_tip(*id, self.graph)?;
+        }
+        Ok(negotiate::Action::MustNegotiate {
+            remote_ref_target_known: Vec::new(),
+        })
+    }
+
+    fn add_wants(&mut self, arguments: &mut Arguments, _known: &[bool]) -> bool {
+        if self.request.include_tag && arguments.can_use_include_tag() {
+            arguments.use_include_tag();
+        }
+        for id in &self.request.wants {
+            arguments.want(id);
+        }
+        !self.request.wants.is_empty()
+    }
+
+    fn one_round(
+        &mut self,
+        state: &mut negotiate::one_round::State,
+        arguments: &mut Arguments,
+        previous_response: Option<&Response>,
+    ) -> gix::Result<(negotiate::Round, bool)> {
+        negotiate::one_round(
+            &mut *self.negotiator,
+            self.graph,
+            state,
+            arguments,
+            previous_response,
+        )
+    }
+}

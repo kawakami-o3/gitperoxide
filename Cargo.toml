@@ -27,3 +27,6 @@ gix = { version = "0.91", default-features = false, features = ["sha1", "sha256"
 reqwest = { version = "0.13", default-features = false }
 # Pack generation (`data::output`) sits behind gix-pack's `generate` feature, which gix does not enable.
 gix-pack = { version = "0.78", default-features = false, features = ["generate", "sha1", "sha256"] }
+# The login and host names, for an identity where none is configured. They are read with system
+# calls, which this workspace's `forbid(unsafe_code)` leaves to a dependency.
+whoami = "2.1"
