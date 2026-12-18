@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run what CI checks, and the whole test suite, on this machine. See CONTRIBUTING.md.
+# Run the checks and the whole test suite on this machine. See CONTRIBUTING.md.
 #
 # Usage: scripts/check.sh [--quick] [--strict] [stage...]
 #
@@ -113,7 +113,7 @@ stage_windows() {
         return
     fi
     if [ ! -d "${XWIN_DIR:-$HOME/Library/Caches/cargo-xwin/xwin}/sdk" ]; then
-        # As CI does: the library needs no C compiler for Windows, the test suite does.
+        # The library needs no C compiler for Windows, the test suite does.
         note "library only: no Windows SDK in ${XWIN_DIR:-~/Library/Caches/cargo-xwin/xwin}"
         cargo clippy -p gitperoxide --all-targets --locked --target x86_64-pc-windows-msvc \
             -- -D warnings

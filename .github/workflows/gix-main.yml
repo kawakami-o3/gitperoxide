@@ -1,11 +1,8 @@
 name: gix main
 
-# Build and test against the main branch of gitoxide once a week, to learn early about changes
-# that the next gix release will bring. A failure here does not block anything: the result is
-# an input for following that release.
+# Build and test against the main branch of gitoxide, started by hand before following a new gix
+# release, to see what that release will change. A failure here does not block anything.
 on:
-  schedule:
-    - cron: "17 3 * * 1"
   workflow_dispatch:
 
 permissions:

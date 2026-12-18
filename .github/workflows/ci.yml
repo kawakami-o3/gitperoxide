@@ -1,18 +1,10 @@
 name: CI
 
-# Pull requests run one job of checks that take a few minutes: format, lints for Linux and for
-# the library on Windows, documentation, the TLS features and the minimum Rust version. The
-# tests run on the author's machine before the pull request is opened (scripts/check.sh, see
-# CONTRIBUTING.md), since Actions minutes are limited for this repository. The tests run here
-# only when the workflow is started by hand, on one OS, for what needs that OS's runner: Windows,
+# Runs only when started by hand (Actions, CI, Run workflow): Actions minutes are limited for
+# this repository, and scripts/check.sh runs the checks and the tests on the author's machine
+# (see CONTRIBUTING.md). The tests run here on one OS, for what needs that OS's runner: Windows,
 # which cannot be tested locally, or Linux on x86_64, where timing differs from a local Docker.
 on:
-  pull_request:
-    branches: [main]
-    paths-ignore:
-      - "**.md"
-      - "LICENSE-*"
-      - "tasks/**"
   workflow_dispatch:
     inputs:
       os:
@@ -30,49 +22,10 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request cancels its older runs. Runs started by hand each get a group of
-# their own, so that one is not lost behind another.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: rustfmt, clippy
-          targets: x86_64-pc-windows-msvc
-      # The minimum supported Rust version, for the last step. Installed with rustup, since the
-      # action would make it the default toolchain.
-      - run: rustup toolchain install 1.95 --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo doc --workspace --no-deps --locked
-        env:
-          RUSTDOCFLAGS: -D warnings
-      # The tests use TLS through reqwest's `rustls-no-provider`; gitperoxide's own TLS
-      # features only need to resolve and build.
-      - run: cargo check -p gitperoxide --locked
-      - run: cargo check -p gitperoxide --locked --features rustls
-      - run: cargo check -p gitperoxide --locked --features native-tls
-      # The library's code for Windows, on every pull request. The test suite builds C code
-      # (ring) that cannot be built for Windows here; the Windows job lints it.
-      - run: >-
-          cargo clippy -p gitperoxide --all-targets --locked
-          --target x86_64-pc-windows-msvc -- -D warnings
-      - run: cargo +1.95 check --workspace --all-targets --locked
-        env:
-          CARGO_TARGET_DIR: target/msrv
-
   test-linux:
     if: github.event_name == 'workflow_dispatch' && inputs.os == 'linux'
     runs-on: ubuntu-24.04
@@ -99,7 +52,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: ./.github/actions/install-git
-      # The check job lints on Linux; this covers the test suite's code for other platforms.
+      # The whole workspace with the Windows toolchain, the test suite's C dependencies included.
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # pwsh splits the arguments into words; `$args` would be PowerShell's own variable.
       - run: |
