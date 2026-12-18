@@ -10,9 +10,10 @@
 //! [`prepare()`] pushes to every push URL of a configured remote, and [`prepare_url()`] to one
 //! URL. The remotes and URL rewrites (`url.<base>.insteadOf` and `pushInsteadOf`) are read from
 //! the repository's configuration as git reads them, from the snapshot gix made when the
-//! repository was opened; changes made with `config_snapshot_mut()` apply. Two things that gix
+//! repository was opened; changes made with `config_snapshot_mut()` apply. Three things that gix
 //! reads differently remain: `GIT_CONFIG_PARAMETERS`, with which `git -c` passes settings to the
 //! programs it runs, is not read, and `includeIf "hasconfig:remote.*.url:"` follows gix's rules.
+//! `includeIf "worktree:"`, which is new in git 2.56, is not followed.
 //!
 //! A push fails with [`Error::Unsupported`] before anything is sent if
 //!
@@ -25,11 +26,28 @@
 //! - `remotes.<name>` makes the name a group of remotes, `remote.<name>.vcs` names a program for
 //!   the push, or `remote.<name>.mirror` is true, with which git refuses to push given refs,
 //! - `transfer.credentialsInUrl` or `protocol.allow` (also per protocol, and
-//!   `GIT_ALLOW_PROTOCOL`) forbids the URL.
+//!   `GIT_ALLOW_PROTOCOL`) forbids the URL,
+//! - git would run a `pre-push` hook, or whether it would cannot be read from the settings of
+//!   hooks, unless [`Prepare::skip_hooks()`] is used.
+//!
+//! Hooks are looked for with the configuration that the repository was opened with: one opened with
+//! [`gix::open::Options::isolated()`] does not tell of hooks of the global configuration or of
+//! included files. Settings of hooks that cannot be read are those on which git fails,
+//! `core.hooksPath` below `%(prefix)/`, and any `includeIf "worktree:"`, which may lead to hooks.
+//!
+//! A `reference-transaction` hook, which git runs when it updates remote-tracking refs, is not run
+//! and does not stop a push.
 //!
 //! Settings that only change what `git push` does on its own (`push.*`, `remote.<name>.push`)
 //! are not used, since the caller gives the updates. `http.<url>.extraHeader` and
 //! `http.<url>.followRedirects`, which git applies to matching URLs, are not read.
+//!
+//! # Git LFS
+//!
+//! `git-lfs` installs a `pre-push` hook, and that hook is what sends the content of LFS files: a
+//! push without it leaves the remote with pointers to content that it does not have. To push from
+//! such a repository, run `git lfs push <remote> <ref>` first, and if it succeeded, push with
+//! [`Prepare::skip_hooks()`].
 //!
 //! # Remote-tracking refs
 //!
@@ -70,6 +88,7 @@ pub use crate::connection::ConfigureClientFn;
 use crate::connection::{
     self, Connection, Credentials, Purpose, SharedConfigureClientFn, Target, check_object_format,
 };
+use crate::hooks;
 use crate::ref_update::{is_ancestor, without_replacements};
 use crate::remote_config::{self, Remotes};
 
@@ -250,6 +269,7 @@ pub struct Prepare<'repo> {
     quiet: bool,
     atomic: bool,
     push_options: Vec<BString>,
+    skip_hooks: bool,
 }
 
 impl<'repo> Prepare<'repo> {
@@ -263,6 +283,7 @@ impl<'repo> Prepare<'repo> {
             quiet: false,
             atomic: false,
             push_options: Vec::new(),
+            skip_hooks: false,
         }
     }
 
@@ -363,6 +384,16 @@ impl<'repo> Prepare<'repo> {
         self
     }
 
+    /// Push without running the `pre-push` hook, like `git push --no-verify`, instead of failing
+    /// if there is one. The settings of hooks are not read then.
+    ///
+    /// The hook may be what checks a push, or what sends the content of
+    /// [Git LFS](crate::push#git-lfs) files.
+    pub fn skip_hooks(mut self, skip: bool) -> Self {
+        self.skip_hooks = skip;
+        self
+    }
+
     /// Connect to each push URL in turn and send the updates.
     ///
     /// Updates a remote refuses are reported in [`Outcome`]. If the push to any URL fails in
@@ -390,11 +421,12 @@ impl<'repo> Prepare<'repo> {
             quiet,
             atomic,
             push_options,
+            skip_hooks,
         } = self;
         let interrupted = || should_interrupt.load(Ordering::Relaxed);
         let updates = validate(repo, updates, &push_options).map_err(Failure::before_connecting)?;
         let Plan { targets, tracking } =
-            plan(repo, &to, &updates).map_err(Failure::before_connecting)?;
+            plan(repo, &to, &updates, skip_hooks).map_err(Failure::before_connecting)?;
         if interrupted() {
             return Err(Failure::before_connecting(Error::Interrupted));
         }
@@ -456,7 +488,12 @@ struct Plan {
 }
 
 /// Find where to push to, and fail for everything that can be known before connecting.
-fn plan(repo: &gix::Repository, to: &To, updates: &[Update]) -> Result<Plan, Error> {
+fn plan(
+    repo: &gix::Repository,
+    to: &To,
+    updates: &[Update],
+    skip_hooks: bool,
+) -> Result<Plan, Error> {
     let snapshot = repo.config_snapshot();
     let config = snapshot.plumbing();
     connection::check_repository(repo, config)?;
@@ -526,6 +563,13 @@ fn plan(repo: &gix::Repository, to: &To, updates: &[Update]) -> Result<Plan, Err
         for new in updates.iter().filter_map(|update| update.local) {
             commit_to_push(&stored, new)?;
         }
+    }
+    // git runs the hook once for each URL, after it received the remote's refs, also if there is
+    // nothing to send.
+    if !skip_hooks && hooks::exists(repo, "pre-push").map_err(Error::Unsupported)? {
+        return Err(Error::Unsupported(
+            "a pre-push hook, which is not run".into(),
+        ));
     }
     Ok(Plan {
         targets,
