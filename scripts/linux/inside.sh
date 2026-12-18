@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run in the container as root by test.sh: make a user and run the tests as that user.
 set -euo pipefail
-useradd -m tester
+# bash, which reads the arguments as quoted by printf %q below.
+useradd -m -s /bin/bash tester
 mkdir -p /work
 chown tester /work
 chown -R tester /target /usr/local/cargo/registry

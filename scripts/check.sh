@@ -160,7 +160,8 @@ for stage in "${stages[@]}"; do
     seconds=$(($(date +%s) - start))
     case $code in
     0) status=ok ;;
-    3) status=skipped remark=$reason ;;
+    # Only a stage that said why is skipped; a command that ends with 3 has failed.
+    3) if [ -n "$reason" ]; then status=skipped remark=$reason; else status=FAILED; fi ;;
     *) status=FAILED ;;
     esac
     if [ $code -eq 0 ] && [ -n "$remark" ]; then

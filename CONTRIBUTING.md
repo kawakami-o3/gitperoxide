@@ -37,7 +37,8 @@ the two test stages. A stage whose tools are missing is skipped and shown so in 
   locally; Linux on CI runs on x86_64 with two CPUs, where failures that depend on timing may
   show that a local run does not. Run them only for changes that need it, and narrow them with
   `test_args`, such as `-p gitperoxide-testsuite --test clone`, which builds and runs that test
-  binary only. The whole workspace takes more than two hours on Windows.
+  binary only. On Windows, the whole workspace can take more than two hours, and a run costs
+  about twenty times as much as one on Linux.
 - Once a week: the tests against gitoxide's main branch (`gix-main.yml`).
 
 ## Setting up

@@ -18,8 +18,8 @@ on:
       os:
         description: OS to run the tests on
         type: choice
-        options: [windows, linux]
-        default: windows
+        options: [linux, windows]
+        default: linux
       test_args:
         description: >-
           Arguments for cargo test instead of --workspace, such as
@@ -103,7 +103,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # pwsh splits the arguments into words; `$args` would be PowerShell's own variable.
       - run: |
-          $testArgs = @(-split $env:TEST_ARGS)
+          $testArgs = @(-split $env:TEST_ARGS | Where-Object { $_ })
           if ($testArgs.Count -eq 0) { $testArgs = @('--workspace') }
           cargo test --locked --no-fail-fast @testArgs
           exit $LASTEXITCODE
