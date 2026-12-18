@@ -785,9 +785,9 @@ fn changes_made_while_drivers_run_stop_the_checkout() {
 
 /// A driver that does not answer is stopped when the checkout is interrupted: the checkout
 /// returns within a second of the interrupt and changes nothing. A driver whose command is a
-/// program with arguments is the process that is killed: the shell replaces itself with it, and
-/// on Windows gix starts it without a shell, as git does. A driver that a shell script starts
-/// as a child of its own is left running until it next uses its input or output.
+/// program with arguments is started without a shell, and is the process that is killed. A
+/// driver that a shell script starts as a child of its own is left running until it next uses
+/// its input or output.
 #[test]
 fn interrupting_stops_drivers_that_do_not_answer() {
     let pids = tempfile::tempdir().expect("create temporary directory");
@@ -822,6 +822,7 @@ fn interrupting_stops_drivers_that_do_not_answer() {
             true,
         ),
     ];
+    #[cfg_attr(not(unix), allow(unused_variables))]
     for (key, command, killed) in drivers {
         let driver = (key, command);
         std::fs::write(&pid_file, "").expect("empty the pid file");
@@ -924,6 +925,20 @@ fn converted_files_are_unchanged_once_cleaned() {
                         if wait {
                             // No longer racy: the metadata shows the files unchanged.
                             std::thread::sleep(Duration::from_millis(1100));
+                        } else {
+                            // Racy, as an index written in the same moment as the files makes
+                            // them, which a busy machine may not do in both repositories.
+                            let modified = |path: &str| {
+                                std::fs::metadata(repo.path.join(path))
+                                    .and_then(|metadata| metadata.modified())
+                                    .expect("modification time")
+                            };
+                            let earliest = modified("one.bin").min(modified("two.bin"));
+                            std::fs::File::options()
+                                .write(true)
+                                .open(repo.path.join(".git/index"))
+                                .and_then(|index| index.set_modified(earliest))
+                                .expect("set the modification time of the index");
                         }
                         repo
                     },

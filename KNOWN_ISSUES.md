@@ -596,10 +596,10 @@ gives up, which takes minutes, and an interrupt is not seen meanwhile.
 - **Handling:** gitperoxide starts and speaks to the drivers itself. The reads and writes run in
   threads of their own, every wait checks `should_interrupt`, and an interrupted checkout kills the
   drivers it started and changes nothing. A driver configured as a program with arguments, such as
-  `git-lfs filter-process`, is the process killed: gix starts it without a shell on Windows, and
-  the shell replaces itself with it on Unix (bash, zsh and dash from 0.5.11 do). A program that a
-  shell script starts as a child of its own keeps running until it next uses its input or output,
-  which are closed.
+  `git-lfs filter-process`, is started without a shell, as git for Windows starts it, so it is the
+  process killed; git starts it with `sh -c`, which on Debian stays its parent. A command that
+  needs a shell runs in `sh`: the programs it starts keep running until they next use their input
+  or output, which are closed.
 - **Category:** Worked around
 - **Scenarios:** `interrupting_stops_drivers_that_do_not_answer`
 

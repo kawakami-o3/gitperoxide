@@ -265,8 +265,11 @@ impl Launch {
             .map_err(std::io::Error::other)?
             .into_owned()
             .into();
+        // A command without shell syntax is started without a shell, as git for Windows does:
+        // the shell would split it the same way, and the process an interrupt kills is then the
+        // driver itself. Debian's `sh` keeps running as the parent of the program it starts.
         let mut command: std::process::Command = gix::command::prepare(program)
-            .command_may_be_shell_script()
+            .command_may_be_shell_script_allow_manual_argument_splitting()
             .with_context(self.context.clone())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

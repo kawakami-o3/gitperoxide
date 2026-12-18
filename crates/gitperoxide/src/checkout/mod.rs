@@ -150,11 +150,11 @@
 //! Unlike git, which converts each file as it writes it, every driver runs before the first
 //! change, into temporary files in the git directory that are removed afterwards. So a failure
 //! changes nothing, and an interrupted checkout stops the drivers that run and changes nothing.
-//! A driver configured as a program with arguments, such as `git-lfs filter-process`, is the
-//! process that is killed: on Windows gix starts it without a shell, as git does, and on Unix
-//! the shell replaces itself with it (bash, zsh and dash from 0.5.11 do). A program that a shell
-//! script starts as a child of its own keeps running until it next uses its input or output,
-//! which are closed. The temporary files are removed on every way out except a killed process,
+//! A driver configured as a program with arguments, such as `git-lfs filter-process`, is
+//! started without a shell, as git for Windows starts it, and is the process that is killed.
+//! A command that needs a shell, such as one with `;`, a pipe or `$`, or whose `%f` path has a
+//! `'` or a `!`, runs in `sh`, which is what is killed: the programs it starts keep running until
+//! they next use their input or output, which are closed. The temporary files are removed on every way out except a killed process,
 //! which leaves a `gitperoxide-filter-*` directory in the git directory.
 //! Once the drivers ran, which takes as long as their downloads, each path that the checkout
 //! removes, writes or replaces, and its parents, is compared with what `lstat` found before the
