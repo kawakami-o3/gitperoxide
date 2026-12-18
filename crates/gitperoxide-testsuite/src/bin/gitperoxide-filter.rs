@@ -19,6 +19,9 @@
 //! - `--abort <path>`: answer `abort` for `path`.
 //! - `--die <path>`: exit in the middle of the answer for `path`.
 //! - `--die-fetching <path>`: exit when `path` is fetched after a delay.
+//! - `--die-delaying <path>`: delay `path` and exit.
+//! - `--claim <path>`: name `path` in the first list, whether it was delayed or not.
+//! - `--linger`: a process answers, but does not exit once its input ends.
 //! - `--bad-status <path>`: answer an unknown status for `path`.
 //! - `--hang`: never answer, or with `--hang-on <path>`, only for `path` (`list` for the list
 //!   of delayed files).
@@ -43,6 +46,9 @@ struct Options {
     abort: Vec<String>,
     die: Vec<String>,
     die_fetching: Vec<String>,
+    die_delaying: Vec<String>,
+    claim: Vec<String>,
+    linger: bool,
     bad_status: Vec<String>,
     hang: bool,
     hang_on: Vec<String>,
@@ -68,6 +74,9 @@ impl Options {
                 "--abort" => options.abort.push(value()),
                 "--die" => options.die.push(value()),
                 "--die-fetching" => options.die_fetching.push(value()),
+                "--die-delaying" => options.die_delaying.push(value()),
+                "--claim" => options.claim.push(value()),
+                "--linger" => options.linger = true,
                 "--bad-status" => options.bad_status.push(value()),
                 "--hang" => options.hang = true,
                 "--hang-on" => options.hang_on.push(value()),
@@ -175,6 +184,7 @@ fn single(command: &str, options: &Options) {
 struct Packets<R, W> {
     input: R,
     output: W,
+    linger: bool,
 }
 
 impl<R: Read, W: Write> Packets<R, W> {
@@ -182,6 +192,9 @@ impl<R: Read, W: Write> Packets<R, W> {
     fn read(&mut self) -> Option<Vec<u8>> {
         let mut length = [0; 4];
         if self.input.read_exact(&mut length).is_err() {
+            if self.linger {
+                hang();
+            }
             std::process::exit(0);
         }
         let length = usize::from_str_radix(std::str::from_utf8(&length).unwrap(), 16).unwrap();
@@ -238,6 +251,7 @@ fn process(options: &Options) {
     let mut io = Packets {
         input: stdin.lock(),
         output: stdout.lock(),
+        linger: options.linger,
     };
     options.log("start");
     let hello = io.read_lines();
@@ -290,6 +304,11 @@ fn process(options: &Options) {
             }
             if options.unknown && listed == 0 {
                 io.line("pathname=not-delayed");
+            }
+            if listed == 0 {
+                for path in &options.claim {
+                    io.line(&format!("pathname={path}"));
+                }
             }
             listed += 1;
             io.flush();
@@ -346,9 +365,13 @@ fn process(options: &Options) {
             continue;
         }
         if can_delay && (options.delay || Options::matches(&options.lose, &path)) {
+            let die = Options::matches(&options.die_delaying, &path);
             delayed.push((path, convert(&command, &content)));
             io.line("status=delayed");
             io.flush();
+            if die {
+                std::process::exit(1);
+            }
             continue;
         }
         let output = match delayed.iter().find(|(delayed, _)| *delayed == path) {

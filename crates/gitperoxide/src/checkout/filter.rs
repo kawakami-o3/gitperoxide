@@ -390,6 +390,8 @@ impl Input {
 /// What [`Runner::fetch_delayed`] works on.
 struct Round<'a, 'job> {
     command: &'a BStr,
+    /// Which start of the process delayed the files.
+    started: u64,
     jobs: &'a [Job<'job>],
     results: &'a mut [Option<Smudged>],
 }
@@ -442,6 +444,8 @@ pub(super) struct Runner<'a> {
     /// Per `process` command, the operations it answered with `abort`: they are not asked for
     /// again, and fail.
     aborted: HashMap<BString, HashSet<&'static str>>,
+    /// How many processes were started, to tell a process from one started in its place.
+    starts: u64,
     should_interrupt: &'a AtomicBool,
 }
 
@@ -456,6 +460,7 @@ impl<'a> Runner<'a> {
             metadata,
             processes: HashMap::new(),
             aborted: HashMap::new(),
+            starts: 0,
             should_interrupt,
         }
     }
@@ -521,7 +526,9 @@ impl<'a> Runner<'a> {
     ) -> Result<Vec<Smudged>, Error> {
         let mut results: Vec<Option<Smudged>> = (0..jobs.len()).map(|_| None).collect();
         // Per process, the delayed paths and their jobs.
-        let mut delayed: Vec<(BString, HashMap<BString, usize>)> = Vec::new();
+        // Per process, which start of it delayed them: a process started again has not
+        // received what the one before delayed.
+        let mut delayed: Vec<((BString, u64), HashMap<BString, usize>)> = Vec::new();
         for (index, job) in jobs.iter().enumerate() {
             let converted = match job.driver.command(Operation::Smudge) {
                 None => Converted::NotRun,
@@ -543,10 +550,12 @@ impl<'a> Runner<'a> {
                         &job.output,
                     )? {
                         Reply::Delayed => {
-                            match delayed.iter_mut().find(|(key, _)| *key == command) {
+                            let started = self.processes[&command].started;
+                            let key = (command.clone(), started);
+                            match delayed.iter_mut().find(|(delayed, _)| *delayed == key) {
                                 Some((_, paths)) => paths,
                                 None => {
-                                    delayed.push((command.clone(), HashMap::new()));
+                                    delayed.push((key, HashMap::new()));
                                     &mut delayed.last_mut().expect("just pushed").1
                                 }
                             }
@@ -566,10 +575,11 @@ impl<'a> Runner<'a> {
         delayed.sort_by(|a, b| a.0.cmp(&b.0));
         let mut asking: Vec<bool> = vec![true; delayed.len()];
         while asking.contains(&true) {
-            for (asked, (command, waiting)) in asking.iter_mut().zip(&mut delayed) {
+            for (asked, ((command, started), waiting)) in asking.iter_mut().zip(&mut delayed) {
                 if *asked {
                     let round = Round {
                         command: command.as_bstr(),
+                        started: *started,
                         jobs,
                         results: &mut results,
                     };
@@ -609,13 +619,22 @@ impl<'a> Runner<'a> {
     ) -> Result<bool, Error> {
         let Round {
             command,
+            started,
             jobs,
             results,
         } = round;
-        // A process that stopped meanwhile has lost what it delayed.
-        let Some(process) = self.processes.remove(command) else {
-            return Ok(false);
+        // A process that stopped meanwhile has lost what it delayed, also where another one was
+        // started in its place.
+        let same = |runner: &Self| {
+            runner
+                .processes
+                .get(command)
+                .is_some_and(|process| process.started == started)
         };
+        if !same(self) {
+            return Ok(false);
+        }
+        let process = self.processes.remove(command).expect("just found");
         if process.send(Request::List).is_err() {
             return Ok(false);
         }
@@ -648,7 +667,7 @@ impl<'a> Runner<'a> {
             let job = &jobs[index];
             // Only the process that delayed the file has its content: one started again in its
             // place would convert the empty content that fetching sends.
-            let converted = if self.processes.contains_key(command) {
+            let converted = if same(self) {
                 let request = self.smudge_request(job, None);
                 match self.request(command, Operation::Smudge, job.path, request, &job.output)? {
                     Reply::Converted(converted) => converted,
@@ -662,7 +681,7 @@ impl<'a> Runner<'a> {
             results[index] = Some(self.settle(index, job, converted, load)?);
             progress.inc();
         }
-        Ok(ask_again && self.processes.contains_key(command))
+        Ok(ask_again && same(self))
     }
 
     /// The request to smudge `job`: with its `input` the first time, which may be delayed, and
@@ -807,7 +826,11 @@ impl<'a> Runner<'a> {
         let process = match self.processes.remove(command) {
             Some(process) => process,
             None => match Process::start(&self.launch, command, self.should_interrupt)? {
-                Ok(process) => process,
+                Ok(mut process) => {
+                    self.starts += 1;
+                    process.started = self.starts;
+                    process
+                }
                 Err(failure) => return failed(failure),
             },
         };
@@ -978,6 +1001,8 @@ struct Process {
     requests: Option<SyncSender<Request>>,
     events: Receiver<Event>,
     capabilities: HashSet<&'static str>,
+    /// Which start of a process of its command it is, counted by the [`Runner`].
+    started: u64,
 }
 
 impl Process {
@@ -1013,6 +1038,7 @@ impl Process {
             requests: Some(requests),
             events,
             capabilities,
+            started: 0,
         }))
     }
 

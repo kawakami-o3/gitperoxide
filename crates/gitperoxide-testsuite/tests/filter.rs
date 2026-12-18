@@ -608,6 +608,40 @@ fn delayed_files_of_a_process_that_stopped_are_written_unconverted() {
     }
 }
 
+/// A process started in place of one that stopped is never asked for what the one before
+/// delayed, even where it names such a file: it never received its content.
+#[test]
+fn delayed_files_are_fetched_only_from_the_process_that_delayed_them() {
+    let files = [
+        (File, "one.bin", "one\n"),
+        (File, "three.bin", "three\n"),
+        (File, "two.bin", "two\n"),
+    ];
+    let repo = Repo::new(
+        Format::Sha1,
+        &[(
+            "filter.x.process",
+            "{driver} process --delay --die-delaying one.bin --claim one.bin --log {log}",
+        )],
+        HEAD,
+        &target(&files),
+    );
+    let outcome = with_gitperoxide(&repo, How::Switch).expect("checkout");
+    // `three.bin` meets the process that exited; `two.bin` starts another one, which delays it
+    // and names `one.bin` too.
+    assert_eq!(paths(&outcome.unfiltered), ["one.bin", "three.bin"]);
+    assert_eq!(repo.read("one.bin"), "one\n");
+    assert_eq!(repo.read("three.bin"), "three\n");
+    assert_eq!(repo.read("two.bin"), "smudged\ntwo\n");
+    let log = repo.log();
+    assert_eq!(log.matches("start").count(), 2, "{log}");
+    let fetched = |path: &str| {
+        log.lines()
+            .any(|line| line.contains(&format!("pathname={path} ")) && line.ends_with("size=0"))
+    };
+    assert!(fetched("two.bin") && !fetched("one.bin"), "{log}");
+}
+
 #[test]
 fn failures_of_required_drivers_change_nothing() {
     let files = [
@@ -779,6 +813,12 @@ fn interrupting_stops_drivers_that_do_not_answer() {
         (
             "filter.x.process",
             format!("{program} process --delay --hang-on list {pid}"),
+            true,
+        ),
+        // Answers, and then does not exit, which the end of the checkout waits for.
+        (
+            "filter.x.process",
+            format!("{program} process --linger {pid}"),
             true,
         ),
     ];
@@ -1069,6 +1109,17 @@ fn changes_to_lfsconfig_are_refused_while_lfs_converts() {
     );
     repo.write(".lfsconfig", "[lfs]\n\turl = local\n");
     with_gitperoxide(&repo, How::Switch).expect("kept with its local change");
+
+    // With `core.autocrlf`, the worktree's `.lfsconfig` has CRLF where its blob has LF: removing
+    // it changes nothing that `git-lfs` reads.
+    let repo = Repo::new(
+        Format::Sha1,
+        &[lfs[0], ("core.autocrlf", "true")],
+        &entries(Some("[lfs]\n\turl = a\n"), "1\n"),
+        &entries(None, "2\n"),
+    );
+    assert_eq!(repo.read(".lfsconfig"), "[lfs]\r\n\turl = a\r\n");
+    with_gitperoxide(&repo, How::Switch).expect("the same once line endings are ignored");
 
     // Another case, which `git-lfs` reads on a filesystem that ignores case.
     let mut target = entries(None, "2\n");
