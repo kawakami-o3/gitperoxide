@@ -406,12 +406,10 @@ impl<'repo> Converter<'repo> {
         for found in self.selected.iter_selected() {
             let state = found.assignment.state;
             let refusal = match found.assignment.name.as_str() {
+                // git looks drivers up by their exact name: `filter=LFS` names no driver where
+                // the configuration has `[filter "lfs"]` only.
                 "filter" => match state {
-                    StateRef::Value(name)
-                        if drivers
-                            .iter()
-                            .any(|driver| driver.eq_ignore_ascii_case(name.as_bstr())) =>
-                    {
+                    StateRef::Value(name) if drivers.contains(name.as_bstr()) => {
                         Some(Refusal::Driver(name.as_bstr().to_owned()))
                     }
                     _ => None,
