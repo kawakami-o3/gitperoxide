@@ -1302,8 +1302,14 @@ fn filter_names_in_another_case_name_no_driver() {
     compare_success(|format| {
         Repo::configured(
             format,
-            &[("filter.lfs.smudge", "false"), ("filter.lfs.required", "true")],
-            &[(File, ".gitattributes", "new filter=LFS\n"), (File, "a", "a\n")],
+            &[
+                ("filter.lfs.smudge", "false"),
+                ("filter.lfs.required", "true"),
+            ],
+            &[
+                (File, ".gitattributes", "new filter=LFS\n"),
+                (File, "a", "a\n"),
+            ],
             &[
                 (File, ".gitattributes", "new filter=LFS\n"),
                 (File, "a", "a\n"),

@@ -395,6 +395,30 @@ impl<'repo> Converter<'repo> {
         drivers: &HashSet<BString>,
         has_id: impl FnOnce() -> Result<bool, Error>,
     ) -> Result<Option<Refusal>, Error> {
+        let (refusal, driver) = self.examine(path, drivers, false, has_id)?;
+        Ok(refusal.or(driver.map(Refusal::Driver)))
+    }
+
+    /// Like [`Converter::refusal`], where filter drivers are run: return the refusal, or else
+    /// the name of the driver that applies, if any. The other attributes are checked whatever
+    /// the driver.
+    pub(super) fn refusal_and_driver(
+        &mut self,
+        path: &BStr,
+        drivers: &HashSet<BString>,
+        has_id: impl FnOnce() -> Result<bool, Error>,
+    ) -> Result<(Option<Refusal>, Option<BString>), Error> {
+        self.examine(path, drivers, true, has_id)
+    }
+
+    /// The refusal of `path`, counting a driver as one unless `run_drivers`, and the driver.
+    fn examine(
+        &mut self,
+        path: &BStr,
+        drivers: &HashSet<BString>,
+        run_drivers: bool,
+        has_id: impl FnOnce() -> Result<bool, Error>,
+    ) -> Result<(Option<Refusal>, Option<BString>), Error> {
         use gix::attrs::StateRef;
 
         self.selected.reset();
@@ -403,6 +427,7 @@ impl<'repo> Converter<'repo> {
             .map_err(Error::boxed(Error::Attributes))?
             .matching_attributes(&mut self.selected);
         let mut ident = false;
+        let mut driver = None;
         for found in self.selected.iter_selected() {
             let state = found.assignment.state;
             let refusal = match found.assignment.name.as_str() {
@@ -410,7 +435,13 @@ impl<'repo> Converter<'repo> {
                 // the configuration has `[filter "lfs"]` only.
                 "filter" => match state {
                     StateRef::Value(name) if drivers.contains(name.as_bstr()) => {
-                        Some(Refusal::Driver(name.as_bstr().to_owned()))
+                        let name = name.as_bstr().to_owned();
+                        if run_drivers {
+                            driver = Some(name);
+                            None
+                        } else {
+                            Some(Refusal::Driver(name))
+                        }
                     }
                     _ => None,
                 },
@@ -427,10 +458,10 @@ impl<'repo> Converter<'repo> {
                 },
             };
             if refusal.is_some() {
-                return Ok(refusal);
+                return Ok((refusal, None));
             }
         }
-        Ok((ident && has_id()?).then_some(Refusal::ExpandedId))
+        Ok(((ident && has_id()?).then_some(Refusal::ExpandedId), driver))
     }
 
     /// Whether any of `filter`, `ident` and `working-tree-encoding` is set, unset or has a value

@@ -103,6 +103,52 @@ impl fmt::Display for Operation {
     }
 }
 
+/// Why a filter driver failed, as [`Error::Filter`] and [`Outcome::unfiltered`] report it. The
+/// command line of the driver is left out, as configuration values may hold secrets; what the
+/// driver itself said went to the standard error of this process.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FilterError {
+    /// The driver could not be started.
+    Start(std::io::Error),
+    /// Writing to the driver or reading from it failed.
+    Io(std::io::Error),
+    /// The driver exited with this status.
+    Exit(std::process::ExitStatus),
+    /// The filter process answered with this status: `error` for the file, or `abort`, after
+    /// which it is not asked to convert any more files that way.
+    Status(BString),
+    /// The filter process broke the protocol, exited, or delayed the file and did not return it.
+    Protocol(String),
+    /// The driver is required, but none of its commands applies: the command is empty, or the
+    /// filter process does not offer the conversion.
+    NotRun,
+}
+
+impl fmt::Display for FilterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FilterError::Start(err) => write!(f, "the filter driver could not be started: {err}"),
+            FilterError::Io(err) => write!(f, "the filter driver could not be run: {err}"),
+            FilterError::Exit(status) => write!(f, "the filter driver failed ({status})"),
+            FilterError::Status(status) => {
+                write!(f, "the filter process answered with '{status}'")
+            }
+            FilterError::Protocol(what) => write!(f, "the filter process failed: {what}"),
+            FilterError::NotRun => f.write_str("no command of the filter driver applies"),
+        }
+    }
+}
+
+impl std::error::Error for FilterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            FilterError::Start(err) | FilterError::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
 /// A failure of a checkout.
 ///
 /// Unless stated otherwise, neither the index nor the worktree was changed, nor, for
@@ -158,8 +204,28 @@ pub enum Error {
         /// The error that kept `HEAD` from being updated.
         source: BoxError,
     },
-    /// The checkout was interrupted before it changed anything.
+    /// The checkout was interrupted before it changed anything. Filter drivers that were running
+    /// were stopped.
     Interrupted,
+    /// The required filter driver `driver` failed for the file `path`. Nothing was changed: the
+    /// files are converted before the first change.
+    #[non_exhaustive]
+    Filter {
+        /// The path relative to the root of the worktree, with `/` as separator.
+        path: BString,
+        /// The name of the driver, as the `filter` attribute gives it.
+        driver: BString,
+        /// Why it failed.
+        source: FilterError,
+    },
+    /// While filter drivers ran, the worktree changed at `path`, or at one of its parents, which
+    /// the checkout removes, writes or replaces. Nothing was changed: what the checkout decided
+    /// may no longer hold.
+    #[non_exhaustive]
+    ChangedMeanwhile {
+        /// The path relative to the root of the worktree, with `/` as separator.
+        path: BString,
+    },
     /// Some files could not be written, or a directory in the way of a file could not be
     /// emptied. The index was not written, so it still describes the previous tree; `git status`
     /// shows the files that were changed as modifications.
@@ -240,6 +306,13 @@ impl fmt::Display for Error {
                 "the index and the worktree were checked out, but HEAD could not be updated",
             ),
             Error::Interrupted => f.write_str("interrupted"),
+            Error::Filter { path, driver, .. } => {
+                write!(f, "the filter driver '{driver}' failed for '{path}'")
+            }
+            Error::ChangedMeanwhile { path } => write!(
+                f,
+                "'{path}' changed in the worktree while the filter drivers ran"
+            ),
             Error::Write {
                 failed,
                 not_removed,
@@ -285,6 +358,7 @@ impl std::error::Error for Error {
             | Error::Attributes(err)
             | Error::HeadNotUpdated { source: err, .. } => Some(err.as_ref()),
             Error::Worktree(err) => Some(err),
+            Error::Filter { source, .. } => Some(source),
             _ => None,
         }
     }

@@ -16,6 +16,7 @@ use gix::index::entry::{Flags, Mode as EntryMode, Stat};
 
 use super::convert::{self, Converter};
 use super::decision::{self, Current, Decision, Tree, Worktree};
+use super::filter::{self, Driver};
 use super::{Error, LocalChange, LocalChangeKind, Mode, Outcome, PathError};
 
 /// How local changes are treated.
@@ -54,6 +55,16 @@ pub(crate) struct Update<'a> {
     /// what another program puts there meanwhile is not replaced. `submodule.recurse` is not read,
     /// as `git clone` does not.
     pub is_clone: bool,
+    pub filters: Filters,
+}
+
+/// Whether and how filter drivers run.
+#[derive(Debug, Default)]
+pub(crate) struct Filters {
+    /// Run the drivers that apply, instead of refusing the checkout.
+    pub run: bool,
+    /// What a filter process gets as `ref` and `treeish`.
+    pub metadata: filter::Metadata,
 }
 
 /// Run `update`, checking `should_interrupt` until the first change.
@@ -70,6 +81,7 @@ pub(crate) fn update(
         rule,
         target,
         is_clone,
+        filters,
     } = update;
     let (mode, head) = rule.parts();
 
@@ -111,8 +123,16 @@ pub(crate) fn update(
     check_attribute_files(repo, workdir, [&target, &index])?;
     check_attribute_links(workdir, [&target, &index, head])?;
 
-    // Filter drivers are never run: not by gix-status, nor to write files.
+    // gix-status never runs filter drivers; they run only to write files, where allowed.
     let drivers = convert::defined_drivers(&repo.config_snapshot());
+    let run_drivers = filters.run && !drivers.is_empty();
+    // Before anything is compared, so that a change made after it is found again once the
+    // drivers ran.
+    let recorded = if run_drivers {
+        Some(Recorded::take(workdir, [&index, head, &target])?)
+    } else {
+        None
+    };
     let quiet = convert::without_drivers(repo)?;
     let status = worktree_status(&quiet, &index, fs.symlink, &drivers, should_interrupt)?;
     let mut plan = Plan::new(
@@ -129,15 +149,95 @@ pub(crate) fn update(
         key,
     )?;
     check_written_symlinks(&plan, fs.symlink)?;
-    let mut converter = check_conversions(&quiet, workdir, &plan, fs.symlink, &drivers)?;
+    let Conversions {
+        mut converter,
+        filtered,
+        rewritten,
+    } = check_conversions(&quiet, workdir, &plan, fs.symlink, &drivers, run_drivers)?;
+    // With Force, touched files that a driver converts are written again, as git writes them.
+    if !rewritten.is_empty() {
+        plan.writes
+            .extend(rewritten.into_iter().map(|touched| Write {
+                path: touched.path,
+                id: touched.id,
+                mode: touched.mode,
+                clear: None,
+            }));
+        plan.writes.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     check_path_lengths(repo, workdir, &plan)?;
     if changes_attributes(&plan, &index) {
         smudge_kept_entries(&mut plan, &status, &index);
     }
+    let mut read_drivers: HashMap<BString, Driver> = HashMap::new();
+    {
+        let config = repo.config_snapshot();
+        for name in filtered.values() {
+            if !read_drivers.contains_key(name) {
+                read_drivers.insert(name.clone(), Driver::read(&config, name.as_bstr())?);
+            }
+        }
+    }
+
+    let mut outcome = Outcome::default();
+    // Converted before the first change, so that a failure changes nothing.
+    let temporary = if filtered.is_empty() {
+        None
+    } else {
+        let temporary = filter::Temporary::create(repo.git_dir())?;
+        let jobs: Vec<filter::Job<'_>> = plan
+            .writes
+            .iter()
+            .filter_map(|write| {
+                let driver = filtered.get(&write.path)?;
+                Some((write, &read_drivers[driver]))
+            })
+            .enumerate()
+            .map(|(index, (write, driver))| filter::Job {
+                path: write.path.as_bstr(),
+                blob: write.id,
+                driver,
+                output: temporary.file(index),
+            })
+            .collect();
+        let mut load = |index: usize| -> Result<std::sync::Arc<[u8]>, Error> {
+            let job = &jobs[index];
+            let blob = repo
+                .find_blob(job.blob)
+                .map_err(Error::boxed(Error::Objects))?;
+            let (data, _) = converter.convert_to_worktree(&blob.data, job.path)?;
+            Ok(data.into())
+        };
+        let mut counter = progress.add_child("Filtering content".into());
+        counter.init(Some(jobs.len()), gix::progress::count("files"));
+        let mut runner = filter::Runner::new(
+            filter::Launch::new(repo)?,
+            filters.metadata,
+            should_interrupt,
+        );
+        let results = runner.smudge_all(&jobs, &mut load, &mut counter)?;
+        runner.finish()?;
+        let mut outputs = HashMap::new();
+        for (job, result) in jobs.iter().zip(results) {
+            if let filter::Smudged::Unconverted(Some(failure)) = result {
+                outcome.unfiltered.push(PathError {
+                    path: job.path.to_owned(),
+                    error: std::io::Error::other(failure),
+                });
+            }
+            outputs.insert(job.path.to_owned(), job.output.clone());
+        }
+        Some((temporary, outputs))
+    };
 
     if should_interrupt.load(Ordering::Relaxed) {
         return Err(Error::Interrupted);
     }
+    if temporary.is_some() {
+        let recorded = recorded.as_ref().expect("recorded where drivers run");
+        recorded.check(workdir, &plan)?;
+    }
+    let converted = temporary.as_ref().map(|(_, outputs)| outputs);
 
     let mut files = progress.add_child("checkout".into());
     files.init(
@@ -145,7 +245,6 @@ pub(crate) fn update(
         gix::progress::count("files"),
     );
 
-    let mut outcome = Outcome::default();
     remove_files(workdir, &plan, &mut outcome, &mut files);
     // A directory that cannot be emptied stops the checkout before any file is written, as git
     // stops there; nothing after it is removed.
@@ -162,7 +261,15 @@ pub(crate) fn update(
         symlinks: fs.symlink,
         replace: !is_clone,
     };
-    let (written, failed) = write_files(repo, &mut converter, workdir, &plan, how, &mut files);
+    let (written, failed) = write_files(
+        repo,
+        &mut converter,
+        converted,
+        workdir,
+        &plan,
+        how,
+        &mut files,
+    );
     outcome.files_written = written.len();
     if !failed.is_empty() {
         // Dropping the lock leaves the index as it was.
@@ -2039,6 +2146,17 @@ fn upper_key(name: &BStr, precompose_unicode: bool) -> BString {
     }
 }
 
+/// What [`check_conversions`] found.
+struct Conversions<'repo> {
+    /// The converter that writes the files.
+    converter: Converter<'repo>,
+    /// Where drivers run, the files to write that a driver converts, with its name.
+    filtered: HashMap<BString, BString>,
+    /// Where drivers run, touched files ([`Plan::touched`]) that a driver converts, to write
+    /// again as git does.
+    rewritten: Vec<Touched>,
+}
+
 /// Check how the files of the checkout are converted, and return the converter that writes them.
 ///
 /// Attributes come from the index after the checkout, as git reads them from the index it checks
@@ -2046,9 +2164,9 @@ fn upper_key(name: &BStr, precompose_unicode: bool) -> BString {
 /// reads those. `repo` must have no filter drivers ([`convert::without_drivers`]), and `drivers`
 /// are the names of the drivers of its configuration. Refused before anything is changed:
 ///
-/// - a regular or executable file to write to which a defined filter driver,
-///   `working-tree-encoding`, or `ident` with a value or for a blob with `$Id:` in it applies:
-///   gitperoxide does not convert these as git does.
+/// - a regular or executable file to write to which a defined filter driver, unless
+///   `run_drivers`, `working-tree-encoding`, or `ident` with a value or for a blob with `$Id:` in
+///   it applies: gitperoxide does not convert these as git does.
 /// - a `.gitattributes` that the checkout removes from the worktree, where a file is written in
 ///   its directory or below: git removes it before writing, gix would still read it.
 /// - a path of the index after the checkout, or a file to remove, whose name a filesystem may
@@ -2058,14 +2176,16 @@ fn upper_key(name: &BStr, precompose_unicode: bool) -> BString {
 ///   which a conversion applies: git writes it as a regular file without conversion, but
 ///   compares it after converting it, as gix-status does.
 /// - with Force, a touched file ([`Plan::touched`]) whose bytes differ from what git writes
-///   again, or to which one of the conversions above applies.
+///   again, or to which one of the conversions above applies. With `run_drivers`, one that a
+///   driver converts is written again instead.
 fn check_conversions<'repo>(
     repo: &'repo gix::Repository,
     workdir: &Path,
     plan: &Plan,
     symlinks: bool,
     drivers: &HashSet<BString>,
-) -> Result<Converter<'repo>, Error> {
+    run_drivers: bool,
+) -> Result<Conversions<'repo>, Error> {
     use gix::worktree::stack::state::attributes::Source;
 
     let result = &plan.result;
@@ -2149,12 +2269,21 @@ fn check_conversions<'repo>(
 
     let mut converter = Converter::new(repo, result, Source::IdMappingThenWorktree)?;
     let find_blob = |id: gix::ObjectId| repo.find_blob(id).map_err(Error::boxed(Error::Objects));
+    let mut filtered = HashMap::new();
     for write in &written {
         let path = write.path.as_bstr();
         // The blob is read here only to find `$Id:` in what `ident` applies to.
         let has_id = || Ok(find_blob(write.id)?.data.find(b"$Id:").is_some());
-        if let Some(refusal) = converter.refusal(path, drivers, has_id)? {
+        let (refusal, driver) = if run_drivers {
+            converter.refusal_and_driver(path, drivers, has_id)?
+        } else {
+            (converter.refusal(path, drivers, has_id)?, None)
+        };
+        if let Some(refusal) = refusal {
             return Err(Error::Unsupported(refusal.describe(path)));
+        }
+        if let Some(driver) = driver {
+            filtered.insert(path.to_owned(), driver);
         }
     }
     for (path, id) in &links {
@@ -2169,6 +2298,7 @@ fn check_conversions<'repo>(
             )));
         }
     }
+    let mut rewritten = Vec::new();
     for Touched { path, id, mode } in &plan.touched {
         let path = path.as_bstr();
         let blob = find_blob(*id)?;
@@ -2179,11 +2309,25 @@ fn check_conversions<'repo>(
             blob.data.clone()
         } else {
             let has_id = || Ok(blob.data.find(b"$Id:").is_some());
-            if let Some(refusal) = converter.refusal(path, drivers, has_id)? {
+            let (refusal, driver) = if run_drivers {
+                converter.refusal_and_driver(path, drivers, has_id)?
+            } else {
+                (converter.refusal(path, drivers, has_id)?, None)
+            };
+            if let Some(refusal) = refusal {
                 return Err(Error::Unsupported(format!(
                     "{}, which is unchanged but was touched, so that git writes it again",
                     refusal.describe(path)
                 )));
+            }
+            if let Some(driver) = driver {
+                filtered.insert(path.to_owned(), driver);
+                rewritten.push(Touched {
+                    path: path.to_owned(),
+                    id: *id,
+                    mode: *mode,
+                });
+                continue;
             }
             converter.convert_to_worktree(&blob.data, path)?.0
         };
@@ -2203,7 +2347,11 @@ fn check_conversions<'repo>(
             )));
         }
     }
-    Ok(converter)
+    Ok(Conversions {
+        converter,
+        filtered,
+        rewritten,
+    })
 }
 
 /// The directory of the `.gitattributes` at `path`, without a trailing `/`.
@@ -2336,6 +2484,7 @@ struct Writing {
 fn write_files(
     repo: &gix::Repository,
     converter: &mut Converter<'_>,
+    converted: Option<&HashMap<BString, PathBuf>>,
     workdir: &Path,
     plan: &Plan,
     how: Writing,
@@ -2346,17 +2495,24 @@ fn write_files(
     for write in &plan.writes {
         let result = if write.mode == EntryMode::COMMIT {
             write_gitlink(workdir, write, how)
+        } else if let Some(file) = converted.and_then(|converted| converted.get(&write.path)) {
+            // What the driver wrote, copied into a new file as any other, then dropped to keep
+            // the disk space small.
+            let result = std::fs::File::open(file)
+                .and_then(|mut file| write_file(workdir, write, Content::File(&mut file), how));
+            std::fs::remove_file(file).ok();
+            result.map(Some)
         } else {
             repo.find_blob(write.id)
                 .map_err(std::io::Error::other)
                 .and_then(|blob| {
                     if write.mode == EntryMode::SYMLINK {
-                        return write_file(workdir, write, &blob.data, how);
+                        return write_file(workdir, write, Content::Bytes(&blob.data), how);
                     }
                     let (data, _) = converter
                         .convert_to_worktree(&blob.data, write.path.as_bstr())
                         .map_err(std::io::Error::other)?;
-                    write_file(workdir, write, &data, how)
+                    write_file(workdir, write, Content::Bytes(&data), how)
                 })
                 .map(Some)
         };
@@ -2375,6 +2531,13 @@ fn write_files(
     (written, failed)
 }
 
+/// What a file is written with.
+enum Content<'a> {
+    Bytes(&'a [u8]),
+    /// The output of a filter driver.
+    File(&'a mut std::fs::File),
+}
+
 /// Write `data` as the file of `write`: a regular file, created with the permissions git gives
 /// it (`0777` for an executable file, `0666` otherwise, both reduced by the umask), or, for a
 /// symbolic link with [`Writing::symlinks`], a link to `data`. Without it, a
@@ -2386,14 +2549,20 @@ fn write_files(
 /// created anew rather than changed in place, also when only the mode changes: other hard links to
 /// the file keep their content and permissions. Return the metadata of the file, not following a
 /// link.
-fn write_file(workdir: &Path, write: &Write, data: &[u8], how: Writing) -> std::io::Result<Stat> {
+fn write_file(
+    workdir: &Path,
+    write: &Write,
+    data: Content<'_>,
+    how: Writing,
+) -> std::io::Result<Stat> {
     use std::io::Write as _;
 
     let file_path = prepare_write(workdir, write, how)?;
     if how.replace {
         remove_if_present(&file_path)?;
     }
-    if write.mode == EntryMode::SYMLINK && how.symlinks {
+    if let (Content::Bytes(data), true) = (&data, write.mode == EntryMode::SYMLINK && how.symlinks)
+    {
         create_symlink(data, &file_path)?;
     } else {
         let mut options = std::fs::OpenOptions::new();
@@ -2408,7 +2577,12 @@ fn write_file(workdir: &Path, write: &Write, data: &[u8], how: Writing) -> std::
             });
         }
         let mut file = options.open(&file_path)?;
-        file.write_all(data)?;
+        match data {
+            Content::Bytes(data) => file.write_all(data)?,
+            Content::File(source) => {
+                std::io::copy(source, &mut file)?;
+            }
+        }
     }
     let metadata = gix::index::fs::Metadata::from_path_no_follow(&file_path)?;
     Stat::from_fs(&metadata).map_err(std::io::Error::other)
@@ -2550,6 +2724,8 @@ struct Listed {
     /// The path relative to the worktree root.
     path: BString,
     kind: ListedKind,
+    /// The metadata of a file or symbolic link, to find out whether it changed since.
+    stat: Option<Stat>,
 }
 
 /// What `lstat` found for a [`Listed`] entry.
@@ -2591,6 +2767,114 @@ fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
     false
+}
+
+/// The metadata of what is at `path` if it is a file or a symbolic link of `kind`.
+fn file_stat(workdir: &Path, path: &BStr, kind: ListedKind) -> Result<Option<Stat>, Error> {
+    if !matches!(kind, ListedKind::File | ListedKind::Symlink) {
+        return Ok(None);
+    }
+    let metadata = gix::index::fs::Metadata::from_path_no_follow(&worktree_path(workdir, path)?)
+        .map_err(Error::Worktree)?;
+    Ok(Some(Stat::from_fs(&metadata).map_err(|err| {
+        Error::Worktree(std::io::Error::other(err))
+    })?))
+}
+
+/// What `lstat` found at the paths of `HEAD`, the index and the target tree and their parents,
+/// before the worktree was compared with the index. Once filter drivers ran, which takes as long
+/// as their downloads, the paths that the checkout changes are compared with it again
+/// ([`Recorded::check`]): a file saved meanwhile, by the user or by a driver, must not be
+/// overwritten or removed on the strength of what was decided before.
+struct Recorded(HashMap<BString, Recording>);
+
+/// What [`Recorded`] holds for a path.
+#[derive(Debug, PartialEq, Eq)]
+enum Recording {
+    Absent,
+    /// Only its kind counts: what is in it is compared where the checkout replaces it.
+    Directory,
+    /// A file, symbolic link, or anything else, with its kind and metadata.
+    Other(ListedKind, Option<Stat>),
+}
+
+impl Recorded {
+    fn take(workdir: &Path, states: [&gix::index::State; 3]) -> Result<Recorded, Error> {
+        let mut found = HashMap::new();
+        for state in states {
+            for entry in state.entries() {
+                for (path, _) in path_and_parents(entry.path(state)) {
+                    if !found.contains_key(path) {
+                        found.insert(path.to_owned(), Recorded::find(workdir, path)?);
+                    }
+                }
+            }
+        }
+        Ok(Recorded(found))
+    }
+
+    fn find(workdir: &Path, path: &BStr) -> Result<Recording, Error> {
+        match std::fs::symlink_metadata(worktree_path(workdir, path)?) {
+            Ok(metadata) => {
+                let kind = listed_kind(&metadata);
+                Ok(if kind == ListedKind::Directory {
+                    Recording::Directory
+                } else {
+                    Recording::Other(kind, file_stat(workdir, path, kind)?)
+                })
+            }
+            Err(err) if is_absent(&err) => Ok(Recording::Absent),
+            Err(err) => Err(Error::Worktree(err)),
+        }
+    }
+
+    /// Fail with [`Error::ChangedMeanwhile`] if what the checkout removes, writes or replaces,
+    /// or a parent of it, is no longer what it was.
+    fn check(&self, workdir: &Path, plan: &Plan) -> Result<(), Error> {
+        let changed = |path: &BStr| Error::ChangedMeanwhile {
+            path: path.to_owned(),
+        };
+        let paths = plan
+            .removals
+            .iter()
+            .map(|removal| removal.path.as_bstr())
+            .chain(plan.writes.iter().flat_map(|write| {
+                std::iter::once(write.path.as_bstr())
+                    .chain(write.clear.as_ref().map(|clear| clear.as_bstr()))
+            }));
+        let mut checked = HashSet::new();
+        for path in paths {
+            for (path, _) in path_and_parents(path) {
+                if !checked.insert(path) {
+                    continue;
+                }
+                let before = self.0.get(path).ok_or_else(|| changed(path))?;
+                if Recorded::find(workdir, path)? != *before {
+                    return Err(changed(path));
+                }
+            }
+        }
+        for listing in &plan.replacements {
+            let path = listing.path.as_bstr();
+            let now = match list_directory(workdir, path) {
+                Ok(now) => now,
+                Err(Error::Worktree(_)) => return Err(changed(path)),
+                Err(err) => return Err(err),
+            };
+            let key = |items: &[Listed]| {
+                let mut key: Vec<(BString, ListedKind, Option<Stat>)> = items
+                    .iter()
+                    .map(|item| (item.path.clone(), item.kind, item.stat))
+                    .collect();
+                key.sort_by(|a, b| a.0.cmp(&b.0));
+                key
+            };
+            if key(&now.items) != key(&listing.items) {
+                return Err(changed(path));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Whether `name` may be the directory of a repository: `.git` in any ASCII case, and off Unix
@@ -2650,6 +2934,7 @@ fn list_into(workdir: &Path, dir: &BStr, items: &mut Vec<Listed>) -> Result<(), 
         items.push(Listed {
             path: path.clone(),
             kind,
+            stat: file_stat(workdir, path.as_bstr(), kind)?,
         });
         if kind == ListedKind::Directory {
             list_into(workdir, path.as_bstr(), items)?;
@@ -3015,7 +3300,8 @@ mod tests {
                 mode,
                 clear: None,
             };
-            let err = write_file(&workdir, &write, b"inside\n", how).expect_err(path);
+            let err =
+                write_file(&workdir, &write, Content::Bytes(b"inside\n"), how).expect_err(path);
             assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory, "{path}");
         }
         let gitlink = Write {

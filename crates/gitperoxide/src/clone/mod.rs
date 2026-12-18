@@ -189,6 +189,7 @@ pub fn prepare(url: &BStr, directory: impl Into<PathBuf>) -> Prepare {
         configure_client: None,
         options: gix::open::Options::default(),
         skip_hooks: false,
+        run_filters: false,
     }
 }
 
@@ -200,6 +201,7 @@ pub struct Prepare {
     configure_client: Option<Box<ConfigureClientFn>>,
     options: gix::open::Options,
     skip_hooks: bool,
+    run_filters: bool,
 }
 
 impl Prepare {
@@ -248,6 +250,15 @@ impl Prepare {
         self
     }
 
+    /// Run the filter drivers of the configuration in the checkout, as
+    /// [`checkout::Prepare::run_filters()`] describes, instead of failing if one applies. A
+    /// failure of a required driver leaves the repository with [`Error::Checkout`]; the checkout
+    /// can be done again with [`checkout::tree()`] in [`checkout::Mode::Force`].
+    pub fn run_filters(mut self, run: bool) -> Self {
+        self.run_filters = run;
+        self
+    }
+
     /// Clone.
     ///
     /// `should_interrupt` is checked until the first file is checked out. After that, the clone
@@ -283,6 +294,7 @@ impl Prepare {
             configure_client,
             options,
             skip_hooks,
+            run_filters,
         } = self;
         let url = url.as_bstr();
 
@@ -405,7 +417,14 @@ impl Prepare {
             Head::Unborn(_) => None,
         };
         let checkout = commit
-            .map(|commit| checkout::fresh(&repository, commit, progress, should_interrupt))
+            .map(|commit| {
+                let ref_name = match &head {
+                    Head::Branch(branch) => branch.as_ref(),
+                    _ => "HEAD".try_into().expect("a valid name"),
+                };
+                let filters = (run_filters, ref_name);
+                checkout::fresh(&repository, commit, filters, progress, should_interrupt)
+            })
             .transpose();
         destination.check()?;
         let checkout = checkout.map_err(|source| match source {

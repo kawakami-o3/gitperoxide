@@ -382,12 +382,13 @@ mod convert;
 mod decision;
 mod engine;
 mod error;
+mod filter;
 mod switch;
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-pub use error::{Error, LocalChange, LocalChangeKind, Operation, PathError};
+pub use error::{Error, FilterError, LocalChange, LocalChangeKind, Operation, PathError};
 
 /// How to treat local changes. Without local changes, both modes give the same result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,6 +422,10 @@ pub struct Outcome {
     /// index no longer tracks them. A submodule's directory in a directory that the target tree
     /// replaces by a file is listed too, and then removed with that directory, as git does.
     pub not_removed: Vec<PathError>,
+    /// The files to which a filter driver that is not required applies, and whose driver failed
+    /// ([`Prepare::run_filters()`]). They were written without its conversion, as git writes
+    /// them; the error of each wraps a [`FilterError`].
+    pub unfiltered: Vec<PathError>,
 }
 
 /// Prepare checking out `tree_ish` into the worktree of `repo`.
@@ -431,6 +436,7 @@ pub fn tree(repo: &gix::Repository, tree_ish: impl Into<gix::ObjectId>, mode: Mo
         repo,
         target: Target::Tree(tree_ish.into()),
         mode,
+        run_filters: false,
     }
 }
 
@@ -449,6 +455,7 @@ pub fn switch<'repo>(
         repo,
         target: Target::Branch(branch.to_owned()),
         mode,
+        run_filters: false,
     }
 }
 
@@ -462,6 +469,7 @@ pub fn detach(repo: &gix::Repository, commit: impl Into<gix::ObjectId>, mode: Mo
         repo,
         target: Target::Detach(commit.into()),
         mode,
+        run_filters: false,
     }
 }
 
@@ -470,6 +478,7 @@ pub struct Prepare<'repo> {
     repo: &'repo gix::Repository,
     target: Target,
     mode: Mode,
+    run_filters: bool,
 }
 
 /// What a [`Prepare`] checks out.
@@ -480,6 +489,14 @@ enum Target {
 }
 
 impl Prepare<'_> {
+    /// Run the filter drivers that the configuration defines (`filter.<driver>.*`) for the files
+    /// they apply to, as git runs them, instead of failing with [`Error::Unsupported`]. See the
+    /// [module documentation](self#filter-drivers) for what this allows and what it does not.
+    pub fn run_filters(mut self, run: bool) -> Self {
+        self.run_filters = run;
+        self
+    }
+
     /// Check out the tree into the index and the worktree, and for [`switch()`] and [`detach()`]
     /// update `HEAD`.
     ///
@@ -490,19 +507,29 @@ impl Prepare<'_> {
         progress: &mut dyn gix::DynNestedProgress,
         should_interrupt: &AtomicBool,
     ) -> Result<Outcome, Error> {
-        let Prepare { repo, target, mode } = self;
+        let Prepare {
+            repo,
+            target,
+            mode,
+            run_filters,
+        } = self;
         crate::git_config::check_ref_storage(repo.config_snapshot().plumbing())
             .map_err(Error::Unsupported)?;
         match target {
             Target::Tree(tree_ish) => {
                 let workdir = repo.workdir().ok_or(Error::NoWorktree)?.to_owned();
                 let target_tree = peel_to_tree(repo, tree_ish)?;
+                // As `git read-tree -u`, which sends a process only the blob.
+                let filters = engine::Filters {
+                    run: run_filters,
+                    metadata: Default::default(),
+                };
                 run_engine(
                     repo,
                     &workdir,
                     Start::Head,
                     target_tree,
-                    mode,
+                    (mode, filters),
                     progress,
                     should_interrupt,
                 )
@@ -510,14 +537,14 @@ impl Prepare<'_> {
             Target::Branch(branch) => switch::run(
                 repo,
                 switch::Goal::Branch(branch),
-                mode,
+                (mode, run_filters),
                 progress,
                 should_interrupt,
             ),
             Target::Detach(commit) => switch::run(
                 repo,
                 switch::Goal::Detach(commit),
-                mode,
+                (mode, run_filters),
                 progress,
                 should_interrupt,
             ),
@@ -527,19 +554,30 @@ impl Prepare<'_> {
 
 /// Check out the tree of `commit` into the new repository `repo`, which has no index. Files that
 /// are there are not overwritten. `submodule.recurse` is not read, as git's clone does not.
+///
+/// With `run_filters`, filter drivers run, and a filter process gets `ref_name` (the branch
+/// `HEAD` refers to, or `HEAD` if it is detached) and the commit, as `git clone` sends them.
 pub(crate) fn fresh(
     repo: &gix::Repository,
     commit: gix::ObjectId,
+    (run_filters, ref_name): (bool, &gix::refs::FullNameRef),
     progress: &mut dyn gix::DynNestedProgress,
     should_interrupt: &AtomicBool,
 ) -> Result<Outcome, Error> {
     let workdir = repo.workdir().ok_or(Error::NoWorktree)?.to_owned();
+    let filters = engine::Filters {
+        run: run_filters,
+        metadata: filter::Metadata {
+            ref_name: Some(ref_name.as_bstr().to_owned()),
+            treeish: Some(commit),
+        },
+    };
     run_engine(
         repo,
         &workdir,
         Start::Nothing,
         peel_to_tree(repo, commit)?,
-        Mode::Safe,
+        (Mode::Safe, filters),
         progress,
         should_interrupt,
     )
@@ -560,7 +598,7 @@ fn run_engine(
     workdir: &Path,
     start: Start,
     target_tree: gix::ObjectId,
-    mode: Mode,
+    (mode, filters): (Mode, engine::Filters),
     progress: &mut dyn gix::DynNestedProgress,
     should_interrupt: &AtomicBool,
 ) -> Result<Outcome, Error> {
@@ -613,6 +651,7 @@ fn run_engine(
             },
             target: target.into(),
             is_clone,
+            filters,
         },
         progress,
         should_interrupt,
