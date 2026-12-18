@@ -43,10 +43,13 @@
 //!   Where the repository has submodules and `submodule.recurse` is set, open it with
 //!   `submodule.recurse=false` as an override first.
 //! - If it is [`checkout::Error::Unsupported`], that fails in
-//!   the same way. This includes every repository that uses Git LFS, where LFS is configured, as
-//!   its filter is a program. Opened with options that do not read the configuration of the user
-//!   and the system, the files are written as LFS pointers. Other settings from there, such as
-//!   `core.autocrlf`, do not apply then either.
+//!   the same way. Without [`Prepare::run_filters()`], this includes every repository that uses
+//!   Git LFS, where LFS is configured, as its filter is a program. Opened with options that do not
+//!   read the configuration of the user and the system, the files are written as LFS pointers.
+//!   Other settings from there, such as `core.autocrlf`, do not apply then either.
+//! - If it is [`checkout::Error::Filter`], a required filter driver failed, such as `git-lfs`
+//!   where its server cannot be reached, and nothing was written. Check out again as above with
+//!   [`checkout::Prepare::run_filters()`] once the driver can work.
 //!
 //! # Settings
 //!

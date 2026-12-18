@@ -127,12 +127,62 @@
 //! environment. A repository opened with isolated options skips it, as it skips the system
 //! configuration; git honours `GIT_ATTR_NOSYSTEM` too. gitperoxide does not run git to find it.
 //!
-//! No filter driver is ever run, and the checkout runs no other program: gix-status and the
-//! pipeline that writes files run on a copy of the repository without `filter` sections in its
-//! configuration. Files to which a filter driver of the configuration applies are refused
-//! instead (see below). On Windows, gix itself may run `git --exec-path` to find where the
+//! No filter driver runs unless the caller allows it with [`Prepare::run_filters()`] (see
+//! [Filter drivers](#filter-drivers)), and the checkout runs no other program: gix-status and
+//! the pipeline that writes files run on a copy of the repository without `filter` sections in
+//! its configuration. Files to which a filter driver of the configuration applies are refused
+//! otherwise (see below). On Windows, gix itself may run `git --exec-path` to find where the
 //! system configuration and attribute files of Git for Windows are, when the options it was
 //! opened with let it read them and it does not find them otherwise.
+//!
+//! # Filter drivers
+//!
+//! With [`Prepare::run_filters()`], the filter drivers of the configuration (`filter.<name>.*`,
+//! read as the other settings are) run for the files whose `filter` attribute names them
+//! exactly, as git runs them: `filter.<name>.process` once for the checkout, speaking the
+//! long-running filter protocol with delayed output, or `smudge` and `clean` once per file. A
+//! command runs through the shell where it needs one, in the root of the worktree, with `%f`
+//! replaced by the quoted path, and with the variables of the repository that git sets for it;
+//! variables such as `GIT_DIR` that the caller's environment has for another repository are not
+//! passed on. A `process` gets `ref` and `treeish` as git sends them: the branch and the commit
+//! for [`switch()`], the commit for [`detach()`], neither for [`tree()`].
+//!
+//! Unlike git, which converts each file as it writes it, every driver runs before the first
+//! change, into temporary files in the git directory that are removed afterwards. So a failure
+//! changes nothing, and an interrupted checkout stops the drivers that run and changes nothing.
+//! Once the drivers ran, which takes as long as their downloads, each path that the checkout
+//! removes, writes or replaces, and its parents, is compared with what `lstat` found before the
+//! worktree was compared with the index; if one changed meanwhile, the checkout stops with
+//! [`Error::ChangedMeanwhile`], changing nothing.
+//!
+//! A driver that `filter.<name>.required` marks as required fails the checkout with
+//! [`Error::Filter`] where it cannot start, exits with another status than 0, answers `error`
+//! or `abort`, breaks the protocol, does not return a delayed file, or has no command for the
+//! conversion. The error names the path and the driver, never the command, which may hold
+//! secrets. A driver that is not required leaves the file unconverted (with the line endings
+//! and `ident` applied), as git writes it, and the file is reported in
+//! [`Outcome::unfiltered`]; git does not tell about files after an `abort`, or that a process
+//! did not return. A file to which no command of a driver that is not required applies is
+//! written unconverted without a report, as with git.
+//!
+//! Local changes of the files a driver converts are found as git finds them, with `clean`:
+//! gix-status runs no driver, so where it finds such a file changed, or as its blob, the file is
+//! cleaned and compared with the blob. `clean` runs only where the result changes what the
+//! checkout does: with [`Mode::Safe`] for a file whose index entry is the one of `HEAD` and that
+//! the target tree changes or removes, with [`Mode::Force`] for one marked assume-unchanged that
+//! the target tree changes. `git switch` also cleans the files it keeps and stops if a required
+//! `clean` fails for one of them; gitperoxide does not. A file whose executable bit or size
+//! changed is changed without running `clean`, as with git. With [`Mode::Force`], a touched file
+//! that a driver converts is written again, as git writes it; a file that was not touched is
+//! kept, as with git, even if it holds a Git LFS pointer.
+//!
+//! Git LFS works this way where its driver is in the configuration the repository is opened
+//! with, such as `filter.lfs.process = git-lfs filter-process` and `filter.lfs.required =
+//! true`, which `git lfs install` writes to the global configuration; isolated options do not
+//! read that. `git-lfs` reads `.lfsconfig` while it converts, and git writes that file before
+//! the files after it, so a checkout that changes what `git-lfs` reads from it is refused (see
+//! below). Pushes refuse the `pre-push` hook that Git LFS installs: run `git lfs push` before a
+//! push with [`push::Prepare::skip_hooks()`](crate::push::Prepare::skip_hooks).
 //!
 //! # Submodules
 //!
@@ -245,9 +295,15 @@
 //!   work in it, and gix reads only part of its configuration. The trust is the one gix gave the
 //!   repository when it was opened, so a caller that opens a repository with full trust whatever
 //!   its owner gets no such refusal
-//! - a file to write, or with [`Mode::Force`] a touched file to keep, to which a filter driver
-//!   applies: a `filter` attribute naming a driver that the configuration defines
-//!   (`filter.<name>.*`, in any of its files), whatever gix trusts of it
+//! - without [`Prepare::run_filters()`], a file to write, or with [`Mode::Force`] a touched file
+//!   to keep, to which a filter driver applies: a `filter` attribute naming a driver that the
+//!   configuration defines (`filter.<name>.*`, in any of its files), whatever gix trusts of it
+//! - with it, a `filter.<name>.process`, `smudge` or `clean` without a value, or a
+//!   `filter.<name>.required` that is not a boolean git reads as a word or a decimal number, for
+//!   a driver that runs
+//! - while the driver `lfs` converts files, a checkout that writes or removes `.lfsconfig` so
+//!   that `git-lfs` reads other settings from it (line endings aside), a symbolic link as
+//!   `.lfsconfig`, and a `.lfsconfig` in another case in the target tree
 //! - such a file with a `working-tree-encoding` attribute in any state but unspecified, an
 //!   `ident` attribute with a value (which git does not apply and gix does), or an `ident`
 //!   attribute where its blob has `$Id:` in it (git replaces expanded forms that gix leaves)

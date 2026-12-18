@@ -176,6 +176,16 @@ fn paths(errors: &[checkout::PathError]) -> Vec<String> {
 /// to succeed with the same log, snapshot and file contents. gitperoxide reports `unfiltered`;
 /// git's standard error is not compared. Return the log.
 fn compare(how: How, setup: impl Fn(Format) -> Repo, unfiltered: &[&str]) -> String {
+    compare_logs(how, setup, unfiltered, |_| true)
+}
+
+/// [`compare`], with only the lines of git's log that `expected` accepts.
+fn compare_logs(
+    how: How,
+    setup: impl Fn(Format) -> Repo,
+    unfiltered: &[&str],
+    expected: impl Fn(&str) -> bool,
+) -> String {
     let mut logs = Vec::new();
     for format in Format::ALL {
         let git_repo = setup(format);
@@ -185,7 +195,12 @@ fn compare(how: How, setup: impl Fn(Format) -> Repo, unfiltered: &[&str]) -> Str
             "{format:?} {how:?}: git failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let git_log = git_repo.log();
+        let git_log: String = git_repo
+            .log()
+            .lines()
+            .filter(|line| expected(line))
+            .map(|line| format!("{line}\n"))
+            .collect();
 
         let repo = setup(format);
         let before = repo.git_dir_names();
@@ -551,7 +566,8 @@ fn failures_of_required_drivers_change_nothing() {
                     let message = format!("{err} {:?}", std::error::Error::source(err));
                     assert!(!message.contains("secret-token"), "{message}");
                     matches!(err, checkout::Error::Filter { path, driver, .. }
-                        if driver == "x" && (path == "two.bin" || driver_runs_nothing(path.as_ref())))
+                        if driver == "x"
+                            && (path == "two.bin" || driver_runs_nothing(path.as_ref())))
                 });
             }
         }
@@ -631,7 +647,10 @@ fn changes_made_while_drivers_run_stop_the_checkout() {
         let index = std::fs::read(repo.path.join(".git/index")).expect("index");
         let result = with_gitperoxide(&repo, How::Switch);
         assert!(
-            matches!(&result, Err(checkout::Error::ChangedMeanwhile { path, .. }) if path == touched),
+            matches!(
+                &result,
+                Err(checkout::Error::ChangedMeanwhile { path, .. }) if path == touched
+            ),
             "{touched}: {result:?}"
         );
         assert_eq!(
@@ -720,4 +739,490 @@ fn touched_files_are_converted_again_with_force() {
         },
         &[],
     );
+}
+
+const BOTH: [(&str, &str); 2] = [
+    ("filter.x.smudge", "{driver} single smudge --log {log} %f"),
+    ("filter.x.clean", "{driver} single clean --log {log} %f"),
+];
+const PROCESS: [(&str, &str); 1] = [("filter.x.process", "{driver} process --log {log}")];
+
+/// Right after a checkout that ran the driver, as after a clone, the files differ from their
+/// blobs until `clean` converts them; another checkout finds them unchanged, as git does. git
+/// also cleans `two.bin`, which the target keeps, where its metadata does not show it unchanged;
+/// gitperoxide runs no driver whose result changes nothing.
+#[test]
+fn converted_files_are_unchanged_once_cleaned() {
+    let head = target(&[(File, "one.bin", "one\n"), (File, "two.bin", "two\n")]);
+    let changed = target(&[
+        (File, "one.bin", "one changed\n"),
+        (File, "two.bin", "two\n"),
+    ]);
+    for config in [&BOTH[..], &PROCESS] {
+        for how in [How::Tree(checkout::Mode::Safe), How::Switch, How::Detach] {
+            for wait in [false, true] {
+                compare_logs(
+                    how,
+                    |format| {
+                        let repo = Repo::new(format, config, &head, &changed);
+                        if wait {
+                            // No longer racy: the metadata shows the files unchanged.
+                            std::thread::sleep(Duration::from_millis(1100));
+                        }
+                        repo
+                    },
+                    &[],
+                    |line| !(line.starts_with("clean") && line.contains("two.bin")),
+                );
+            }
+        }
+    }
+}
+
+/// A converted file that was changed is a local change, as with git: in its content, at the
+/// same size or not, or only in its executable bit. A file whose size is not what the index
+/// records is changed without running `clean`, even where `clean` would make the blob of it.
+#[test]
+fn changed_converted_files_are_local_changes() {
+    let head = target(&[(File, "one.bin", "one\n")]);
+    let changed = target(&[(File, "one.bin", "one changed\n")]);
+    type Change = Box<dyn Fn(&Repo)>;
+    let mut changes: Vec<(&str, Change)> = vec![
+        (
+            "same size",
+            Box::new(|repo: &Repo| repo.write("one.bin", "smudged\nOne\n")),
+        ),
+        (
+            "other size",
+            Box::new(|repo: &Repo| repo.write("one.bin", "smudged\nother\n")),
+        ),
+        (
+            "cleaned the same",
+            Box::new(|repo: &Repo| repo.write("one.bin", "one\n")),
+        ),
+    ];
+    if cfg!(unix) {
+        changes.push((
+            "executable",
+            Box::new(|repo: &Repo| {
+                let out = std::process::Command::new("chmod")
+                    .arg("+x")
+                    .arg(repo.path.join("one.bin"))
+                    .output()
+                    .expect("chmod");
+                assert!(out.status.success());
+            }),
+        ));
+    }
+    for config in [&BOTH[..], &PROCESS] {
+        for (what, change) in &changes {
+            for how in [How::Tree(checkout::Mode::Safe), How::Switch] {
+                let git_repo = Repo::new(Format::Sha1, config, &head, &changed);
+                change(&git_repo);
+                let out = with_git(&git_repo, how);
+                let repo = Repo::new(Format::Sha1, config, &head, &changed);
+                change(&repo);
+                let result = with_gitperoxide(&repo, how);
+                assert!(!out.status.success(), "{what} {how:?}: git succeeded");
+                assert!(
+                    matches!(result, Err(checkout::Error::LocalChanges(_))),
+                    "{what} {how:?}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A required `clean` that fails stops the checkout where its result counts, and only there:
+/// `git switch` also stops for a file it keeps.
+#[test]
+fn failures_of_required_clean_stop_only_where_they_count() {
+    let head = target(&[(File, "one.bin", "one\n")]);
+    for (target_files, stops) in [
+        (&[(File, "one.bin", "one changed\n")][..], true),
+        (&[(File, "one.bin", "one\n")][..], false),
+    ] {
+        for config in [
+            &[
+                ("filter.x.smudge", "{driver} single smudge"),
+                ("filter.x.clean", "{driver} single clean --fail '*'"),
+                ("filter.x.required", "true"),
+            ][..],
+            &[
+                ("filter.x.process", "{driver} process --caps smudge"),
+                ("filter.x.required", "true"),
+            ],
+        ] {
+            let repo = Repo::new(Format::Sha1, config, &head, &target(target_files));
+            if stops {
+                refused(
+                    &repo,
+                    How::Switch,
+                    |err| matches!(err, checkout::Error::Filter { path, .. } if path == "one.bin"),
+                );
+            } else {
+                with_gitperoxide(&repo, How::Switch).expect("the file is kept");
+                assert_eq!(repo.read("one.bin"), "smudged\none\n");
+            }
+        }
+    }
+}
+
+/// Without `run_filters`, no driver starts, and the checkout is refused as before.
+#[test]
+fn drivers_do_not_start_unless_allowed() {
+    let repo = Repo::new(
+        Format::Sha1,
+        &[("filter.x.process", "{driver} process --log {log}")],
+        HEAD,
+        &target(&[(File, "one.bin", "one\n")]),
+    );
+    let opened = gix::open_opts(&repo.path, gix::open::Options::isolated()).expect("open");
+    let result = prepare(&opened, &repo.target_commit, How::Switch)
+        .execute(&mut gix::progress::Discard, &AtomicBool::new(false));
+    assert!(
+        matches!(result, Err(checkout::Error::Unsupported(_))),
+        "{result:?}"
+    );
+    assert_eq!(repo.log(), "");
+}
+
+/// A checkout that changes what `git-lfs` reads from `.lfsconfig` is refused while the driver
+/// `lfs` converts files: git writes `.lfsconfig` before the files after it, gitperoxide converts
+/// them all first.
+#[test]
+fn changes_to_lfsconfig_are_refused_while_lfs_converts() {
+    let attributes = "*.bin filter=lfs\n";
+    let entries = |config: Option<&'static str>, bin: &'static str| {
+        let mut entries = vec![(File, ".gitattributes", attributes), (File, "one.bin", bin)];
+        entries.extend(config.map(|config| (File, ".lfsconfig", config)));
+        entries
+    };
+    let lfs = [("filter.lfs.process", "{driver} process")];
+    let refused_with = |why: &str| {
+        let why = why.to_owned();
+        move |err: &checkout::Error| unsupported_for(err, &why)
+    };
+    for (what, head, target, refuse) in [
+        (
+            "added",
+            entries(None, "1\n"),
+            entries(Some("[lfs]\n\turl = a\n"), "2\n"),
+            true,
+        ),
+        (
+            "changed",
+            entries(Some("[lfs]\n\turl = a\n"), "1\n"),
+            entries(Some("[lfs]\n\turl = b\n"), "2\n"),
+            true,
+        ),
+        (
+            "line endings only",
+            entries(Some("[lfs]\n\turl = a\n"), "1\n"),
+            entries(Some("[lfs]\r\n\turl = a\r\n"), "2\n"),
+            false,
+        ),
+        (
+            "removed",
+            entries(Some("[lfs]\n\turl = a\n"), "1\n"),
+            entries(None, "2\n"),
+            false,
+        ),
+        (
+            "kept",
+            entries(Some("[lfs]\n\turl = a\n"), "1\n"),
+            entries(Some("[lfs]\n\turl = a\n"), "2\n"),
+            false,
+        ),
+    ] {
+        let repo = Repo::new(Format::Sha1, &lfs, &head, &target);
+        if refuse {
+            refused(&repo, How::Switch, refused_with("a change to '.lfsconfig'"));
+        } else {
+            with_gitperoxide(&repo, How::Switch).unwrap_or_else(|err| panic!("{what}: {err:?}"));
+        }
+    }
+
+    // A local change that the checkout keeps is read alike by git and gitperoxide; one that it
+    // overwrites is a local change.
+    let repo = Repo::new(
+        Format::Sha1,
+        &lfs,
+        &entries(Some("[lfs]\n\turl = a\n"), "1\n"),
+        &entries(Some("[lfs]\n\turl = a\n"), "2\n"),
+    );
+    repo.write(".lfsconfig", "[lfs]\n\turl = local\n");
+    with_gitperoxide(&repo, How::Switch).expect("kept with its local change");
+
+    // Another case, which `git-lfs` reads on a filesystem that ignores case.
+    let mut target = entries(None, "2\n");
+    target.push((File, ".LFSCONFIG", "[lfs]\n\turl = a\n"));
+    let repo = Repo::new(Format::Sha1, &lfs, &entries(None, "1\n"), &target);
+    refused(&repo, How::Switch, refused_with("another case"));
+
+    // Not for other drivers.
+    let repo = Repo::new(
+        Format::Sha1,
+        &[
+            ("filter.lfs.process", "{driver} process"),
+            ("filter.x.process", "{driver} process"),
+        ],
+        &[
+            (File, ".gitattributes", "*.bin filter=x\n"),
+            (File, "one.bin", "1\n"),
+        ],
+        &[
+            (File, ".gitattributes", "*.bin filter=x\n"),
+            (File, "one.bin", "2\n"),
+            (File, ".lfsconfig", "[lfs]\n\turl = a\n"),
+        ],
+    );
+    with_gitperoxide(&repo, How::Switch).expect("no file of the driver 'lfs'");
+}
+
+/// Whether `err` is [`checkout::Error::Unsupported`] with `why` in its message.
+fn unsupported_for(err: &checkout::Error, why: &str) -> bool {
+    matches!(err, checkout::Error::Unsupported(message) if message.contains(why))
+}
+
+#[cfg(unix)]
+#[test]
+fn symbolic_links_as_lfsconfig_are_refused_while_lfs_converts() {
+    let repo = Repo::new(
+        Format::Sha1,
+        &[("filter.lfs.process", "{driver} process")],
+        &[
+            (File, ".gitattributes", "*.bin filter=lfs\n"),
+            (File, "one.bin", "1\n"),
+        ],
+        &[
+            (File, ".gitattributes", "*.bin filter=lfs\n"),
+            (File, "one.bin", "2\n"),
+            (EntryKind::Symlink, ".lfsconfig", "elsewhere"),
+        ],
+    );
+    refused(&repo, How::Switch, |err| {
+        matches!(
+            err,
+            checkout::Error::Unsupported(message) if message.contains("symbolic link")
+        )
+    });
+}
+
+/// A server with `srv.git`, whose `main` has `.bin` files that the driver `x` converts.
+struct Served {
+    dir: tempfile::TempDir,
+    server: gitperoxide_testsuite::server::Server,
+}
+
+impl Served {
+    fn new(format: Format) -> Served {
+        let dir = tempfile::tempdir().expect("create temporary directory");
+        let srv = dir.path().join("root/srv.git");
+        git::init(&srv, format, true);
+        let tree = git::tree(&srv, &target(FILES));
+        let commit = git::commit_tree(&srv, &tree, &[], "main");
+        git::run(&srv, &["update-ref", "refs/heads/main", &commit]);
+        let server = gitperoxide_testsuite::server::Server::start(&dir.path().join("root"));
+        Served { dir, server }
+    }
+
+    fn url(&self) -> String {
+        self.server.url("srv.git")
+    }
+
+    /// The driver as a setting of the user, logging to `log`.
+    fn driver(&self, log: &str, options: &str) -> (String, String) {
+        let log = git::shell_path(&self.dir.path().join(log));
+        (
+            "filter.x.process".to_owned(),
+            format!("{} process {options} --log '{log}'", program()),
+        )
+    }
+
+    fn log(&self, log: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(log)).unwrap_or_default()
+    }
+}
+
+#[test]
+fn clones_run_drivers_as_git_does() {
+    use gitperoxide_testsuite::clone::{clone, git_clone};
+
+    for format in Format::ALL {
+        for options in ["", "--delay"] {
+            let served = Served::new(format);
+            let (key, value) = served.driver("git-log", options);
+            let out = git_clone(served.dir.path(), &[(&key, &value)], &served.url(), "git");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+
+            let (key, value) = served.driver("own-log", options);
+            let directory = served.dir.path().join("own");
+            let outcome = clone(&served.url(), &directory, &[(&key, &value)], |prepare| {
+                prepare.run_filters(true)
+            })
+            .expect("clone");
+            assert!(
+                outcome
+                    .checkout
+                    .is_some_and(|checkout| checkout.unfiltered.is_empty())
+            );
+            let log = served.log("own-log");
+            assert!(log.contains("ref=refs/heads/main treeish="), "{log}");
+            assert_eq!(log, served.log("git-log"), "{format:?} {options}");
+            // So that `git status` compares racy files as the user's git does.
+            for clone in [&directory, &served.dir.path().join("git")] {
+                let driver = format!("{} process", program());
+                git::run(clone, &["config", "filter.x.process", &driver]);
+            }
+            assert_eq!(
+                Snapshot::take(&directory),
+                Snapshot::take(&served.dir.path().join("git")),
+                "{format:?} {options}"
+            );
+        }
+    }
+}
+
+/// A required driver that fails leaves a clone without files, which a checkout in Force makes
+/// once the driver works.
+#[test]
+fn clones_whose_driver_fails_can_be_checked_out_again() {
+    use gitperoxide::clone::Error;
+    use gitperoxide_testsuite::clone::{clone, options};
+
+    let served = Served::new(Format::Sha1);
+    let (key, value) = served.driver("log", "--fail dir/two.bin");
+    let directory = served.dir.path().join("own");
+    let settings = [
+        (key.as_str(), value.as_str()),
+        ("filter.x.required", "true"),
+    ];
+    let err = clone(&served.url(), &directory, &settings, |prepare| {
+        prepare.run_filters(true)
+    })
+    .expect_err("the driver fails");
+    assert!(
+        matches!(
+            &err,
+            Error::Checkout {
+                source: checkout::Error::Filter { path, .. },
+                ..
+            } if path == "dir/two.bin"
+        ),
+        "{err:?}"
+    );
+    let files: Vec<_> = std::fs::read_dir(&directory)
+        .expect("the clone is left")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(files, [".git"]);
+
+    let (key, value) = served.driver("log", "");
+    let settings = [
+        (key.as_str(), value.as_str()),
+        ("filter.x.required", "true"),
+    ];
+    let repo = gix::open_opts(&directory, options(&settings)).expect("open");
+    let head = repo.head_id().expect("HEAD").detach();
+    checkout::tree(&repo, head, checkout::Mode::Force)
+        .run_filters(true)
+        .execute(&mut gix::progress::Discard, &AtomicBool::new(false))
+        .expect("checkout");
+    assert_eq!(
+        std::fs::read_to_string(directory.join("dir/two.bin")).expect("read"),
+        "smudged\ntwo\n"
+    );
+}
+
+/// With the real `git-lfs`, where it is installed: a pointer whose object is in
+/// `.git/lfs/objects` becomes the object, as with git. No server is reached: `lfs.url` is a
+/// closed port, and `git-lfs` runs without the user's configuration.
+#[test]
+fn git_lfs_converts_pointers_to_the_objects_it_has() {
+    let installed = std::process::Command::new("git-lfs")
+        .arg("version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !installed {
+        eprintln!("skipped: git-lfs is not installed");
+        return;
+    }
+    let home = tempfile::tempdir().expect("create temporary directory");
+    let global = home.path().join("config");
+    std::fs::write(&global, "").expect("write the configuration");
+    let content = "large content\n";
+    let file = home.path().join("large");
+    std::fs::write(&file, content).expect("write");
+    let isolated = format!(
+        "env HOME='{home}' XDG_CONFIG_HOME='{home}' GIT_CONFIG_NOSYSTEM=1 \
+         GIT_CONFIG_GLOBAL='{global}' GIT_TERMINAL_PROMPT=0 git-lfs",
+        home = git::shell_path(home.path()),
+        global = git::shell_path(&global),
+    );
+    let mut pointer = std::process::Command::new("git-lfs");
+    git::isolate(&mut pointer);
+    let out = pointer
+        .env("HOME", home.path())
+        .arg("pointer")
+        .arg(format!("--file={}", file.display()))
+        .output()
+        .expect("run git-lfs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pointer = String::from_utf8(out.stdout).expect("UTF-8");
+    let oid = pointer
+        .lines()
+        .find_map(|line| line.strip_prefix("oid sha256:"))
+        .expect("an oid")
+        .to_owned();
+
+    let attributes = "*.bin filter=lfs diff=lfs merge=lfs -text\n";
+    let driver = format!("{isolated} filter-process");
+    let config = [
+        ("filter.lfs.process", driver.as_str()),
+        ("filter.lfs.required", "true"),
+        ("lfs.url", "http://127.0.0.1:9/"),
+    ];
+    let head = [(File, ".gitattributes", attributes)];
+    let target = [
+        (File, ".gitattributes", attributes),
+        (File, "large.bin", pointer.as_str()),
+    ];
+    let setup = || {
+        let repo = Repo::new(Format::Sha1, &config, &head, &target);
+        let objects = repo
+            .path
+            .join(".git/lfs/objects")
+            .join(&oid[..2])
+            .join(&oid[2..4]);
+        std::fs::create_dir_all(&objects).expect("create the object directory");
+        std::fs::write(objects.join(&oid), content).expect("write the object");
+        repo
+    };
+    for how in [How::Switch, How::Tree(checkout::Mode::Safe)] {
+        let git_repo = setup();
+        let out = with_git(&git_repo, how);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let repo = setup();
+        let outcome = with_gitperoxide(&repo, how).expect("checkout");
+        assert!(outcome.unfiltered.is_empty());
+        assert_eq!(repo.read("large.bin"), content);
+        assert_eq!(
+            Snapshot::take(&repo.path),
+            Snapshot::take(&git_repo.path),
+            "{how:?}"
+        );
+    }
 }

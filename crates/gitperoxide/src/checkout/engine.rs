@@ -134,7 +134,33 @@ pub(crate) fn update(
         None
     };
     let quiet = convert::without_drivers(repo)?;
-    let status = worktree_status(&quiet, &index, fs.symlink, &drivers, should_interrupt)?;
+    let mut status = worktree_status(&quiet, &index, fs.symlink, &drivers, should_interrupt)?;
+    // Created once the first driver runs, and shared by `clean` and `smudge`, so that a
+    // `process` starts once, as with git.
+    let mut runner: Option<filter::Runner<'_>> = None;
+    let mut read_drivers: HashMap<BString, Driver> = HashMap::new();
+    if run_drivers {
+        let compared = Compared {
+            repo,
+            quiet: &quiet,
+            workdir,
+            index: &index,
+            head,
+            target: &target,
+            mode,
+            drivers: &drivers,
+        };
+        let launch = Launcher {
+            metadata: &filters.metadata,
+            should_interrupt,
+        };
+        compare_cleaned(
+            compared,
+            &mut status,
+            (&mut runner, launch),
+            &mut read_drivers,
+        )?;
+    }
     let mut plan = Plan::new(
         &Paths::new(head, &index, &target),
         mode,
@@ -154,6 +180,9 @@ pub(crate) fn update(
         filtered,
         rewritten,
     } = check_conversions(&quiet, workdir, &plan, fs.symlink, &drivers, run_drivers)?;
+    if filtered.values().any(|driver| driver == "lfs") {
+        check_lfs_config(repo, workdir, &plan, [&index, head, &target], is_clone)?;
+    }
     // With Force, touched files that a driver converts are written again, as git writes them.
     if !rewritten.is_empty() {
         plan.writes
@@ -169,14 +198,8 @@ pub(crate) fn update(
     if changes_attributes(&plan, &index) {
         smudge_kept_entries(&mut plan, &status, &index);
     }
-    let mut read_drivers: HashMap<BString, Driver> = HashMap::new();
-    {
-        let config = repo.config_snapshot();
-        for name in filtered.values() {
-            if !read_drivers.contains_key(name) {
-                read_drivers.insert(name.clone(), Driver::read(&config, name.as_bstr())?);
-            }
-        }
+    for name in filtered.values() {
+        read_driver(repo, &mut read_drivers, name.as_bstr())?;
     }
 
     let mut outcome = Outcome::default();
@@ -210,13 +233,14 @@ pub(crate) fn update(
         };
         let mut counter = progress.add_child("Filtering content".into());
         counter.init(Some(jobs.len()), gix::progress::count("files"));
-        let mut runner = filter::Runner::new(
-            filter::Launch::new(repo)?,
-            filters.metadata,
+        let launch = Launcher {
+            metadata: &filters.metadata,
             should_interrupt,
-        );
-        let results = runner.smudge_all(&jobs, &mut load, &mut counter)?;
-        runner.finish()?;
+        };
+        let results =
+            launch
+                .runner(repo, &mut runner)?
+                .smudge_all(&jobs, &mut load, &mut counter)?;
         let mut outputs = HashMap::new();
         for (job, result) in jobs.iter().zip(results) {
             if let filter::Smudged::Unconverted(Some(failure)) = result {
@@ -230,11 +254,15 @@ pub(crate) fn update(
         Some((temporary, outputs))
     };
 
+    if let Some(runner) = runner {
+        runner.finish()?;
+    }
     if should_interrupt.load(Ordering::Relaxed) {
         return Err(Error::Interrupted);
     }
-    if temporary.is_some() {
-        let recorded = recorded.as_ref().expect("recorded where drivers run");
+    // Drivers ran, for as long as their downloads take: what the checkout changes must still be
+    // as it was found.
+    if let Some(recorded) = &recorded {
         recorded.check(workdir, &plan)?;
     }
     let converted = temporary.as_ref().map(|(_, outputs)| outputs);
@@ -1109,7 +1137,7 @@ fn classify_fresh(fresh: &Fresh, mode: Mode, same_as_target: bool) -> (Worktree,
 /// be smudged on top of this ([`smudge_kept_entries`]).
 fn kept_stat(entry: &gix::index::Entry, seen: Option<&Seen>) -> Stat {
     match seen {
-        Some(Seen::Modified { smudge: true }) => Stat {
+        Some(Seen::Modified { smudge: true, .. }) => Stat {
             size: 0,
             ..entry.stat
         },
@@ -1691,14 +1719,277 @@ fn path_and_parents(path: &BStr) -> impl Iterator<Item = (&BStr, bool)> {
         .chain(std::iter::once((path, false)))
 }
 
+/// Refuse a checkout that changes what `git-lfs` reads from `.lfsconfig` while it converts the
+/// files of the driver `lfs`, which is what git runs it for.
+///
+/// git writes in the order of the index, so `.lfsconfig` is new before the files after it are
+/// converted; gitperoxide converts every file before its first change, so `git-lfs` would read
+/// the one before. Another `fetchexclude` writes a pointer as a success, another `lfs.url` asks
+/// another server. `git-lfs` reads `.lfsconfig` from the worktree, else from the index, else
+/// from `HEAD`: before the checkout, that is the worktree, the index, then `HEAD` (in a clone,
+/// the target, which `HEAD` already points to); after it, the target's blob if the checkout
+/// writes it, and the index or `HEAD` if it removes it, since git writes them once the files
+/// are written. Line endings are not compared, so that `core.autocrlf` changes nothing. A
+/// `.lfsconfig` that is kept, local changes and all, is read alike by both.
+///
+/// Also refused: a symbolic link as `.lfsconfig`, as what it points to is not followed, and a
+/// name that differs from `.lfsconfig` in case only in the target, which `git-lfs` reads on a
+/// filesystem that ignores case.
+fn check_lfs_config(
+    repo: &gix::Repository,
+    workdir: &Path,
+    plan: &Plan,
+    [index, head, target]: [&gix::index::State; 3],
+    is_clone: bool,
+) -> Result<(), Error> {
+    const NAME: &str = ".lfsconfig";
+    let refuse = |why: &str| {
+        Err(Error::Unsupported(format!(
+            "{why}, while the 'lfs' filter driver converts files"
+        )))
+    };
+    if target.entries().iter().any(|entry| {
+        let path = entry.path(target);
+        path != NAME && path.eq_ignore_ascii_case(NAME.as_bytes())
+    }) {
+        return refuse("a '.lfsconfig' in another case in the target");
+    }
+    let entry = |state: &gix::index::State| {
+        state
+            .entry_by_path_and_stage(NAME.into(), gix::index::entry::Stage::Unconflicted)
+            .map(|entry| (entry.id, entry.mode))
+    };
+    let on_disk = std::fs::symlink_metadata(workdir.join(NAME));
+    let is_link = on_disk.as_ref().is_ok_and(|metadata| metadata.is_symlink());
+    if is_link
+        || [index, head, target]
+            .iter()
+            .any(|state| entry(state).is_some_and(|(_, mode)| mode == EntryMode::SYMLINK))
+    {
+        return refuse("a symbolic link as '.lfsconfig'");
+    }
+    let written = plan.writes.iter().any(|write| write.path == NAME);
+    let removed = plan.removals.iter().any(|removal| removal.path == NAME);
+    if !written && !removed {
+        return Ok(());
+    }
+    let blob = |id: Option<(gix::ObjectId, EntryMode)>| -> Result<Option<Vec<u8>>, Error> {
+        id.map(|(id, _)| {
+            repo.find_blob(id)
+                .map(|blob| blob.data.clone())
+                .map_err(Error::boxed(Error::Objects))
+        })
+        .transpose()
+    };
+    let recorded =
+        |index: &gix::index::State| entry(index).or(entry(if is_clone { target } else { head }));
+    let before = match std::fs::read(workdir.join(NAME)) {
+        Ok(data) => Some(data),
+        Err(err) if is_absent(&err) => blob(recorded(index))?,
+        Err(err) => return Err(Error::Worktree(err)),
+    };
+    let after = if written {
+        blob(entry(target))?
+    } else {
+        blob(recorded(index))?
+    };
+    let lines = |data: Option<Vec<u8>>| data.map(|data| data.replace(b"\r\n", b"\n"));
+    if lines(before) != lines(after) {
+        return refuse("a change to '.lfsconfig'");
+    }
+    Ok(())
+}
+
+/// Read the driver `name` into `read`, unless it is there.
+fn read_driver(
+    repo: &gix::Repository,
+    read: &mut HashMap<BString, Driver>,
+    name: &BStr,
+) -> Result<(), Error> {
+    if !read.contains_key(name) {
+        read.insert(
+            name.to_owned(),
+            Driver::read(&repo.config_snapshot(), name)?,
+        );
+    }
+    Ok(())
+}
+
+/// What a [`filter::Runner`] is made with, once a driver is to run.
+#[derive(Clone, Copy)]
+struct Launcher<'a> {
+    metadata: &'a filter::Metadata,
+    should_interrupt: &'a AtomicBool,
+}
+
+impl<'a> Launcher<'a> {
+    fn runner<'r>(
+        self,
+        repo: &gix::Repository,
+        runner: &'r mut Option<filter::Runner<'a>>,
+    ) -> Result<&'r mut filter::Runner<'a>, Error> {
+        if runner.is_none() {
+            let launch = filter::Launch::new(repo)?;
+            *runner = Some(filter::Runner::new(
+                launch,
+                self.metadata.clone(),
+                self.should_interrupt,
+            ));
+        }
+        Ok(runner.as_mut().expect("just created"))
+    }
+}
+
+/// What [`compare_cleaned`] looks at.
+struct Compared<'a, 'repo> {
+    repo: &'repo gix::Repository,
+    /// `repo` without drivers.
+    quiet: &'a gix::Repository,
+    workdir: &'a Path,
+    index: &'a gix::index::State,
+    head: &'a gix::index::State,
+    target: &'a gix::index::State,
+    mode: Mode,
+    drivers: &'a HashSet<BString>,
+}
+
+/// Compare files that a filter driver converts with their blobs once `clean` converted them, as
+/// git compares them, where gix-status, which runs no driver, found them changed or found their
+/// bytes the same as the blob's. A file found the same becomes unchanged.
+///
+/// `clean` runs only where its result changes what the checkout does: with [`Mode::Safe`], for
+/// a file whose index entry is the same as in `HEAD` and that the target changes or removes;
+/// with [`Mode::Force`], for a file marked assume-unchanged that the target has otherwise.
+/// `git switch` runs `clean` for every file whose metadata changed, and stops if a required one
+/// fails, even for a file it does not write; nothing in git asks for that stop.
+///
+/// As git does, a file is changed without running `clean` if its executable bit or its kind
+/// changed, or if its size is not what the index records (unless that is zero). The drivers and
+/// line endings are those of the worktree's `.gitattributes`, as git uses them to compare; the
+/// line endings are converted with the index entry's blob, which `text=auto` needs. A driver
+/// that is not required and fails leaves the file to be compared as it is.
+fn compare_cleaned<'a>(
+    compared: Compared<'_, '_>,
+    status: &mut HashMap<BString, Seen>,
+    (runner, launch): (&mut Option<filter::Runner<'a>>, Launcher<'a>),
+    read_drivers: &mut HashMap<BString, Driver>,
+) -> Result<(), Error> {
+    let Compared {
+        repo,
+        quiet,
+        workdir,
+        index,
+        head,
+        target,
+        mode,
+        drivers,
+    } = compared;
+    let stage0 = |state: &gix::index::State, path: &BStr| {
+        state
+            .entry_by_path_and_stage(path, gix::index::entry::Stage::Unconflicted)
+            .map(|entry| (entry.id, entry.mode))
+    };
+    let mut candidates: Vec<&BString> = status
+        .iter()
+        .filter(|(_, seen)| match seen {
+            Seen::Modified { mode_changed, .. } => !mode_changed,
+            Seen::Fresh(fresh) => !fresh.reproducible,
+            _ => false,
+        })
+        .map(|(path, _)| path)
+        .collect();
+    candidates.sort();
+    let mut converter: Option<Converter<'_>> = None;
+    let mut temporary: Option<filter::Temporary> = None;
+    let stat_options = repo.stat_options().map_err(Error::boxed(Error::Status))?;
+    let mut unchanged = Vec::new();
+    for path in candidates {
+        let path = path.as_bstr();
+        let Some(entry) =
+            index.entry_by_path_and_stage(path, gix::index::entry::Stage::Unconflicted)
+        else {
+            continue;
+        };
+        let in_index = Some((entry.id, entry.mode));
+        let in_target = stage0(target, path);
+        let matters = in_target != in_index
+            && match mode {
+                Mode::Safe => stage0(head, path) == in_index,
+                Mode::Force => entry.flags.contains(Flags::ASSUME_VALID),
+            };
+        if !matters || entry.mode == EntryMode::SYMLINK || entry.mode.is_submodule() {
+            continue;
+        }
+        let converter = match &mut converter {
+            Some(converter) => converter,
+            None => converter.insert(Converter::new(
+                quiet,
+                index,
+                gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+            )?),
+        };
+        let blob = repo
+            .find_blob(entry.id)
+            .map_err(Error::boxed(Error::Objects))?;
+        let has_id = || Ok(blob.data.find(b"$Id:").is_some());
+        let (refusal, Some(name)) = converter.refusal_and_driver(path, drivers, has_id)? else {
+            continue;
+        };
+        if refusal.is_some() {
+            continue;
+        }
+        let file = worktree_path(workdir, path)?;
+        let metadata = std::fs::symlink_metadata(&file).map_err(Error::Worktree)?;
+        if !metadata.is_file()
+            || (entry.stat.size != 0 && u64::from(entry.stat.size) != metadata.len())
+        {
+            continue;
+        }
+        read_driver(repo, read_drivers, name.as_bstr())?;
+        let temporary = match &mut temporary {
+            Some(temporary) => temporary,
+            None => temporary.insert(filter::Temporary::create(repo.git_dir())?),
+        };
+        // One file at a time, removed once read.
+        let output = temporary.file(0);
+        let cleaned =
+            launch
+                .runner(repo, runner)?
+                .clean(&read_drivers[&name], path, &file, &output)?;
+        let data = if cleaned {
+            std::fs::read(&output).map_err(Error::Worktree)?
+        } else {
+            std::fs::read(&file).map_err(Error::Worktree)?
+        };
+        std::fs::remove_file(&output).ok();
+        if converter.convert_to_git(&data, path, &blob.data)? == *blob.data {
+            let stat = file_stat(workdir, path, ListedKind::File)?.expect("a file");
+            unchanged.push((
+                path.to_owned(),
+                Fresh {
+                    stat,
+                    racy: stat.matches(&entry.stat, stat_options),
+                    // Unchanged as git compares it, which is all that counts here: the target
+                    // has another entry, so the file is not kept.
+                    reproducible: true,
+                },
+            ));
+        }
+    }
+    for (path, fresh) in unchanged {
+        status.insert(path, Seen::Fresh(fresh));
+    }
+    Ok(())
+}
+
 /// What gix-status found for an entry of the index.
 enum Seen {
     /// The file is unchanged as gix-status compares it (after converting it as git would to
     /// store it), but its recorded metadata is outdated, or the entry is racy.
     Fresh(Fresh),
     /// The file was changed. With `smudge`, the recorded metadata matches the file, and the
-    /// entry is racily clean.
-    Modified { smudge: bool },
+    /// entry is racily clean. With `mode_changed`, its executable bit changed.
+    Modified { smudge: bool, mode_changed: bool },
     /// The file is an intent-to-add file.
     IntentToAdd,
     /// gix-status reports the file as removed: it may be missing, or blocked by something else.
@@ -1830,9 +2121,11 @@ fn worktree_status(
             EntryStatus::Change(Change::Removed) => Seen::Removed,
             EntryStatus::Change(Change::Modification {
                 set_entry_stat_size_zero,
+                executable_bit_changed,
                 ..
             }) => Seen::Modified {
                 smudge: set_entry_stat_size_zero,
+                mode_changed: executable_bit_changed,
             },
             EntryStatus::IntentToAdd => Seen::IntentToAdd,
             EntryStatus::Change(Change::Type { .. }) => Seen::TypeChanged,

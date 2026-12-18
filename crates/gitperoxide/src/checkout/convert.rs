@@ -478,6 +478,54 @@ impl<'repo> Converter<'repo> {
             .any(|found| !matches!(found.assignment.state, gix::attrs::StateRef::Unspecified)))
     }
 
+    /// Convert `data`, the content of the worktree file at `path` once a filter driver cleaned
+    /// it, as git stores it. `index_blob` is the blob of the index entry, which `text=auto`
+    /// needs: a blob with CRLF in it keeps its line endings.
+    pub(super) fn convert_to_git(
+        &mut self,
+        data: &[u8],
+        path: &BStr,
+        index_blob: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
+        use std::io::Read as _;
+
+        let entry = self
+            .stack
+            .at_entry(path, None, &self.repo.objects)
+            .map_err(Error::boxed(Error::Attributes))?;
+        let rela_path = gix::path::from_bstr(path).map_err(Error::boxed(Error::Attributes))?;
+        let converted = self
+            .pipeline
+            .convert_to_git(
+                data,
+                &rela_path,
+                &mut |_, attributes| {
+                    entry.matching_attributes(attributes);
+                },
+                &mut |buf| {
+                    buf.clear();
+                    buf.extend_from_slice(index_blob);
+                    Ok(Some(()))
+                },
+            )
+            .map_err(Error::boxed(Error::Attributes))?;
+        let mut out = Vec::new();
+        match converted {
+            ToGitOutcome::Unchanged(mut data) => data
+                .read_to_end(&mut out)
+                .map_err(Error::Worktree)
+                .map(drop)?,
+            ToGitOutcome::Buffer(data) => out.extend_from_slice(data),
+            ToGitOutcome::Process(_) => {
+                return Err(Error::Attributes(
+                    "a filter driver was asked to convert, though none is configured".into(),
+                ));
+            }
+        }
+        Ok(out)
+    }
+
     /// Convert the blob `data` of `path` for the worktree. `changed` tells whether the result
     /// differs from `data`.
     pub(super) fn convert_to_worktree(

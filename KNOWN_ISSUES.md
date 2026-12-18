@@ -445,7 +445,7 @@ a symbolic link at the path being written (#2811).
 - **Affects:** Checkout of executable files and symbolic links into an existing worktree.
 - **Handling:** gitperoxide does not use it: it removes what is at the path, without following
   symbolic links, and creates the file with `0777` or `0666` reduced by the umask, or the symbolic
-  link. Filter drivers are refused with `Error::Unsupported`.
+  link. Where the caller allows filter drivers, their output is copied into the new file.
 - **Category:** Worked around
 - **Scenarios:** `executable_bit_removed`, `executable_bit_added_hard_link`,
   `filemode_off_new_executable`, `untracked_link_at_new_file`,
@@ -579,10 +579,25 @@ gix-status 0.38 runs the clean filter driver of a file whose metadata changed, t
 its blob. git compares the content only of racily clean files before a checkout.
 
 - **Affects:** Checkout into a worktree with such files, which would run an external program.
-- **Handling:** gitperoxide runs gix-status on a copy of the repository without `filter` sections,
-  and refuses files to which a filter driver applies where it would have to compare or write them.
+- **Handling:** gitperoxide runs gix-status on a copy of the repository without `filter` sections.
+  Without `run_filters(true)`, it refuses files to which a filter driver applies where it would
+  have to compare or write them. With it, gitperoxide runs `clean` itself, only for files whose
+  result changes what the checkout does.
 - **Category:** Worked around
-- **Scenarios:** `filter_drivers_are_never_run`
+- **Scenarios:** `filter_drivers_are_never_run`, `converted_files_are_unchanged_once_cleaned`
+
+### Filter drivers that do not answer
+
+gix-filter 0.37 starts a driver and waits for it in blocking reads and writes, with no way to stop
+it from outside: a Git LFS server that does not answer keeps the checkout waiting until `git-lfs`
+gives up, which takes minutes, and an interrupt is not seen meanwhile.
+
+- **Affects:** Checkout with filter drivers.
+- **Handling:** gitperoxide starts and speaks to the drivers itself. The reads and writes run in
+  threads of their own, every wait checks `should_interrupt`, and an interrupted checkout kills the
+  drivers it started and changes nothing.
+- **Category:** Worked around
+- **Scenarios:** `interrupting_stops_drivers_that_do_not_answer`
 
 ### Attributes from a tree
 

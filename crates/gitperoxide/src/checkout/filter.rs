@@ -428,7 +428,7 @@ pub(super) enum Smudged {
 }
 
 /// The value of `ref` and `treeish` that a process gets with each file, as git sends them.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Metadata {
     pub ref_name: Option<BString>,
     pub treeish: Option<gix::ObjectId>,
@@ -458,6 +458,55 @@ impl<'a> Runner<'a> {
             aborted: HashMap::new(),
             should_interrupt,
         }
+    }
+
+    /// Run the clean side of `driver` on the worktree file `file` at `path`, into `output`, as
+    /// git runs it to compare a file with its blob: a `process` gets only the path, without
+    /// `ref`, `treeish` or `blob`. Return whether it converted; a driver that is not required and
+    /// failed, or has no command for it, did not. A required one fails with [`Error::Filter`].
+    pub(super) fn clean(
+        &mut self,
+        driver: &Driver,
+        path: &BStr,
+        file: &Path,
+        output: &Path,
+    ) -> Result<bool, Error> {
+        let input = || Input::File(file.to_owned());
+        let converted = match driver.command(Operation::Clean) {
+            None => Converted::NotRun,
+            Some(Command::Single(command)) => {
+                let mut sink = create(output, path)?;
+                self.run_single(command, path, input(), &mut |data| {
+                    write_output(&mut sink, data, path)
+                })?
+            }
+            Some(Command::Process(command)) => {
+                let command = command.to_owned();
+                let request = Request::Filter {
+                    command: Operation::Clean.name(),
+                    headers: vec![line("pathname=", path)],
+                    content: Some(input()),
+                    can_delay: false,
+                };
+                match self.request(command.as_bstr(), Operation::Clean, path, request, output)? {
+                    Reply::Converted(converted) => converted,
+                    Reply::Delayed => unreachable!("delay is not offered to clean"),
+                }
+            }
+        };
+        let failure = match converted {
+            Converted::Done => return Ok(true),
+            Converted::NotRun => FilterError::NotRun,
+            Converted::Failed(failure) => failure,
+        };
+        if driver.required {
+            return Err(Error::Filter {
+                path: path.to_owned(),
+                driver: driver.name.clone(),
+                source: failure,
+            });
+        }
+        Ok(false)
     }
 
     /// Convert each job's input for the worktree into its output, in order, with delayed output
