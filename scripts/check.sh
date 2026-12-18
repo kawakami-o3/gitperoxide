@@ -170,8 +170,8 @@ for stage in "${stages[@]}"; do
     if [ "$status" = FAILED ] || { [ $strict -eq 1 ] && [ "$status" != ok ]; }; then
         failed=1
     fi
-    tests=$(awk '/^test result:/ { n++; p += $4; f += $6 } END { if (n) print p " passed, " f " failed" }' \
-        "$log")
+    tests=$(awk '/^test result:/ { n++; p += $4; f += $6 }
+        END { if (n) print p " passed, " f " failed" }' "$log")
     echo "$status (${seconds}s)"
     line=$(printf '%-12s %-8s %5ss  %-24s %s' "$stage" "$status" "$seconds" "$tests" "$remark")
     results+=("${line%"${line##*[! ]}"}")
