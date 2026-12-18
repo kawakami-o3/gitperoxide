@@ -421,9 +421,10 @@ impl Prepare {
         };
         let checkout = commit
             .map(|commit| {
+                // As `git clone`, which sends no `ref` where `HEAD` is detached.
                 let ref_name = match &head {
-                    Head::Branch(branch) => branch.as_ref(),
-                    _ => "HEAD".try_into().expect("a valid name"),
+                    Head::Branch(branch) => Some(branch.as_ref()),
+                    _ => None,
                 };
                 let filters = (run_filters, ref_name);
                 checkout::fresh(&repository, commit, filters, progress, should_interrupt)

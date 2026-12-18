@@ -135,6 +135,13 @@ pub(crate) fn update(
     };
     let quiet = convert::without_drivers(repo)?;
     let mut status = worktree_status(&quiet, &index, fs.symlink, &drivers, should_interrupt)?;
+    let recorded = match recorded {
+        Some(mut recorded) => {
+            recorded.add(workdir, status.keys().map(|path| path.as_bstr()))?;
+            Some(recorded)
+        }
+        None => None,
+    };
     // Created once the first driver runs, and shared by `clean` and `smudge`, so that a
     // `process` starts once, as with git.
     let mut runner: Option<filter::Runner<'_>> = None;
@@ -3074,11 +3081,16 @@ fn file_stat(workdir: &Path, path: &BStr, kind: ListedKind) -> Result<Option<Sta
     })?))
 }
 
-/// What `lstat` found at the paths of `HEAD`, the index and the target tree and their parents,
-/// before the worktree was compared with the index. Once filter drivers ran, which takes as long
-/// as their downloads, the paths that the checkout changes are compared with it again
+/// What `lstat` found at the paths the checkout may change, and their parents, before the
+/// worktree was compared with the index. Once filter drivers ran, which takes as long as their
+/// downloads, the paths that the checkout changes are compared with it again
 /// ([`Recorded::check`]): a file saved meanwhile, by the user or by a driver, must not be
 /// overwritten or removed on the strength of what was decided before.
+///
+/// The checkout changes only paths whose entries differ between `HEAD`, the index and the target
+/// tree ([`Recorded::take`]), and paths that gix-status reports ([`Recorded::add`]), which are
+/// added right after it: the paths that are the same everywhere and unchanged are left out, as
+/// they are most of a large tree.
 struct Recorded(HashMap<BString, Recording>);
 
 /// What [`Recorded`] holds for a path.
@@ -3093,17 +3105,42 @@ enum Recording {
 
 impl Recorded {
     fn take(workdir: &Path, states: [&gix::index::State; 3]) -> Result<Recorded, Error> {
-        let mut found = HashMap::new();
-        for state in states {
+        type Entries = [Option<(gix::ObjectId, EntryMode)>; 3];
+        let mut entries: BTreeMap<&BStr, Entries> = BTreeMap::new();
+        for (index, state) in states.into_iter().enumerate() {
             for entry in state.entries() {
-                for (path, _) in path_and_parents(entry.path(state)) {
-                    if !found.contains_key(path) {
-                        found.insert(path.to_owned(), Recorded::find(workdir, path)?);
-                    }
+                // Unmerged entries differ from any other.
+                let id = (entry.stage_raw() == 0).then_some((entry.id, entry.mode));
+                entries.entry(entry.path(state)).or_default()[index] = id.or(Some((
+                    gix::ObjectId::null(entry.id.kind()),
+                    EntryMode::COMMIT,
+                )));
+            }
+        }
+        let mut recorded = Recorded(HashMap::new());
+        let differing = entries
+            .into_iter()
+            .filter(|(_, [a, b, c])| a != b || b != c)
+            .map(|(path, _)| path);
+        recorded.add(workdir, differing)?;
+        Ok(recorded)
+    }
+
+    /// Record `paths` and their parents, unless they are recorded.
+    fn add<'p>(
+        &mut self,
+        workdir: &Path,
+        paths: impl IntoIterator<Item = &'p BStr>,
+    ) -> Result<(), Error> {
+        for path in paths {
+            for (path, _) in path_and_parents(path) {
+                if !self.0.contains_key(path) {
+                    self.0
+                        .insert(path.to_owned(), Recorded::find(workdir, path)?);
                 }
             }
         }
-        Ok(Recorded(found))
+        Ok(())
     }
 
     fn find(workdir: &Path, path: &BStr) -> Result<Recording, Error> {

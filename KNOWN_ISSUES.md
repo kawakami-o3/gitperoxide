@@ -595,7 +595,9 @@ gives up, which takes minutes, and an interrupt is not seen meanwhile.
 - **Affects:** Checkout with filter drivers.
 - **Handling:** gitperoxide starts and speaks to the drivers itself. The reads and writes run in
   threads of their own, every wait checks `should_interrupt`, and an interrupted checkout kills the
-  drivers it started and changes nothing.
+  drivers it started and changes nothing. A driver configured as a program with arguments, such as
+  `git-lfs filter-process`, is the process killed. A program that a shell script starts as a child
+  of its own keeps running until it next uses its input or output, which are closed.
 - **Category:** Worked around
 - **Scenarios:** `interrupting_stops_drivers_that_do_not_answer`
 

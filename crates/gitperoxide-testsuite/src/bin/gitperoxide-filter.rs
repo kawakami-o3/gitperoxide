@@ -28,6 +28,7 @@
 //! - `--unknown`: name a path it did not delay in the first list.
 //! - `--skip-input`: a single command exits without reading its input.
 //! - `--touch <file>`: write to `file` before answering.
+//! - `--pid <file>`: append the process id to `file` when starting.
 //!
 //! Hanging stops after 20 seconds, so that a driver left behind by a test ends.
 
@@ -49,6 +50,7 @@ struct Options {
     unknown: bool,
     skip_input: bool,
     touch: Option<String>,
+    pid: Option<String>,
     args: Vec<String>,
 }
 
@@ -72,8 +74,17 @@ impl Options {
                 "--unknown" => options.unknown = true,
                 "--skip-input" => options.skip_input = true,
                 "--touch" => options.touch = Some(value()),
+                "--pid" => options.pid = Some(value()),
                 _ => options.args.push(arg),
             }
+        }
+        if let Some(file) = &options.pid {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+                .expect("open the pid file");
+            writeln!(file, "{}", std::process::id()).expect("write the pid file");
         }
         options
     }

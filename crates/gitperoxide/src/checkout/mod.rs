@@ -150,6 +150,9 @@
 //! Unlike git, which converts each file as it writes it, every driver runs before the first
 //! change, into temporary files in the git directory that are removed afterwards. So a failure
 //! changes nothing, and an interrupted checkout stops the drivers that run and changes nothing.
+//! A driver configured as a program with arguments, such as `git-lfs filter-process`, is the
+//! process that is killed; a program that a shell script starts as a child of its own keeps
+//! running until it next uses its input or output, which are closed.
 //! Once the drivers ran, which takes as long as their downloads, each path that the checkout
 //! removes, writes or replaces, and its parents, is compared with what `lstat` found before the
 //! worktree was compared with the index; if one changed meanwhile, the checkout stops with
@@ -612,11 +615,11 @@ impl Prepare<'_> {
 /// are there are not overwritten. `submodule.recurse` is not read, as git's clone does not.
 ///
 /// With `run_filters`, filter drivers run, and a filter process gets `ref_name` (the branch
-/// `HEAD` refers to, or `HEAD` if it is detached) and the commit, as `git clone` sends them.
+/// `HEAD` refers to, none if it is detached) and the commit, as `git clone` sends them.
 pub(crate) fn fresh(
     repo: &gix::Repository,
     commit: gix::ObjectId,
-    (run_filters, ref_name): (bool, &gix::refs::FullNameRef),
+    (run_filters, ref_name): (bool, Option<&gix::refs::FullNameRef>),
     progress: &mut dyn gix::DynNestedProgress,
     should_interrupt: &AtomicBool,
 ) -> Result<Outcome, Error> {
@@ -624,7 +627,7 @@ pub(crate) fn fresh(
     let filters = engine::Filters {
         run: run_filters,
         metadata: filter::Metadata {
-            ref_name: Some(ref_name.as_bstr().to_owned()),
+            ref_name: ref_name.map(|name| name.as_bstr().to_owned()),
             treeish: Some(commit),
         },
     };

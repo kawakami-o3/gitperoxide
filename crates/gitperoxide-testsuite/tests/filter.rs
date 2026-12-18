@@ -216,6 +216,8 @@ fn compare_logs(
             unfiltered,
             "{format:?} {how:?}: unfiltered files"
         );
+        cleanable(&repo);
+        cleanable(&git_repo);
         assert_eq!(
             Snapshot::take(&repo.path),
             Snapshot::take(&git_repo.path),
@@ -229,6 +231,36 @@ fn compare_logs(
         logs.push(log);
     }
     logs.swap_remove(0)
+}
+
+/// Give every driver of `repo` a single-file `clean` and nothing else, so that `git status`
+/// compares racy files the same way whichever files are racy: which ones are depends on when
+/// they were written.
+fn cleanable(repo: &Repo) {
+    let out = git::output(
+        &repo.path,
+        &[
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(process|smudge|clean)$",
+        ],
+    );
+    let names: std::collections::BTreeSet<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|key| Some(key.strip_prefix("filter.")?.rsplit_once('.')?.0.to_owned()))
+        .collect();
+    for name in names {
+        git::run(
+            &repo.path,
+            &["config", "--remove-section", &format!("filter.{name}")],
+        );
+        let clean = format!("{} single clean", program());
+        git::run(
+            &repo.path,
+            &["config", &format!("filter.{name}.clean"), &clean],
+        );
+    }
 }
 
 /// Check out with gitperoxide and expect `expected` to accept the error, with nothing changed
@@ -421,7 +453,9 @@ fn drivers_without_commands_and_other_names_convert_nothing() {
 }
 
 /// Drivers that are not required leave the file unconverted where they fail, as git does, and
-/// gitperoxide reports them.
+/// gitperoxide reports them. `one.bin` comes first, so that the log shows what follows: after
+/// `error`, the process converts the next file; after it died or broke the protocol, it is
+/// started again for the next file, as git starts it.
 #[test]
 fn failures_of_drivers_that_are_not_required_leave_files_unconverted() {
     let files = [
@@ -446,16 +480,25 @@ fn failures_of_drivers_that_are_not_required_leave_files_unconverted() {
             &["one.bin", "three.bin", "two.bin"],
         ),
         (
-            ("filter.x.process", "{driver} process --fail two.bin"),
-            &["two.bin"],
+            (
+                "filter.x.process",
+                "{driver} process --fail one.bin --log {log}",
+            ),
+            &["one.bin"],
         ),
         (
-            ("filter.x.process", "{driver} process --die two.bin"),
-            &["two.bin"],
+            (
+                "filter.x.process",
+                "{driver} process --die one.bin --log {log}",
+            ),
+            &["one.bin"],
         ),
         (
-            ("filter.x.process", "{driver} process --bad-status two.bin"),
-            &["two.bin"],
+            (
+                "filter.x.process",
+                "{driver} process --bad-status one.bin --log {log}",
+            ),
+            &["one.bin"],
         ),
         (
             ("filter.x.process", "'/no such program'"),
@@ -666,22 +709,42 @@ fn changes_made_while_drivers_run_stop_the_checkout() {
     }
 }
 
-/// A driver that does not answer is stopped when the checkout is interrupted.
+/// A driver that does not answer is stopped when the checkout is interrupted: the checkout
+/// returns within a second of the interrupt and changes nothing. A driver whose command is a
+/// program with arguments is the process that is killed: the shell replaces itself with it, and
+/// on Windows gix starts it without a shell, as git does. A driver that a shell script starts
+/// as a child of its own is left running until it next uses its input or output.
 #[test]
 fn interrupting_stops_drivers_that_do_not_answer() {
-    let shell_wrapped = format!("true; {} process --hang", program());
-    for driver in [
+    let pids = tempfile::tempdir().expect("create temporary directory");
+    let pid_file = pids.path().join("pids");
+    let pid = format!("--pid '{}'", git::shell_path(&pid_file));
+    let program = program();
+    let drivers = [
         (
             "filter.x.smudge",
-            format!("{} single smudge --hang", program()),
+            format!("{program} single smudge --hang {pid}"),
+            true,
         ),
-        ("filter.x.process", format!("{} process --hang", program())),
-        ("filter.x.process", shell_wrapped),
         (
             "filter.x.process",
-            format!("{} process --delay --hang-on list", program()),
+            format!("{program} process --hang {pid}"),
+            true,
         ),
-    ] {
+        (
+            "filter.x.process",
+            format!("true; {program} process --hang {pid}"),
+            false,
+        ),
+        (
+            "filter.x.process",
+            format!("{program} process --delay --hang-on list {pid}"),
+            true,
+        ),
+    ];
+    for (key, command, killed) in drivers {
+        let driver = (key, command);
+        std::fs::write(&pid_file, "").expect("empty the pid file");
         let repo = Repo::new(
             Format::Sha1,
             &[(driver.0, &driver.1)],
@@ -691,22 +754,23 @@ fn interrupting_stops_drivers_that_do_not_answer() {
         let index = std::fs::read(repo.path.join(".git/index")).expect("index");
         let names = repo.git_dir_names();
         let interrupt = AtomicBool::new(false);
-        let started = Instant::now();
+        let mut interrupted = None;
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
                 std::thread::sleep(Duration::from_millis(500));
+                interrupted = Some(Instant::now());
                 interrupt.store(true, Ordering::Relaxed);
             });
             with_gitperoxide_interrupted(&repo, How::Switch, &interrupt)
         });
+        let waited = interrupted.expect("interrupted").elapsed();
         assert!(
             matches!(result, Err(checkout::Error::Interrupted)),
             "{driver:?}: {result:?}"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "{driver:?}: took {:?}",
-            started.elapsed()
+            waited < Duration::from_secs(1),
+            "{driver:?}: took {waited:?}"
         );
         assert_eq!(
             std::fs::read(repo.path.join(".git/index")).expect("index"),
@@ -714,6 +778,18 @@ fn interrupting_stops_drivers_that_do_not_answer() {
         );
         assert_eq!(repo.git_dir_names(), names, "{driver:?}");
         assert_eq!(repo.read("a"), "a\n");
+        let started = std::fs::read_to_string(&pid_file).expect("read the pid file");
+        assert!(!started.is_empty(), "{driver:?}: no driver started");
+        #[cfg(unix)]
+        for pid in started.lines().filter(|_| killed) {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run kill")
+                .success();
+            assert!(!alive, "{driver:?}: the driver {pid} is still running");
+        }
     }
 }
 
@@ -1009,20 +1085,26 @@ fn symbolic_links_as_lfsconfig_are_refused_while_lfs_converts() {
     });
 }
 
-/// A server with `srv.git`, whose `main` has `.bin` files that the driver `x` converts.
+/// A server with `srv.git`, whose `main` has `.bin` files that the driver `x` converts, and whose
+/// `HEAD` points to `main`, or with `detached`, to a child of its commit that no branch has.
 struct Served {
     dir: tempfile::TempDir,
     server: gitperoxide_testsuite::server::Server,
 }
 
 impl Served {
-    fn new(format: Format) -> Served {
+    fn new(format: Format, detached: bool) -> Served {
         let dir = tempfile::tempdir().expect("create temporary directory");
         let srv = dir.path().join("root/srv.git");
         git::init(&srv, format, true);
         let tree = git::tree(&srv, &target(FILES));
         let commit = git::commit_tree(&srv, &tree, &[], "main");
         git::run(&srv, &["update-ref", "refs/heads/main", &commit]);
+        if detached {
+            // A commit that no branch has, so that the clone does not take `main` for it.
+            let commit = git::commit_tree(&srv, &tree, &[&commit], "detached");
+            std::fs::write(srv.join("HEAD"), format!("{commit}\n")).expect("write HEAD");
+        }
         let server = gitperoxide_testsuite::server::Server::start(&dir.path().join("root"));
         Served { dir, server }
     }
@@ -1049,9 +1131,14 @@ impl Served {
 fn clones_run_drivers_as_git_does() {
     use gitperoxide_testsuite::clone::{clone, git_clone};
 
-    for format in Format::ALL {
-        for options in ["", "--delay"] {
-            let served = Served::new(format);
+    for (format, options, detached) in [
+        (Format::Sha1, "", false),
+        (Format::Sha256, "", false),
+        (Format::Sha1, "--delay", false),
+        (Format::Sha1, "", true),
+    ] {
+        {
+            let served = Served::new(format, detached);
             let (key, value) = served.driver("git-log", options);
             let out = git_clone(served.dir.path(), &[(&key, &value)], &served.url(), "git");
             assert!(
@@ -1072,7 +1159,13 @@ fn clones_run_drivers_as_git_does() {
                     .is_some_and(|checkout| checkout.unfiltered.is_empty())
             );
             let log = served.log("own-log");
-            assert!(log.contains("ref=refs/heads/main treeish="), "{log}");
+            // As git, which sends no `ref` where `HEAD` is detached.
+            assert_eq!(
+                log.contains("ref=refs/heads/main treeish="),
+                !detached,
+                "{log}"
+            );
+            assert!(log.contains("treeish="), "{log}");
             assert_eq!(log, served.log("git-log"), "{format:?} {options}");
             // So that `git status` compares racy files as the user's git does.
             for clone in [&directory, &served.dir.path().join("git")] {
@@ -1095,7 +1188,7 @@ fn clones_whose_driver_fails_can_be_checked_out_again() {
     use gitperoxide::clone::Error;
     use gitperoxide_testsuite::clone::{clone, options};
 
-    let served = Served::new(Format::Sha1);
+    let served = Served::new(Format::Sha1, false);
     let (key, value) = served.driver("log", "--fail dir/two.bin");
     let directory = served.dir.path().join("own");
     let settings = [
