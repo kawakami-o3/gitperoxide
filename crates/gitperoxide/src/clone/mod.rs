@@ -4,7 +4,9 @@
 //! it creates the repository, sets up the remote, receives all branches and tags with their
 //! history, points `HEAD` to the branch that the remote's `HEAD` points to, and checks it out.
 //! No `git` is needed, and no hook, filter, credential helper or other program is run unless the
-//! caller asks for it.
+//! caller asks for it. [`Prepare::run_filters()`] asks for filter drivers, and with them for what
+//! they start, such as the credential helpers of `git-lfs` (see the
+//! [checkout documentation](crate::checkout#filter-drivers)).
 //!
 //! # What is created
 //!

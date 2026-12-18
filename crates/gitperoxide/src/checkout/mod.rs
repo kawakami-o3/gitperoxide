@@ -151,8 +151,11 @@
 //! change, into temporary files in the git directory that are removed afterwards. So a failure
 //! changes nothing, and an interrupted checkout stops the drivers that run and changes nothing.
 //! A driver configured as a program with arguments, such as `git-lfs filter-process`, is the
-//! process that is killed; a program that a shell script starts as a child of its own keeps
-//! running until it next uses its input or output, which are closed.
+//! process that is killed: on Windows gix starts it without a shell, as git does, and on Unix
+//! the shell replaces itself with it (bash, zsh and dash from 0.5.11 do). A program that a shell
+//! script starts as a child of its own keeps running until it next uses its input or output,
+//! which are closed. The temporary files are removed on every way out except a killed process,
+//! which leaves a `gitperoxide-filter-*` directory in the git directory.
 //! Once the drivers ran, which takes as long as their downloads, each path that the checkout
 //! removes, writes or replaces, and its parents, is compared with what `lstat` found before the
 //! worktree was compared with the index; if one changed meanwhile, the checkout stops with
@@ -185,7 +188,31 @@
 //! read that. `git-lfs` reads `.lfsconfig` while it converts, and git writes that file before
 //! the files after it, so a checkout that changes what `git-lfs` reads from it is refused (see
 //! below). Pushes refuse the `pre-push` hook that Git LFS installs: run `git lfs push` before a
-//! push with [`push::Prepare::skip_hooks()`](crate::push::Prepare::skip_hooks).
+//! push with [`push::Prepare::skip_hooks()`](crate::push::Prepare::skip_hooks). A file that
+//! was not touched keeps its pointer even with [`Mode::Force`]; remove it first, or run `git lfs
+//! pull`.
+//!
+//! What allowing drivers allows, and what the caller should know:
+//!
+//! - A driver is any program the configuration names, with the caller's rights. Credentials
+//!   given to gitperoxide are not passed to it: `git-lfs` runs its own credential helpers, which
+//!   may show a window or ask at a terminal (set `GIT_TERMINAL_PROMPT=0` in an application
+//!   started from one), and asks the server that `lfs.url` names, which the repository's
+//!   `.lfsconfig` may point to another host.
+//! - Drivers are found in the application's `PATH`, which on macOS lacks `/opt/homebrew/bin`
+//!   for an application started from the Finder; `git-lfs` also needs `git` there. It reads
+//!   the configuration itself: settings that the application changed in memory, or isolated
+//!   options, do not reach it. It installs hooks in `.git/hooks` and writes to `.git/config`.
+//! - `git-lfs` returns pointers as a success where `lfs.fetchexclude`, `lfs.fetchinclude`,
+//!   `lfs.skipdownloaderrors` or `GIT_LFS_SKIP_SMUDGE` say so, which gitperoxide cannot tell,
+//!   as with git. The reason a driver failed is only in its standard error, which is the
+//!   application's.
+//! - Without an interrupt, there is no limit on how long a driver is waited for: `git-lfs`
+//!   retries a server that does not answer every 30 seconds. Set `should_interrupt` to stop.
+//! - The index lock, and `HEAD.lock` for [`switch()`] and [`detach()`], are held while drivers
+//!   run, and the converted files take disk space in the git directory until they are copied.
+//! - An application whose main program is not written in Rust should ignore `SIGPIPE`: writing
+//!   to a driver that died may end the process otherwise.
 //!
 //! # Submodules
 //!

@@ -646,16 +646,23 @@ impl<'a> Runner<'a> {
                 }
             };
             let job = &jobs[index];
-            let request = self.smudge_request(job, None);
-            let converted =
+            // Only the process that delayed the file has its content: one started again in its
+            // place would convert the empty content that fetching sends.
+            let converted = if self.processes.contains_key(command) {
+                let request = self.smudge_request(job, None);
                 match self.request(command, Operation::Smudge, job.path, request, &job.output)? {
                     Reply::Converted(converted) => converted,
                     Reply::Delayed => unreachable!("delay is not offered when fetching"),
-                };
+                }
+            } else {
+                Converted::Failed(FilterError::Protocol(
+                    "the process stopped before it returned the file".into(),
+                ))
+            };
             results[index] = Some(self.settle(index, job, converted, load)?);
             progress.inc();
         }
-        Ok(ask_again)
+        Ok(ask_again && self.processes.contains_key(command))
     }
 
     /// The request to smudge `job`: with its `input` the first time, which may be delayed, and

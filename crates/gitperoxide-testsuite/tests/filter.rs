@@ -574,6 +574,40 @@ fn delayed_files_that_do_not_come_back_are_written_unconverted() {
     }
 }
 
+/// A process that stops while it returns delayed files has taken their content with it: the
+/// files it did not return are written unconverted and reported, not converted from the empty
+/// content of a fetch by a process started in its place. git writes them converted from nothing.
+#[test]
+fn delayed_files_of_a_process_that_stopped_are_written_unconverted() {
+    let files = [
+        (File, "one.bin", "one\n"),
+        (File, "three.bin", "three\n"),
+        (File, "two.bin", "two\n"),
+    ];
+    for format in Format::ALL {
+        let repo = Repo::new(
+            format,
+            &[(
+                "filter.x.process",
+                "{driver} process --delay --die-fetching three.bin --log {log}",
+            )],
+            HEAD,
+            &target(&files),
+        );
+        let outcome = with_gitperoxide(&repo, How::Switch).expect("checkout");
+        // The first list has `three.bin` and `two.bin`; the process stops on `three.bin`, and
+        // `one.bin` is still waiting.
+        assert_eq!(
+            paths(&outcome.unfiltered),
+            ["one.bin", "three.bin", "two.bin"]
+        );
+        for (_, path, content) in files {
+            assert_eq!(repo.read(path), content, "{path}");
+        }
+        assert_eq!(repo.log().matches("start").count(), 1, "{}", repo.log());
+    }
+}
+
 #[test]
 fn failures_of_required_drivers_change_nothing() {
     let files = [
@@ -596,6 +630,7 @@ fn failures_of_required_drivers_change_nothing() {
             "filter.x.process",
             "{driver} process --delay --lose two.bin",
         ),
+        ("filter.x.process", "{driver} process --delay --unknown"),
     ] {
         for how in ALL {
             for format in Format::ALL {
@@ -662,17 +697,22 @@ fn driver_settings_that_git_fails_on_are_not_supported() {
 /// changed by it.
 #[test]
 fn changes_made_while_drivers_run_stop_the_checkout() {
-    for (touched, key) in [
-        ("a", "filter.x.smudge"),
-        ("one.bin", "filter.x.process"),
-        ("new", "filter.x.smudge"),
+    let mut head = HEAD.to_vec();
+    head.extend([(File, "gone", "gone\n"), (File, "d/x", "x\n")]);
+    let target = target(&[
+        (File, "one.bin", "one\n"),
+        (File, "new", "new\n"),
+        (File, "d", "now a file\n"),
+    ]);
+    // A file written, written new, removed, and one put into a directory that a file replaces.
+    for (touched, key, changed) in [
+        ("a", "filter.x.smudge", "a"),
+        ("one.bin", "filter.x.process", "one.bin"),
+        ("new", "filter.x.smudge", "new"),
+        ("gone", "filter.x.process", "gone"),
+        ("d/new", "filter.x.smudge", "d"),
     ] {
-        let repo = Repo::new(
-            Format::Sha1,
-            &[],
-            HEAD,
-            &target(&[(File, "one.bin", "one\n"), (File, "new", "new\n")]),
-        );
+        let repo = Repo::new(Format::Sha1, &[], &head, &target);
         let kind = if key.ends_with("process") {
             "process"
         } else {
@@ -692,7 +732,7 @@ fn changes_made_while_drivers_run_stop_the_checkout() {
         assert!(
             matches!(
                 &result,
-                Err(checkout::Error::ChangedMeanwhile { path, .. }) if path == touched
+                Err(checkout::Error::ChangedMeanwhile { path, .. }) if path == changed
             ),
             "{touched}: {result:?}"
         );

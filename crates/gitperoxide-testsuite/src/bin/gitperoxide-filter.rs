@@ -18,6 +18,7 @@
 //!   `error`). `--fail '*'` fails for every path.
 //! - `--abort <path>`: answer `abort` for `path`.
 //! - `--die <path>`: exit in the middle of the answer for `path`.
+//! - `--die-fetching <path>`: exit when `path` is fetched after a delay.
 //! - `--bad-status <path>`: answer an unknown status for `path`.
 //! - `--hang`: never answer, or with `--hang-on <path>`, only for `path` (`list` for the list
 //!   of delayed files).
@@ -41,6 +42,7 @@ struct Options {
     fail: Vec<String>,
     abort: Vec<String>,
     die: Vec<String>,
+    die_fetching: Vec<String>,
     bad_status: Vec<String>,
     hang: bool,
     hang_on: Vec<String>,
@@ -65,6 +67,7 @@ impl Options {
                 "--fail" => options.fail.push(value()),
                 "--abort" => options.abort.push(value()),
                 "--die" => options.die.push(value()),
+                "--die-fetching" => options.die_fetching.push(value()),
                 "--bad-status" => options.bad_status.push(value()),
                 "--hang" => options.hang = true,
                 "--hang-on" => options.hang_on.push(value()),
@@ -318,7 +321,10 @@ fn process(options: &Options) {
             hang();
         }
         touch(options);
-        if Options::matches(&options.die, &path) {
+        let fetching = !can_delay && delayed.iter().any(|(delayed, _)| *delayed == path);
+        if Options::matches(&options.die, &path)
+            || (fetching && Options::matches(&options.die_fetching, &path))
+        {
             io.line("status=success");
             io.flush();
             io.write(b"half");

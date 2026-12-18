@@ -261,6 +261,7 @@ pub(crate) fn update(
         Some((temporary, outputs))
     };
 
+    let drivers_ran = runner.is_some();
     if let Some(runner) = runner {
         runner.finish()?;
     }
@@ -269,7 +270,7 @@ pub(crate) fn update(
     }
     // Drivers ran, for as long as their downloads take: what the checkout changes must still be
     // as it was found.
-    if let Some(recorded) = &recorded {
+    if let Some(recorded) = recorded.as_ref().filter(|_| drivers_ran) {
         recorded.check(workdir, &plan)?;
     }
     let converted = temporary.as_ref().map(|(_, outputs)| outputs);
@@ -1847,6 +1848,15 @@ impl<'a> Launcher<'a> {
     }
 }
 
+/// The size `len` as the index records it, as git compares it: the lower 32 bits, and for a
+/// non-zero multiple of 4 GiB a value that is not zero, which would mark the entry racy.
+fn index_size(len: u64) -> u32 {
+    match len as u32 {
+        0 if len != 0 => 0x8000_0000,
+        size => size,
+    }
+}
+
 /// What [`compare_cleaned`] looks at.
 struct Compared<'a, 'repo> {
     repo: &'repo gix::Repository,
@@ -1948,7 +1958,7 @@ fn compare_cleaned<'a>(
         let file = worktree_path(workdir, path)?;
         let metadata = std::fs::symlink_metadata(&file).map_err(Error::Worktree)?;
         if !metadata.is_file()
-            || (entry.stat.size != 0 && u64::from(entry.stat.size) != metadata.len())
+            || (entry.stat.size != 0 && entry.stat.size != index_size(metadata.len()))
         {
             continue;
         }
@@ -3514,6 +3524,16 @@ fn is_absent(err: &std::io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sizes_compare_as_git_records_them() {
+        use super::index_size;
+        assert_eq!(index_size(0), 0);
+        assert_eq!(index_size(12), 12);
+        assert_eq!(index_size((1 << 32) + 12), 12);
+        assert_eq!(index_size(1 << 32), 0x8000_0000);
+        assert_eq!(index_size(3 << 32), 0x8000_0000);
+    }
+
     use super::*;
 
     /// The decision and the kept metadata for each kind of file that gix-status found unchanged
