@@ -178,6 +178,15 @@ fn files_are_checked_out() {
     });
 }
 
+/// A branch whose name the configuration has to quote: `"` in the subsection of
+/// `branch.<name>`, and `#` and `;` in the value of `branch.<name>.merge`.
+#[cfg(not(windows))]
+const QUOTED_BRANCH: &str = "refs/heads/a/b\"c.d#e;";
+/// Windows file names cannot have `"`, so neither can the file of the branch; `#` and `;` still
+/// make the value quoted.
+#[cfg(windows)]
+const QUOTED_BRANCH: &str = "refs/heads/a/b.c.d#e;";
+
 #[test]
 fn head_follows_that_of_the_remote() {
     let scenarios: [(&'static str, Build); 8] = [
@@ -186,8 +195,8 @@ fn head_follows_that_of_the_remote() {
             srv.git(&["symbolic-ref", "HEAD", "refs/heads/topic"]);
         }),
         ("a name to quote", |srv| {
-            srv.commit("refs/heads/a/b\"c.d#e;", "c1");
-            srv.git(&["symbolic-ref", "HEAD", "refs/heads/a/b\"c.d#e;"]);
+            srv.commit(QUOTED_BRANCH, "c1");
+            srv.git(&["symbolic-ref", "HEAD", QUOTED_BRANCH]);
         }),
         ("detached at no branch", |srv| {
             two_branches(srv);
