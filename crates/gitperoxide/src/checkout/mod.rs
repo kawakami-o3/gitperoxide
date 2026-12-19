@@ -669,6 +669,55 @@ pub(crate) fn fresh(
     )
 }
 
+pub(crate) use switch::{
+    BRANCH_STATE, check_operations, commit_and_tree, exists, head_tree as tree_of_head, read_head,
+};
+
+/// Refuse what the engine refuses whatever the target tree is, before anything is changed or
+/// fetched: the repository's configuration, a sparse index, unmerged entries with [`Mode::Safe`],
+/// entries the checkout does not handle, and submodules with `submodule.recurse`, in the index
+/// and `head_tree`. The engine checks all of it again once the index is locked.
+pub(crate) fn check_before(
+    repo: &gix::Repository,
+    head_tree: gix::ObjectId,
+    mode: Mode,
+) -> Result<(), Error> {
+    let index = read_index(repo)?;
+    let head = repo
+        .index_from_tree(&head_tree)
+        .map_err(Error::boxed(Error::Objects))?;
+    engine::check_before(repo, &index, &head, mode)
+}
+
+/// Check out the tree `target_tree` of `commit` over `head_tree`, without changing `HEAD`, as
+/// git's merge and reset do it: a filter process gets the commit and no ref.
+pub(crate) fn commit_over(
+    repo: &gix::Repository,
+    head_tree: gix::ObjectId,
+    (commit, target_tree): (gix::ObjectId, gix::ObjectId),
+    (mode, run_filters): (Mode, bool),
+    progress: &mut dyn gix::DynNestedProgress,
+    should_interrupt: &AtomicBool,
+) -> Result<Outcome, Error> {
+    let workdir = repo.workdir().ok_or(Error::NoWorktree)?.to_owned();
+    let filters = engine::Filters {
+        run: run_filters,
+        metadata: filter::Metadata {
+            ref_name: None,
+            treeish: Some(commit),
+        },
+    };
+    run_engine(
+        repo,
+        &workdir,
+        Start::Tree(head_tree),
+        target_tree,
+        (mode, filters),
+        progress,
+        should_interrupt,
+    )
+}
+
 /// What the index and the worktree are taken to have before a checkout.
 enum Start {
     /// The tree of `HEAD`, as it is once the index is locked.

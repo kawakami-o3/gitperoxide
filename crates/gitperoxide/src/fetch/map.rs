@@ -284,7 +284,7 @@ fn add(
     Ok(())
 }
 
-fn full_local_name(name: &BStr) -> BString {
+pub(crate) fn full_local_name(name: &BStr) -> BString {
     let prefix: &[u8] = if name.starts_with(b"refs/") {
         b""
     } else if ["heads/", "tags/", "remotes/"]

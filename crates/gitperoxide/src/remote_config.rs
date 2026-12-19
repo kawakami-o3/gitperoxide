@@ -181,6 +181,11 @@ impl Remotes {
                 // git warns about these and ignores them.
                 (b"remote", Some(name)) if name.starts_with(b"/") => {}
                 (b"remote", Some(name)) => {
+                    // git makes a remote as it reads a key of it: a section without keys is none.
+                    let entries = entries(&section)?;
+                    if entries.is_empty() {
+                        continue;
+                    }
                     let index = match out.remotes.iter().position(|remote| remote.name == name) {
                         Some(index) => index,
                         None => {
@@ -188,7 +193,7 @@ impl Remotes {
                             out.remotes.len() - 1
                         }
                     };
-                    for entry in entries(&section)? {
+                    for entry in entries {
                         out.remotes[index].read(entry, object_hash)?;
                     }
                 }
@@ -205,6 +210,11 @@ impl Remotes {
     /// The remote called `name`.
     pub(crate) fn find(&self, name: &BStr) -> Option<&Remote> {
         self.remotes.iter().find(|remote| remote.name == name)
+    }
+
+    /// Every remote, in the order of the configuration.
+    pub(crate) fn all(&self) -> &[Remote] {
+        &self.remotes
     }
 
     /// The settings of the branch with the short name `name`.

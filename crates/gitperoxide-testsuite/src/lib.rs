@@ -12,6 +12,7 @@ pub mod driver;
 pub mod fetch;
 pub mod git;
 pub mod local_changes;
+pub mod pull;
 pub mod server;
 pub mod snapshot;
 pub mod switch;

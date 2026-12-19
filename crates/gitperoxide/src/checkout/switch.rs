@@ -27,7 +27,7 @@ pub(super) enum Goal {
 }
 
 /// The files that git removes from the git directory after a switch (`remove_branch_state`).
-const BRANCH_STATE: [&str; 4] = ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG"];
+pub(crate) const BRANCH_STATE: [&str; 4] = ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG"];
 
 pub(super) fn run(
     repo: &gix::Repository,
@@ -239,7 +239,7 @@ fn resolve_target(repo: &gix::Repository, goal: &Goal) -> Result<Resolved, Error
 }
 
 /// The commit that `id` leads to through tags, and its tree.
-fn commit_and_tree(
+pub(crate) fn commit_and_tree(
     repo: &gix::Repository,
     id: gix::ObjectId,
 ) -> Result<(gix::ObjectId, gix::ObjectId), Error> {
@@ -260,16 +260,16 @@ fn commit_and_tree(
 }
 
 /// `HEAD` as it is on disk, and what it leads to.
-struct Head {
+pub(crate) struct Head {
     /// The content of `HEAD`.
-    raw: Target,
+    pub(crate) raw: Target,
     /// The last ref of the symbolic refs from `HEAD`, which need not exist.
-    end: Option<FullName>,
+    pub(crate) end: Option<FullName>,
     /// The value `HEAD` leads to, if it is not unborn.
-    value: Option<gix::ObjectId>,
+    pub(crate) value: Option<gix::ObjectId>,
 }
 
-fn read_head(repo: &gix::Repository) -> Result<Head, Error> {
+pub(crate) fn read_head(repo: &gix::Repository) -> Result<Head, Error> {
     let head: &FullNameRef = "HEAD".try_into().expect("HEAD is a valid ref name");
     let reference = worktrees::find_ref(repo, head)?
         .ok_or_else(|| Error::Head("HEAD does not exist".into()))?;
@@ -279,7 +279,7 @@ fn read_head(repo: &gix::Repository) -> Result<Head, Error> {
 }
 
 /// The tree of the commit that `HEAD` leads to, or the empty tree if `HEAD` is unborn.
-fn head_tree(repo: &gix::Repository, head: &Head) -> Result<gix::ObjectId, Error> {
+pub(crate) fn head_tree(repo: &gix::Repository, head: &Head) -> Result<gix::ObjectId, Error> {
     let Some(value) = head.value else {
         return Ok(gix::ObjectId::empty_tree(repo.object_hash()));
     };
@@ -339,7 +339,7 @@ fn follow(
 }
 
 /// Whether something is at `path`, without following a symbolic link there.
-fn exists(path: &Path) -> Result<bool, Error> {
+pub(crate) fn exists(path: &Path) -> Result<bool, Error> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -351,7 +351,7 @@ fn exists(path: &Path) -> Result<bool, Error> {
 /// `die_if_some_operation_in_progress` does, in the same order. The files are not read: a
 /// `CHERRY_PICK_HEAD` or `REVERT_HEAD` that git cannot read, and a `sequencer/todo` that starts
 /// with another command than `pick` or `revert`, which git lets pass, are refused too.
-fn check_operations(git_dir: &Path) -> Result<(), Error> {
+pub(crate) fn check_operations(git_dir: &Path) -> Result<(), Error> {
     let found = |name: &str| exists(&git_dir.join(name));
     let operation = if found("MERGE_HEAD")? {
         Some(Operation::Merge)

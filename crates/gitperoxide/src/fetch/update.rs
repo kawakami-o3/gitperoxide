@@ -121,6 +121,8 @@ pub(crate) struct Updater<'a> {
     pub(crate) refs: Refs,
     pub(crate) writer: Writer<'a>,
     pub(super) in_use: InUse,
+    /// What reflog lines of updated refs start with: `fetch`, or what started the fetch.
+    pub(crate) action: &'static str,
 }
 
 impl Updater<'_> {
@@ -282,7 +284,7 @@ impl Updater<'_> {
                 resolved,
                 self.refs.head_branch().as_ref(),
                 new,
-                &format!("fetch: {what}"),
+                &format!("{}: {what}", self.action),
             )
             .map_err(Error::Ref)?;
         self.refs.insert(name, Target::Object(new));
