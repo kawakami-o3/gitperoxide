@@ -1,7 +1,8 @@
 //! Running the git CLI isolated from the user's configuration and environment.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 /// The object format of a repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,20 +101,129 @@ pub fn run(dir: &Path, args: &[&str]) -> String {
         .to_owned()
 }
 
-/// Create a repository at `dir` with `format`.
+/// Create a repository at `dir` with `format`, as `git init` creates it.
 ///
 /// The identity is written to its configuration, since gix reads it from there to write reflogs.
+///
+/// `git init` runs once per format and kind in a process, for a template that is kept in memory;
+/// each repository is written from it. Starting git is what takes most of the time of the tests,
+/// and a test suite creates many thousands of repositories.
 pub fn init(dir: &Path, format: Format, bare: bool) {
     std::fs::create_dir_all(dir).expect("create repository directory");
-    let mut args = vec!["init", "--quiet", "--initial-branch=main"];
-    let object_format = format!("--object-format={}", format.as_str());
-    args.push(&object_format);
-    if bare {
-        args.push("--bare");
+    let git_dir = if bare {
+        dir.to_owned()
+    } else {
+        dir.join(".git")
+    };
+    template(format, bare).write(&git_dir);
+}
+
+/// What `git init` made, followed by the `git config` of the identity: the directories in the
+/// order to create them, and the files with their content and whether they are executable.
+struct Template {
+    dirs: Vec<PathBuf>,
+    files: Vec<(PathBuf, Vec<u8>, bool)>,
+}
+
+/// The template for `format` and `bare`, made on first use.
+fn template(format: Format, bare: bool) -> &'static Template {
+    static TEMPLATES: [[OnceLock<Template>; 2]; 2] = [
+        [OnceLock::new(), OnceLock::new()],
+        [OnceLock::new(), OnceLock::new()],
+    ];
+    TEMPLATES[format as usize][usize::from(bare)].get_or_init(|| Template::make(format, bare))
+}
+
+impl Template {
+    /// Run `git init` and `git config` in a temporary directory and read what they wrote. The
+    /// directory is in the same temporary directory as the repositories of the tests, so the
+    /// settings that `git init` finds by probing the filesystem are those of theirs.
+    fn make(format: Format, bare: bool) -> Template {
+        let scratch = tempfile::tempdir().expect("create temporary directory");
+        let dir = scratch.path().join("repo");
+        std::fs::create_dir_all(&dir).expect("create repository directory");
+        let mut args = vec!["init", "--quiet", "--initial-branch=main"];
+        let object_format = format!("--object-format={}", format.as_str());
+        args.push(&object_format);
+        if bare {
+            args.push("--bare");
+        }
+        run(&dir, &args);
+        run(&dir, &["config", "user.name", NAME]);
+        run(&dir, &["config", "user.email", EMAIL]);
+        let root = if bare { dir } else { dir.join(".git") };
+        let mut template = Template {
+            dirs: Vec::new(),
+            files: Vec::new(),
+        };
+        let mut pending = vec![PathBuf::new()];
+        while let Some(relative) = pending.pop() {
+            let mut entries: Vec<_> = std::fs::read_dir(root.join(&relative))
+                .expect("readable directory")
+                .map(|entry| entry.expect("readable directory entry").file_name())
+                .collect();
+            entries.sort();
+            for name in entries {
+                let relative = relative.join(name);
+                let path = root.join(&relative);
+                let metadata = std::fs::symlink_metadata(&path).expect("readable metadata");
+                if metadata.is_dir() {
+                    template.dirs.push(relative.clone());
+                    pending.push(relative);
+                } else if metadata.is_file() {
+                    let content = std::fs::read(&path).expect("readable file");
+                    template
+                        .files
+                        .push((relative, content, is_executable(&metadata)));
+                } else {
+                    // Following it would quietly write a file where `git init` makes a link.
+                    panic!(
+                        "`git init` made {}, neither file nor directory",
+                        path.display()
+                    );
+                }
+            }
+        }
+        template
     }
-    run(dir, &args);
-    run(dir, &["config", "user.name", NAME]);
-    run(dir, &["config", "user.email", EMAIL]);
+
+    /// Write the template to `git_dir`, which must be absent or empty, creating the
+    /// directories and files as git creates them: directories with mode 0777 and files with 0666,
+    /// or 0777 if executable, each reduced by the umask of the process at the time.
+    fn write(&self, git_dir: &Path) {
+        std::fs::create_dir_all(git_dir).expect("create the git directory");
+        for dir in &self.dirs {
+            std::fs::create_dir(git_dir.join(dir)).expect("create a directory of the template");
+        }
+        for (path, content, executable) in &self.files {
+            use std::io::Write;
+
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(if *executable { 0o777 } else { 0o666 });
+            }
+            #[cfg(not(unix))]
+            let _ = executable;
+            options
+                .open(git_dir.join(path))
+                .and_then(|mut file| file.write_all(content))
+                .expect("write a file of the template");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Write `content` to `file` in the worktree at `dir`, commit it, and return the new commit id.
@@ -270,24 +380,19 @@ pub enum EntryKind {
 pub fn tree(dir: &Path, entries: &[(EntryKind, &str, &str)]) -> String {
     let scratch = tempfile::tempdir().expect("create temporary directory");
     let index = scratch.path().join("index");
+    let ids = blobs(dir, scratch.path(), entries);
+    let mut ids = ids.lines();
     let mut info = String::new();
     for (kind, path, content) in entries {
-        let (mode, id) = match kind {
-            EntryKind::Submodule => ("160000", (*content).to_owned()),
-            kind => {
-                let id = run_with(
-                    dir,
-                    &["hash-object", "-w", "--no-filters", "--stdin"],
-                    content.as_bytes(),
-                    &[],
-                );
-                let mode = match kind {
-                    EntryKind::File => "100644",
-                    EntryKind::Executable => "100755",
-                    _ => "120000",
-                };
-                (mode, id)
-            }
+        let mode = match kind {
+            EntryKind::Submodule => "160000",
+            EntryKind::File => "100644",
+            EntryKind::Executable => "100755",
+            EntryKind::Symlink => "120000",
+        };
+        let id = match kind {
+            EntryKind::Submodule => (*content).to_owned(),
+            _ => ids.next().expect("an id for each blob").to_owned(),
         };
         info.push_str(&format!("{mode} {id}\t{path}\n"));
     }
@@ -299,6 +404,46 @@ pub fn tree(dir: &Path, entries: &[(EntryKind, &str, &str)]) -> String {
         &env,
     );
     run_with(dir, &["write-tree", "--missing-ok"], b"", &env)
+}
+
+/// Write the content of each entry of `entries` but submodules as a blob to the object database
+/// of the repository at `dir`, with one git process, and return the ids, one per line in order.
+///
+/// The contents go to files in `scratch`, as is, and git reads their paths from a file: with the
+/// paths written to a pipe before the ids are read, git would stop once the pipe for the ids is
+/// full, which a tree of some thousand entries does.
+fn blobs(dir: &Path, scratch: &Path, entries: &[(EntryKind, &str, &str)]) -> String {
+    let mut paths = String::new();
+    for (number, (kind, _, content)) in entries.iter().enumerate() {
+        if *kind == EntryKind::Submodule {
+            continue;
+        }
+        let path = scratch.join(format!("blob-{number}"));
+        std::fs::write(&path, content).expect("write the content of a blob");
+        paths.push_str(path.to_str().expect("temporary paths are UTF-8"));
+        paths.push('\n');
+    }
+    if paths.is_empty() {
+        return String::new();
+    }
+    let list = scratch.join("paths");
+    std::fs::write(&list, paths).expect("write the paths of the blobs");
+    let args = ["hash-object", "-w", "--no-filters", "--stdin-paths"];
+    let mut cmd = Command::new("git");
+    isolate(&mut cmd);
+    let out = cmd
+        .current_dir(dir)
+        .args(args)
+        .stdin(std::fs::File::open(&list).expect("open the paths of the blobs"))
+        .output()
+        .unwrap_or_else(|err| panic!("running git {args:?}: {err}"));
+    assert!(
+        out.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("git output is UTF-8")
 }
 
 /// Create a commit of `tree` with `parents` and `message`, without changing any ref, and return
@@ -333,4 +478,62 @@ pub fn shell_path(path: &Path) -> String {
 /// quoting, depending on the characters in the path.
 pub fn credential_helper(script: &Path) -> String {
     format!("!sh '{}' \"$@\"", shell_path(script))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every directory and file below `root`, with the content and, on Unix, the permissions.
+    fn listing(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, u32)> {
+        let mut items = Vec::new();
+        let mut pending = vec![PathBuf::new()];
+        while let Some(relative) = pending.pop() {
+            for entry in std::fs::read_dir(root.join(&relative)).expect("readable directory") {
+                let relative = relative.join(entry.expect("readable directory entry").file_name());
+                let metadata =
+                    std::fs::symlink_metadata(root.join(&relative)).expect("readable metadata");
+                #[cfg(unix)]
+                let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions());
+                #[cfg(not(unix))]
+                let mode = u32::from(metadata.permissions().readonly());
+                if metadata.is_dir() {
+                    pending.push(relative.clone());
+                    items.push((relative, None, mode));
+                } else {
+                    let content = std::fs::read(root.join(&relative)).expect("readable file");
+                    items.push((relative, Some(content), mode));
+                }
+            }
+        }
+        items.sort();
+        items
+    }
+
+    /// A repository written from the template is the one `git init` and `git config` make: the
+    /// same directories, empty ones included, files, permissions and configuration.
+    #[test]
+    fn repositories_are_written_as_git_init_makes_them() {
+        for format in Format::ALL {
+            for bare in [false, true] {
+                let scratch = tempfile::tempdir().expect("create temporary directory");
+                let ours = scratch.path().join("ours");
+                init(&ours, format, bare);
+                let theirs = scratch.path().join("theirs");
+                std::fs::create_dir_all(&theirs).expect("create repository directory");
+                let object_format = format!("--object-format={}", format.as_str());
+                let mut args = vec!["init", "--quiet", "--initial-branch=main", &object_format];
+                if bare {
+                    args.push("--bare");
+                }
+                run(&theirs, &args);
+                run(&theirs, &["config", "user.name", NAME]);
+                run(&theirs, &["config", "user.email", EMAIL]);
+                assert_eq!(listing(&ours), listing(&theirs), "{format:?} bare={bare}");
+                let config = |dir: &Path| run(dir, &["config", "--list", "--local"]);
+                assert_eq!(config(&ours), config(&theirs), "{format:?} bare={bare}");
+                assert!(!config(&ours).is_empty());
+            }
+        }
+    }
 }
