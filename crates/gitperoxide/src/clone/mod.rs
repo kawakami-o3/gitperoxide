@@ -244,6 +244,9 @@ impl Prepare {
     ///
     /// Variables of the environment that name parts of a repository are left out, and trust that
     /// the options enforce is not.
+    ///
+    /// A filter of configuration sections set in `options` does not apply to the `http.*` and
+    /// `credential.*` settings, which are read from the sections gix trusts by default.
     pub fn with_open_options(mut self, options: gix::open::Options) -> Self {
         self.options = options;
         self
@@ -295,7 +298,7 @@ impl Prepare {
         let Prepare {
             url,
             directory: _,
-            credentials,
+            mut credentials,
             configure_client,
             options,
             skip_hooks,
@@ -330,7 +333,8 @@ impl Prepare {
             Purpose::Fetch,
             settings.version,
             target,
-            &mut credentials.into_fn(&repo),
+            &repo,
+            &mut credentials,
             configure_client.map(|configure| Arc::new(Mutex::new(configure))),
             progress,
         )?;

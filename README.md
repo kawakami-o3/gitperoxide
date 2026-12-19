@@ -37,6 +37,10 @@ Like git since 2.56, a push to a URL also updates the remote-tracking refs of th
 pushes there, if there is exactly one. The documentation of the `push` module lists the settings
 that are read and those with which a push is refused.
 
+URL-scoped settings are matched as git matches them: `http.<url>.extraHeader`,
+`http.<url>.followRedirects` and `credential.<url>.*` (helpers, `username`, `useHttpPath`) apply
+to the URLs git applies them to, for pushes, fetches and clones alike.
+
 A push is refused if git would run a `pre-push` or `reference-transaction` hook, since
 gitperoxide does not run them; `skip_hooks(true)` pushes without them. A push that git would sign
 (`push.gpgSign`) is refused too. In a repository with Git LFS, the `pre-push` hook sends the

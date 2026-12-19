@@ -33,6 +33,8 @@ pub struct Request {
     pub authorization: Option<String>,
     /// The value of the `Host` header, like `127.0.0.1:8080`.
     pub host: String,
+    /// Every header, by name as sent and value, in the order received.
+    pub headers: Vec<(String, String)>,
 }
 
 /// A redirect the server answers with instead of serving a request.
@@ -367,6 +369,7 @@ fn serve<S: Read + Write>(shared: &Shared, stream: S) {
             path: path.clone(),
             authorization: head.header("Authorization").map(str::to_owned),
             host: head.header("Host").unwrap_or_default().to_owned(),
+            headers: head.headers.clone(),
         });
         let close = head
             .header("Connection")

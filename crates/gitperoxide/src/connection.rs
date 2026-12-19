@@ -10,7 +10,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::protocol::transport::client::blocking_io::{Transport, http};
 use gix::protocol::transport::{Protocol, Service};
 
-use crate::{redact, remote_config};
+use crate::{git_config, redact, remote_config, url_match};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -114,10 +114,8 @@ pub(crate) fn check_repository(
 /// Read and check what connecting to `written` needs.
 pub(crate) fn target(
     purpose: Purpose,
-    repo: &gix::Repository,
     config: &gix::config::File,
     written: BString,
-    remote_name: Option<&BStr>,
 ) -> Result<Target, Error> {
     use gix::url::Scheme;
 
@@ -153,17 +151,10 @@ pub(crate) fn target(
             url.scheme
         )));
     }
-    let mut options = match repo
-        .transport_options(url.to_bstring().as_bstr(), remote_name)
-        // The error of gix has the value in it, such as a proxy URL with its password.
-        .map_err(|_| Error::Configure("an http or proxy setting that gix cannot read".into()))?
-    {
-        Some(options) => match options.downcast::<http::Options>() {
-            Ok(options) => *options,
-            Err(_) => http::Options::default(),
-        },
-        None => http::Options::default(),
-    };
+    // gix reads `http.*` from `[http]` alone, and fails on values git passes over. The settings
+    // are read here, by URL, as git reads them: the two the reqwest backend applies, and the
+    // values of the others that git fails on.
+    let mut options = http_options(config, written.as_bstr())?;
     // gix 0.91 sends the `Authorization` header to wherever an earlier POST was redirected, also to
     // another host. A fetch sends several POSTs, so only its first request may be redirected.
     if purpose == Purpose::Fetch && options.follow_redirects == http::options::FollowRedirects::All
@@ -184,6 +175,129 @@ pub(crate) fn target(
     })
 }
 
+/// `http.extraHeader` and `http.followRedirects` for the URL `written`, chosen among the `[http]`
+/// and `[http "<url>"]` sections as git chooses them (`urlmatch_config_entry` in `http_init`):
+/// a value counts only if its section matches the URL at least as closely as the one before it
+/// for the same key. Values git passes over are not checked, as git does not read them.
+fn http_options(config: &gix::config::File, written: &BStr) -> Result<http::Options, Error> {
+    use http::options::FollowRedirects;
+
+    // Like git (`end_url_with_slash`), match the URL with a slash at its end.
+    let mut url = written.to_owned();
+    if !url.ends_with(b"/") {
+        url.push(b'/');
+    }
+    // Where it does not normalize, git reads `[http]` alone.
+    let url = url_match::normalize(url.as_bstr(), false);
+    let mut options = http::Options::default();
+    let mut follow_redirects = FollowRedirects::Initial;
+    url_match::scan(
+        config,
+        "http",
+        url.as_ref(),
+        url_match::Select::MostSpecific,
+        None,
+        &mut |key, value| {
+            match (key, value) {
+                ("extraheader", None) => {
+                    return Err("http.extraHeader without a value, on which git fails".into());
+                }
+                ("extraheader", Some(value)) if value.is_empty() => options.extra_headers.clear(),
+                ("extraheader", Some(value)) => options.extra_headers.push(
+                    value
+                        .to_str()
+                        .map_err(|_| "an http.extraHeader that is not UTF-8".to_owned())?
+                        .to_owned(),
+                ),
+                ("followredirects", Some(value)) if value == "initial" => {
+                    follow_redirects = FollowRedirects::Initial;
+                }
+                ("followredirects", value) => {
+                    follow_redirects = match git_config::git_bool(value) {
+                        Some(true) => FollowRedirects::All,
+                        Some(false) => FollowRedirects::None,
+                        None => {
+                            return Err(
+                                "a value of http.followRedirects that git does not read".into()
+                            );
+                        }
+                    };
+                }
+                (key, value) => check_http_value(key, value)?,
+            }
+            Ok(())
+        },
+    )
+    .map_err(|err| Error::Configure(err.into()))?;
+    options.follow_redirects = follow_redirects;
+    Ok(options)
+}
+
+/// Fail on a value of `http.<key>` that is not used here but on which git fails as it reads it
+/// (`http_options` in git's http.c). Values git only warns about are not checked.
+fn check_http_value(key: &str, value: Option<&BStr>) -> Result<(), String> {
+    const INTS: &[&str] = &[
+        "minsessions",
+        "maxrequests",
+        "lowspeedlimit",
+        "lowspeedtime",
+        "keepaliveidle",
+        "keepaliveinterval",
+        "keepalivecount",
+        "retryafter",
+        "maxretries",
+        "maxretrytime",
+    ];
+    const BOOLEANS: &[&str] = &[
+        "sslverify",
+        "sslcertpasswordprotected",
+        "ssltry",
+        "schannelcheckrevoke",
+        "schannelusesslcainfo",
+        "noepsv",
+        "proxysslcertpasswordprotected",
+        "savecookies",
+    ];
+    // Read with `git_config_string` or `git_config_pathname`, or otherwise refused without a
+    // value.
+    const WITH_VALUE: &[&str] = &[
+        "version",
+        "sslcipherlist",
+        "sslversion",
+        "sslcert",
+        "sslcerttype",
+        "sslkey",
+        "sslkeytype",
+        "sslcapath",
+        "sslcainfo",
+        "proxy",
+        "proxyauthmethod",
+        "proxysslcert",
+        "proxysslkey",
+        "proxysslcainfo",
+        "cookiefile",
+        "useragent",
+        "delegation",
+        "pinnedpubkey",
+        "curloptresolve",
+        "proactiveauth",
+    ];
+    let fails = if INTS.contains(&key) {
+        git_config::git_signed(value, i64::from(i32::MAX)).is_none()
+    } else if key == "postbuffer" {
+        // `ssize_t`, on the 64-bit targets this is built for.
+        git_config::git_signed(value, i64::MAX).is_none()
+    } else if BOOLEANS.contains(&key) || (key == "emptyauth" && value != Some("auto".into())) {
+        git_config::git_bool(value).is_none()
+    } else {
+        WITH_VALUE.contains(&key) && value.is_none()
+    };
+    if fails {
+        return Err(format!("a value of http.{key} on which git fails"));
+    }
+    Ok(())
+}
+
 /// A connection after the handshake.
 pub(crate) struct Connection {
     pub(crate) transport: Box<dyn Transport + Send>,
@@ -191,15 +305,28 @@ pub(crate) struct Connection {
 }
 
 /// Connect to `url` and receive the remote's refs.
+///
+/// Credentials come from `credentials`, for a request git would read the `credential.*` settings
+/// of `repo` for: those settings are read then, as git reads them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn connect(
     purpose: Purpose,
     version: Protocol,
-    Target { url, options, .. }: Target,
-    authenticate: &mut gix::remote::AuthenticateFn<'static>,
+    Target {
+        written,
+        url,
+        options,
+    }: Target,
+    repo: &gix::Repository,
+    credentials: &mut Credentials,
     configure_client: Option<SharedConfigureClientFn>,
     progress: &mut dyn gix::DynNestedProgress,
 ) -> Result<Connection, Error> {
     let url = &url;
+    let snapshot = repo.config_snapshot();
+    let config = snapshot.plumbing();
+    let mut helpers: Option<gix::credentials::helper::Cascade> = None;
+    let mut config_error: Option<String> = None;
     let mut transport = gix::protocol::transport::client::blocking_io::connect::connect(
         url.clone(),
         gix::protocol::transport::client::blocking_io::connect::Options {
@@ -224,7 +351,19 @@ pub(crate) fn connect(
             match action {
                 Action::Get(ref context) => match credentials_target(url, context) {
                     CredentialsTarget::Allowed => {
-                        authenticate(action).inspect_err(|_| auth_failed = true)
+                        let request = match credential_request(config, written.as_bstr(), context) {
+                            Ok(request) => request,
+                            Err(message) => {
+                                config_error = Some(message);
+                                return Err(gix::error::message(
+                                    "the credential settings cannot be read",
+                                )
+                                .validation_error());
+                            }
+                        };
+                        credentials
+                            .get(context, request, &mut helpers)
+                            .inspect_err(|_| auth_failed = true)
                     }
                     CredentialsTarget::Userinfo => {
                         redirected_userinfo = true;
@@ -236,14 +375,18 @@ pub(crate) fn connect(
                     }
                 },
                 // Like git, do not fail because storing or erasing credentials failed.
-                Action::Store(_) | Action::Erase(_) => Ok(authenticate(action).ok().flatten()),
+                Action::Store(_) | Action::Erase(_) => {
+                    Ok(credentials.finish(action, &mut helpers).ok().flatten())
+                }
             }
         },
         Vec::new(),
         &mut handshake_progress,
     )
     .map_err(|err| {
-        if redirected_userinfo {
+        if let Some(message) = config_error.take() {
+            Error::Configure(message.into())
+        } else if redirected_userinfo {
             Error::Unsupported(REDIRECT_USERINFO.into())
         } else if auth_failed || err.is_unauthenticated() {
             Error::Authentication(redact::error(err))
@@ -360,45 +503,251 @@ pub(crate) enum Credentials {
     Helpers,
 }
 
+/// What git reads from the `credential.*` settings for a request (`credential_apply_config`).
+struct CredentialRequest {
+    protocol: String,
+    /// The host as git has it, with a port if the URL names one.
+    host: String,
+    /// The path, unless `credential.useHttpPath` leaves it out.
+    path: Option<BString>,
+    /// `credential.username`, which may be empty.
+    username: Option<String>,
+    helpers: Vec<BString>,
+    use_http_path: bool,
+    protect_protocol: Option<bool>,
+}
+
+/// Read the `credential.*` settings for the request `context`, on a connection to the URL
+/// `written`, as git reads them when it asks for credentials. The error names the setting git
+/// fails on, without its value.
+fn credential_request(
+    config: &gix::config::File,
+    written: &BStr,
+    context: &gix::credentials::protocol::Context,
+) -> Result<CredentialRequest, String> {
+    let context_url = context
+        .url
+        .clone()
+        .or_else(|| context.to_url())
+        .ok_or_else(|| "a credential request without a URL".to_owned())?;
+    // git takes the credential from the URL it connects to (`credential_from_url`).
+    let fields = url_match::partial_credential(request_url(written, context_url.as_bstr()))
+        .ok_or_else(|| "a credential URL with a newline".to_owned())?;
+    let (Some(protocol), Some(host)) = (fields.protocol, fields.host) else {
+        return Err("a credential URL without a protocol or host".to_owned());
+    };
+    let text = |value: BString, what: &str| {
+        String::from_utf8(value.into())
+            .map_err(|_| format!("a credential {what} that is not UTF-8"))
+    };
+    let protocol = text(protocol, "protocol")?;
+    let host = text(host, "host")?;
+    let path = fields.path;
+    // A user name in the URL other than an empty one is refused before connecting.
+    let url_username = fields
+        .username
+        .map(|name| text(name, "user name"))
+        .transpose()?;
+
+    // Like git (`credential_format`), the URL to match is made of the credential's fields, encoded
+    // again. Where it does not normalize, only patterns that are not whole URLs can match.
+    let mut formatted = BString::from(format!("{protocol}://"));
+    if let Some(name) = url_username.as_deref().filter(|name| !name.is_empty()) {
+        url_match::percent_encode(&mut formatted, name.as_bytes(), url_match::Encode::User);
+        formatted.push(b'@');
+    }
+    url_match::percent_encode(
+        &mut formatted,
+        host.as_bytes(),
+        url_match::Encode::HostAndPort,
+    );
+    if let Some(path) = &path {
+        formatted.push(b'/');
+        url_match::percent_encode(&mut formatted, path, url_match::Encode::Path);
+    }
+    let normalized = url_match::normalize(formatted.as_bstr(), false);
+
+    let state = std::cell::RefCell::new(CredentialRequest {
+        protocol,
+        host,
+        path,
+        username: url_username,
+        helpers: Vec::new(),
+        use_http_path: false,
+        protect_protocol: None,
+    });
+    // A pattern that is not a whole URL is compared with the credential as read so far, so a
+    // `credential.username` before it counts (`match_partial_url`).
+    let mut partial = |pattern: &BStr| {
+        let Some(want) = url_match::partial_credential(pattern) else {
+            return false;
+        };
+        let have = state.borrow();
+        let check = |want: &Option<BString>, have: Option<&[u8]>| {
+            want.as_ref()
+                .is_none_or(|want| have.is_some_and(|have| want.as_slice() == have))
+        };
+        check(&want.protocol, Some(have.protocol.as_bytes()))
+            && check(&want.host, Some(have.host.as_bytes()))
+            && check(&want.path, have.path.as_ref().map(|path| path.as_slice()))
+            && check(&want.username, have.username.as_ref().map(String::as_bytes))
+    };
+    url_match::scan(
+        config,
+        "credential",
+        normalized.as_ref(),
+        url_match::Select::All,
+        Some(&mut partial),
+        &mut |key, value| {
+            let Some(value) = value else {
+                return Err(format!(
+                    "credential.{key} without a value, on which git fails"
+                ));
+            };
+            let boolean = || {
+                git_config::git_bool(Some(value))
+                    .ok_or_else(|| format!("a value of credential.{key} that git does not read"))
+            };
+            let mut state = state.borrow_mut();
+            match key {
+                "helper" if value.is_empty() => state.helpers.clear(),
+                "helper" => state.helpers.push(value.to_owned()),
+                "username" => {
+                    state.username = Some(
+                        value
+                            .to_str()
+                            .map_err(|_| "a credential.username that is not UTF-8".to_owned())?
+                            .to_owned(),
+                    );
+                }
+                "usehttppath" => state.use_http_path = boolean()?,
+                "protectprotocol" => state.protect_protocol = Some(boolean()?),
+                "sanitizeprompt" => {
+                    boolean()?;
+                }
+                _ => {}
+            }
+            Ok(())
+        },
+    )?;
+    let mut request = state.into_inner();
+    if !request.use_http_path && matches!(request.protocol.as_str(), "http" | "https") {
+        request.path = None;
+    }
+    Ok(request)
+}
+
+/// The URL git takes the credential from: `written` as it is written while the request goes there,
+/// and the URL the request goes to after a redirect elsewhere.
+fn request_url<'a>(written: &'a BStr, url: &'a BStr) -> &'a BStr {
+    let same = |a: &gix::Url, b: &gix::Url| {
+        let path = |url: &gix::Url| url.path.trim_end_with(|c| c == '/').to_owned();
+        a.scheme == b.scheme
+            && a.host() == b.host()
+            && a.port_or_default() == b.port_or_default()
+            && path(a) == path(b)
+    };
+    match (gix::url::parse(written), gix::url::parse(url)) {
+        (Ok(a), Ok(b)) if same(&a, &b) => written,
+        _ => url,
+    }
+}
+
 impl Credentials {
-    pub(crate) fn into_fn(self, repo: &gix::Repository) -> gix::remote::AuthenticateFn<'static> {
+    /// Answer a `Get` request on `context`, after `credentials_target` allowed it, with what
+    /// the `credential.*` settings say in `request`.
+    fn get(
+        &mut self,
+        context: &gix::credentials::protocol::Context,
+        request: CredentialRequest,
+        helpers: &mut Option<gix::credentials::helper::Cascade>,
+    ) -> gix::Result<Option<gix::credentials::protocol::Outcome>> {
+        use gix::credentials::helper::{Action, Cascade};
         match self {
-            Credentials::None => Box::new(|_action| Ok(None)),
-            Credentials::Callback(authenticate) => authenticate,
-            Credentials::Helpers => configured_helpers(repo.clone()),
+            Credentials::None => Ok(None),
+            Credentials::Callback(authenticate) => {
+                let mut context = context.clone();
+                if let Some(username) = &request.username {
+                    context.username = Some(username.clone());
+                    // gix's own helper code takes the user name from the URL again.
+                    if !username.is_empty() {
+                        context.url = context.url.take().map(|url| with_user(url, username));
+                    }
+                }
+                authenticate(Action::Get(context))
+            }
+            Credentials::Helpers => {
+                // The fields are set and the URL is left out, so that the user name reaches the
+                // helpers also when it is empty, which a URL cannot carry.
+                let mut context = context.clone();
+                context.url = None;
+                context.protocol = Some(request.protocol);
+                context.host = Some(request.host);
+                context.path = request.path;
+                if request.username.is_some() {
+                    context.username = request.username;
+                }
+                let mut context_options = context.options;
+                if let Some(protect) = request.protect_protocol {
+                    context_options.protect_protocol = protect;
+                    context.options.protect_protocol = protect;
+                }
+                let programs = request
+                    .helpers
+                    .into_iter()
+                    .map(gix::credentials::Program::from_custom_definition)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let cascade = helpers.insert(Cascade {
+                    programs,
+                    stderr: true,
+                    use_http_path: request.use_http_path,
+                    context_options,
+                    query_user_only: false,
+                });
+                cascade.invoke(Action::Get(context), no_prompt())
+            }
+        }
+    }
+
+    /// Pass on a `Store` or `Erase` request to where the credentials came from.
+    fn finish(
+        &mut self,
+        action: gix::credentials::helper::Action,
+        helpers: &mut Option<gix::credentials::helper::Cascade>,
+    ) -> gix::Result<Option<gix::credentials::protocol::Outcome>> {
+        match self {
+            Credentials::None => Ok(None),
+            Credentials::Callback(authenticate) => authenticate(action),
+            Credentials::Helpers => match helpers.as_mut() {
+                Some(cascade) => cascade.invoke(action, no_prompt()),
+                None => Ok(None),
+            },
         }
     }
 }
 
-/// Run the credential helpers configured for the URL of each `Get` action, never prompting.
-///
-/// This follows gix's default for fetches, which selects the helpers by the URL the request
-/// went to, but disables the terminal and askpass prompts.
-fn configured_helpers(repo: gix::Repository) -> gix::remote::AuthenticateFn<'static> {
-    use gix::credentials::helper::{Action, Cascade};
-    let mut cascade: Option<Cascade> = None;
-    let no_prompt = gix::prompt::Options {
+/// `url` with the user name `user`, percent-encoded as git encodes it (`credential_format`).
+fn with_user(url: BString, user: &str) -> BString {
+    let Some((scheme, rest)) = url.to_str().ok().and_then(|url| url.split_once("://")) else {
+        return url;
+    };
+    let mut encoded = String::new();
+    for byte in user.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("{scheme}://{encoded}@{rest}").into()
+}
+
+/// Helpers run without the terminal and askpass prompts.
+fn no_prompt() -> gix::prompt::Options {
+    gix::prompt::Options {
         askpass: None,
         mode: gix::prompt::Mode::Disable,
-    };
-    Box::new(move |action| {
-        if let Action::Get(context) = &action {
-            let url = context
-                .url
-                .clone()
-                .or_else(|| context.to_url())
-                .ok_or_else(|| {
-                    gix::error::message("the credential request has no URL").validation_error()
-                })?;
-            let url = gix::url::parse(url.as_bstr())?;
-            let (helpers, _, _) = repo.config_snapshot().credential_helpers(url)?;
-            cascade = Some(helpers);
-        }
-        match cascade.as_mut() {
-            Some(cascade) => cascade.invoke(action, no_prompt.clone()),
-            None => Ok(None),
-        }
-    })
+    }
 }
 
 fn configure_transport(
@@ -435,6 +784,312 @@ fn configure_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_come_from_the_written_url_until_a_redirect_leads_elsewhere() {
+        let written = "https://Example.COM:443/r.git";
+        for (url, expected) in [
+            ("https://example.com/r.git", written),
+            ("https://example.com/r.git/", written),
+            (
+                "https://example.com/other.git",
+                "https://example.com/other.git",
+            ),
+            (
+                "https://example.com:8443/r.git",
+                "https://example.com:8443/r.git",
+            ),
+            ("http://example.com/r.git", "http://example.com/r.git"),
+        ] {
+            assert_eq!(request_url(written.into(), url.into()), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn user_names_go_into_urls_percent_encoded() {
+        assert_eq!(
+            with_user("https://h.example/r.git".into(), "a b/c@d~e"),
+            "https://a%20b%2Fc%40d~e@h.example/r.git"
+        );
+        assert_eq!(with_user("not a url".into(), "a"), "not a url");
+    }
+
+    /// The fields and settings git reads for a request to `url`, with `config`.
+    fn request(config: &str, url: &str) -> Result<String, String> {
+        let config = gix::config::File::try_from(config).expect("valid configuration");
+        let context = gix::credentials::protocol::Context {
+            url: Some(url.into()),
+            ..Default::default()
+        };
+        credential_request(&config, url.into(), &context).map(|request| {
+            format!(
+                "{} {} {:?} {:?} {:?} {}",
+                request.protocol,
+                request.host,
+                request.path,
+                request.username,
+                request.helpers,
+                request.use_http_path
+            )
+        })
+    }
+
+    #[test]
+    fn credential_requests_are_read_as_git_reads_them() {
+        let cases: &[(&str, &str, Result<&str, ()>)] = &[
+            // Leading and trailing slashes of the path are removed; it is left out unless
+            // `useHttpPath`.
+            (
+                "[credential]\nuseHttpPath = true",
+                "https://h.example//x/r.git/",
+                Ok(r#"https h.example Some("x/r.git") None [] true"#),
+            ),
+            (
+                "",
+                "https://h.example/x/r.git",
+                Ok("https h.example None None [] false"),
+            ),
+            // The path is matched encoded again, as git encodes it.
+            (
+                "[credential \"https://h.example/a%25zz\"]\nhelper = a",
+                "https://h.example/a%25zz/r.git",
+                Ok(r#"https h.example None None ["a"] false"#),
+            ),
+            (
+                "[credential \"https://h.example/a+b\"]\nhelper = a",
+                "https://h.example/a+b/r.git",
+                Ok("https h.example None None [] false"),
+            ),
+            (
+                "[credential \"https://h.example/q%2Bq\"]\nhelper = a",
+                "https://h.example/q+q/r.git",
+                Ok(r#"https h.example None None ["a"] false"#),
+            ),
+            // A host git encodes does not normalize, so only partial patterns match.
+            (
+                "[credential \"https://a_b.example\"]\nhelper = a\n\
+                 [credential \"a_b.example\"]\nhelper = b",
+                "https://a_b.example/r.git",
+                Ok(r#"https a_b.example None None ["b"] false"#),
+            ),
+            // The port is kept as written.
+            (
+                "[credential \"h.example:443\"]\nhelper = a",
+                "https://h.example:443/r.git",
+                Ok(r#"https h.example:443 None None ["a"] false"#),
+            ),
+            // An empty user name in the URL is one.
+            (
+                "",
+                "https://@h.example/r.git",
+                Ok(r#"https h.example None Some("") [] false"#),
+            ),
+            (
+                "[credential]\nusername = alice\nhelper = a\nhelper =\nhelper = b",
+                "https://h.example/r.git",
+                Ok(r#"https h.example None Some("alice") ["b"] false"#),
+            ),
+            (
+                "[credential]\nuseHttpPath = maybe",
+                "https://h.example/r.git",
+                Err(()),
+            ),
+            (
+                "[credential]\nprotectProtocol = maybe",
+                "https://h.example/r.git",
+                Err(()),
+            ),
+            (
+                "[credential]\nsanitizePrompt = maybe",
+                "https://h.example/r.git",
+                Err(()),
+            ),
+            (
+                "[credential]\nsanitizePrompt = true",
+                "https://h.example/r.git",
+                Ok("https h.example None None [] false"),
+            ),
+            ("[credential]\nother", "https://h.example/r.git", Err(())),
+            (
+                "[credential \"https://other.example\"]\nother",
+                "https://h.example/r.git",
+                Ok("https h.example None None [] false"),
+            ),
+        ];
+        for (config, url, expected) in cases {
+            assert_eq!(
+                request(config, url).map_err(|_| ()),
+                expected.map(str::to_owned),
+                "{config} {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_http_value_git_fails_on_is_refused() {
+        // How git's `http_options` (http.c, v2.56.1) reads each key.
+        enum Read {
+            Int,
+            SsizeT,
+            Bool,
+            NeedsValue,
+            Anything,
+        }
+        use Read::*;
+        let keys = [
+            ("version", NeedsValue),
+            ("sslverify", Bool),
+            ("sslcipherlist", NeedsValue),
+            ("sslversion", NeedsValue),
+            ("sslcert", NeedsValue),
+            ("sslcerttype", NeedsValue),
+            ("sslkey", NeedsValue),
+            ("sslkeytype", NeedsValue),
+            ("sslcapath", NeedsValue),
+            ("sslcainfo", NeedsValue),
+            ("sslcertpasswordprotected", Bool),
+            ("ssltry", Bool),
+            ("sslbackend", Anything),
+            ("schannelcheckrevoke", Bool),
+            ("schannelusesslcainfo", Bool),
+            ("minsessions", Int),
+            ("maxrequests", Int),
+            ("lowspeedlimit", Int),
+            ("lowspeedtime", Int),
+            ("noepsv", Bool),
+            ("proxy", NeedsValue),
+            ("proxyauthmethod", NeedsValue),
+            ("proxysslcert", NeedsValue),
+            ("proxysslkey", NeedsValue),
+            ("proxysslcainfo", NeedsValue),
+            ("proxysslcertpasswordprotected", Bool),
+            ("cookiefile", NeedsValue),
+            ("savecookies", Bool),
+            ("postbuffer", SsizeT),
+            ("useragent", NeedsValue),
+            ("delegation", NeedsValue),
+            ("pinnedpubkey", NeedsValue),
+            ("curloptresolve", NeedsValue),
+            ("proactiveauth", NeedsValue),
+            ("keepaliveidle", Int),
+            ("keepaliveinterval", Int),
+            ("keepalivecount", Int),
+            ("retryafter", Int),
+            ("maxretries", Int),
+            ("maxretrytime", Int),
+            ("unknownkey", Anything),
+        ];
+        for (key, read) in keys {
+            let (ok, fails): (&[Option<&str>], &[Option<&str>]) = match read {
+                Int => (&[Some("2k"), Some("0x10")], &[None, Some("x"), Some("2g")]),
+                SsizeT => (&[Some("3g")], &[None, Some("x"), Some("1kb")]),
+                Bool => (&[None, Some("off"), Some("2")], &[Some("maybe")]),
+                NeedsValue => (&[Some("v"), Some("")], &[None]),
+                Anything => (&[None, Some("x")], &[]),
+            };
+            for (values, expected) in [(ok, true), (fails, false)] {
+                for value in values {
+                    assert_eq!(
+                        check_http_value(key, value.map(Into::into)).is_ok(),
+                        expected,
+                        "http.{key} {value:?}"
+                    );
+                }
+            }
+        }
+        // `auto` is read before the boolean.
+        assert!(check_http_value("emptyauth", Some("auto".into())).is_ok());
+        assert!(check_http_value("emptyauth", Some("maybe".into())).is_err());
+    }
+
+    #[test]
+    fn only_general_http_settings_apply_to_urls_git_cannot_normalize() {
+        let config = gix::config::File::try_from(
+            "[http]\nextraHeader = A: 1\n[http \"https://a~b.example\"]\nextraHeader = B: 2",
+        )
+        .expect("valid configuration");
+        let options = http_options(&config, "https://a~b.example/r.git".into()).expect("read");
+        assert_eq!(options.extra_headers, ["A: 1"]);
+    }
+
+    #[test]
+    fn http_settings_are_read_for_the_url_as_git_reads_them() {
+        use http::options::FollowRedirects::{All, Initial, None as Never};
+        let url = "https://h.example/grp/r.git";
+        let read = |text: &str| {
+            let config = gix::config::File::try_from(text).expect("valid configuration");
+            http_options(&config, url.into())
+                .map(|options| (options.extra_headers, options.follow_redirects))
+                .map_err(|_| ())
+        };
+        let headers = |list: &[&str]| list.iter().map(|header| header.to_string()).collect();
+        type Read = Result<(Vec<String>, http::options::FollowRedirects), ()>;
+        let cases: &[(&str, Read)] = &[
+            ("", Ok((Vec::new(), Initial))),
+            (
+                "[http]\nfollowRedirects = initial\nextraHeader =",
+                Ok((Vec::new(), Initial)),
+            ),
+            ("[http]\nfollowRedirects", Ok((Vec::new(), All))),
+            ("[http]\nfollowRedirects =", Ok((Vec::new(), Never))),
+            ("[http]\nfollowRedirects = maybe", Err(())),
+            (
+                "[http]\nfollowRedirects = maybe\nfollowRedirects = true",
+                Err(()),
+            ),
+            ("[http]\nextraHeader", Err(())),
+            // Other values on which git fails as it reads them.
+            (
+                "[http]\nlowSpeedLimit = 0x10\npostBuffer = 3g",
+                Ok((Vec::new(), Initial)),
+            ),
+            ("[http]\nlowSpeedLimit = 2g", Err(())),
+            ("[http]\npostBuffer = 1kb", Err(())),
+            ("[http]\nsslVerify = maybe", Err(())),
+            (
+                "[http]\nemptyAuth = auto\nsslVersion = bogus",
+                Ok((Vec::new(), Initial)),
+            ),
+            ("[http]\nemptyAuth = maybe", Err(())),
+            ("[http]\nproxy", Err(())),
+            ("[http]\nsslBackend", Ok((Vec::new(), Initial))),
+            (
+                "[http \"https://other.example\"]\nproxy",
+                Ok((Vec::new(), Initial)),
+            ),
+            // A section for another URL is not read, as in git.
+            (
+                "[http \"https://other.example\"]\nfollowRedirects = maybe",
+                Ok((Vec::new(), Initial)),
+            ),
+            (
+                "[http \"https://h.example/grp\"]\nfollowRedirects = maybe",
+                Err(()),
+            ),
+            // A value after a more specific one for the same key is passed over, unread.
+            (
+                "[http \"https://h.example\"]\nfollowRedirects = false\n\
+                 [http]\nfollowRedirects = maybe",
+                Ok((Vec::new(), Never)),
+            ),
+            // Headers add up in the order of the sections, if each is at least as specific.
+            (
+                "[http]\nextraHeader = A: 1\n[http \"https://h.example/grp\"]\nextraHeader = B: 2",
+                Ok((headers(&["A: 1", "B: 2"]), Initial)),
+            ),
+            (
+                "[http \"https://h.example/grp\"]\nextraHeader = B: 2\n[http]\nextraHeader = A: 1",
+                Ok((headers(&["B: 2"]), Initial)),
+            ),
+            (
+                "[http]\nextraHeader = A: 1\nextraHeader =\nextraHeader = C: 3",
+                Ok((headers(&["C: 3"]), Initial)),
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(&read(text), expected, "{text}");
+        }
+    }
 
     #[test]
     fn credentials_go_only_to_the_url_they_were_asked_for() {

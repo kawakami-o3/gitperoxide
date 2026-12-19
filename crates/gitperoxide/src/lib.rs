@@ -38,4 +38,5 @@ mod redact;
 mod ref_update;
 mod reflog;
 mod remote_config;
+mod url_match;
 mod worktrees;

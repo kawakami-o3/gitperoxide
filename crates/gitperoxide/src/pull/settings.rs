@@ -268,10 +268,9 @@ fn readable(kind: Kind, value: Option<&BStr>) -> bool {
     }
 }
 
-/// The number git reads from `value` (with an optional `k`, `m` or `g`), if it fits in an `int`.
+/// The number git reads from `value` with `git_parse_int`.
 fn int(value: &BStr) -> Option<i64> {
-    let number = gix::config::Integer::try_from(value).ok()?.to_decimal()?;
-    i32::try_from(number).ok().map(i64::from)
+    crate::git_config::git_signed(Some(value), i64::from(i32::MAX))
 }
 
 fn unreadable(key: &str) -> Error {

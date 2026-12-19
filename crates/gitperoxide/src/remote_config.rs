@@ -702,30 +702,6 @@ pub(crate) fn is_protocol_allowed(
     }
 }
 
-/// Fail on the values of `http.followRedirects` and `http.extraHeader` on which git fails. gix
-/// takes other values of the first for the default, and leaves out keys without a value.
-pub(crate) fn check_http(config: &gix::config::File) -> Result<(), String> {
-    for section in config.sections_by_name("http").into_iter().flatten() {
-        if section.header().subsection_name().is_some() {
-            continue;
-        }
-        for Entry { key, value } in entries(&section)? {
-            match (key.as_str(), value) {
-                ("extraheader", None) => {
-                    return Err("http.extraHeader without a value, on which git fails".into());
-                }
-                ("followredirects", Some(value))
-                    if value != "initial" && git_bool(Some(value.as_bstr())).is_none() =>
-                {
-                    return Err("a value of http.followRedirects that git does not read".into());
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1070,25 +1046,6 @@ mod tests {
                 |redirected| is_protocol_allowed(&parse(text), "http", redirected).map_err(|_| ());
             assert_eq!(allowed(false), direct, "{text}");
             assert_eq!(allowed(true), redirected, "{text}");
-        }
-    }
-
-    #[test]
-    fn http_settings_on_which_git_fails_are_refused() {
-        for (text, ok) in [
-            ("[http]\nfollowRedirects = initial\nextraHeader =", true),
-            ("[http]\nfollowRedirects", true),
-            ("[http]\nfollowRedirects =", true),
-            ("[http]\nfollowRedirects = false\nsslVerify = maybe", true),
-            ("[http \"https://h\"]\nfollowRedirects = maybe", true),
-            ("[http]\nfollowRedirects = maybe", false),
-            (
-                "[http]\nfollowRedirects = maybe\nfollowRedirects = true",
-                false,
-            ),
-            ("[http]\nextraHeader", false),
-        ] {
-            assert_eq!(check_http(&parse(text)).is_ok(), ok, "{text}");
         }
     }
 }

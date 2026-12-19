@@ -80,16 +80,65 @@ pub(crate) fn git_bool(value: Option<&BStr>) -> Option<bool> {
     let Some(value) = value else {
         return Some(true);
     };
-    if value.is_empty() {
-        return Some(false);
+    // `git_parse_maybe_bool_text`, then a number as `git_parse_int` reads it.
+    let word = value.to_ascii_lowercase();
+    match word.as_slice() {
+        b"" | b"false" | b"no" | b"off" => Some(false),
+        b"true" | b"yes" | b"on" => Some(true),
+        _ => git_signed(Some(value), i64::from(i32::MAX)).map(|number| number != 0),
     }
-    let boolean = gix::config::Boolean::try_from(value).ok()?;
-    if let Ok(number) = gix::config::Integer::try_from(value) {
-        number
-            .to_decimal()
-            .and_then(|number| i32::try_from(number).ok())?;
+}
+
+/// The number git reads from `value` with `git_parse_signed`, if it is at most `max` either way:
+/// what C's `strtoimax` reads in base 0 (decimal, `0x` hexadecimal or `0` octal, after spaces and
+/// a sign), times the unit `k`, `m` or `g` (any case) that may follow. `None` where git fails.
+pub(crate) fn git_signed(value: Option<&BStr>, max: i64) -> Option<i64> {
+    let value = value?;
+    let text = value.as_bytes();
+    let mut i = text
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
+        .unwrap_or(text.len());
+    let negative = match text.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let (radix, start) = match &text[i..] {
+        [b'0', b'x' | b'X', next, ..] if next.is_ascii_hexdigit() => (16, i + 2),
+        [b'0', ..] => (8, i),
+        _ => (10, i),
+    };
+    let digits = text[start..]
+        .iter()
+        .take_while(|b| (**b as char).is_digit(radix))
+        .count();
+    if digits == 0 {
+        return None;
     }
-    Some(boolean.is_true())
+    let end = start + digits;
+    let magnitude = std::str::from_utf8(&text[start..end]).ok()?;
+    // `strtoimax` fails with ERANGE outside of `intmax_t`.
+    let magnitude = i128::from_str_radix(magnitude, radix).ok()?;
+    let number = if negative { -magnitude } else { magnitude };
+    let number = i64::try_from(number).ok()?;
+    let factor: i64 = match text[end..].to_ascii_lowercase().as_slice() {
+        b"" => 1,
+        b"k" => 1 << 10,
+        b"m" => 1 << 20,
+        b"g" => 1 << 30,
+        _ => return None,
+    };
+    if (number < 0 && (-max - 1) / factor > number) || (number > 0 && max / factor < number) {
+        return None;
+    }
+    Some(number * factor)
 }
 
 /// The boolean `<name>.<subsection>.<key>` (`key` in lower case), if it is set. The error names a
@@ -143,6 +192,38 @@ pub(crate) fn check_shared_repository(config: &gix::config::Snapshot<'_>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_are_read_as_git_reads_them() {
+        let int = i64::from(i32::MAX);
+        for (value, expected) in [
+            (Some("12"), Some(12)),
+            (Some(" -12"), Some(-12)),
+            (Some("+7"), Some(7)),
+            (Some("0x10"), Some(16)),
+            (Some("010"), Some(8)),
+            (Some("0"), Some(0)),
+            (Some("09"), None),
+            (Some("2k"), Some(2048)),
+            (Some("1G"), Some(1 << 30)),
+            (Some("2g"), None),
+            (Some("-2g"), Some(-(1 << 31))),
+            (Some("2147483647"), Some(int)),
+            (Some("2147483648"), None),
+            (Some("1kb"), None),
+            (Some("1 "), None),
+            (Some(""), None),
+            (Some("x"), None),
+            (Some("99999999999999999999"), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                git_signed(value.map(Into::into), int),
+                expected,
+                "{value:?}"
+            );
+        }
+    }
 
     fn parse(text: &str) -> gix::config::File {
         gix::config::File::try_from(text).expect("valid configuration")
@@ -205,6 +286,10 @@ mod tests {
             ("1k", Some(true)),
             ("4g", None),
             ("maybe", None),
+            ("0x0", Some(false)),
+            (" 1", Some(true)),
+            ("0b1", None),
+            ("true ", None),
         ] {
             assert_eq!(git_bool(Some(value.into())), expected, "{value:?}");
         }
