@@ -1,64 +1,91 @@
+# Measurement only, on a branch that is never merged: replaces the jobs of ci.yml there, so that
+# `gh workflow run ci.yml --ref <branch> -f os=windows` runs this.
 name: CI
 
-# Runs only when started by hand (Actions, CI, Run workflow): Actions minutes are limited for
-# this repository, and scripts/check.sh runs the checks and the tests on the author's machine
-# (see CONTRIBUTING.md). The tests run here on one OS, for what needs that OS's runner: Windows,
-# which cannot be tested locally, or Linux on x86_64, where timing differs from a local Docker.
 on:
   workflow_dispatch:
     inputs:
       os:
-        description: OS to run the tests on
         type: choice
         options: [linux, windows]
-        default: linux
+        default: windows
       test_args:
-        description: >-
-          Arguments for cargo test instead of --workspace, such as
-          "-p gitperoxide-testsuite --test clone", which builds and runs that test binary only
         type: string
         default: ""
 
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  test-linux:
-    if: github.event_name == 'workflow_dispatch' && inputs.os == 'linux'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: ./.github/actions/install-git
-      - run: cargo test --locked --no-fail-fast ${TEST_ARGS:---workspace}
-        env:
-          TEST_ARGS: ${{ inputs.test_args }}
-
-  test-windows:
-    if: github.event_name == 'workflow_dispatch' && inputs.os == 'windows'
+  measure-windows:
+    if: inputs.os == 'windows'
     runs-on: windows-2025
-    timeout-minutes: 240
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
     steps:
-      # Keep line endings as committed, for the sources and the test inputs.
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
       - uses: ./.github/actions/install-git
-      # The whole workspace with the Windows toolchain, the test suite's C dependencies included.
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # pwsh splits the arguments into words; `$args` would be PowerShell's own variable.
-      - run: |
-          $testArgs = @(-split $env:TEST_ARGS | Where-Object { $_ })
-          if ($testArgs.Count -eq 0) { $testArgs = @('--workspace') }
-          cargo test --locked --no-fail-fast @testArgs
-          exit $LASTEXITCODE
-        env:
-          TEST_ARGS: ${{ inputs.test_args }}
+
+      - name: Machine and Defender
+        run: |
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors
+          Get-MpComputerStatus | Select-Object AMServiceEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled
+          (Get-MpPreference).ExclusionPath
+
+      - name: Build the tests and the shim
+        run: |
+          cargo test --locked -p gitperoxide-testsuite --test switch --no-run
+          cargo build --release --manifest-path measure/gitshim/Cargo.toml --target-dir "$env:RUNNER_TEMP\shim"
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\shimbin" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\shim\release\git.exe" "$env:RUNNER_TEMP\shimbin\git.exe"
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\logs" | Out-Null
+
+      - name: Spawn cost, Defender on
+        run: ./measure/spawn.ps1 on
+
+      - name: switch, Defender on
+        run: |
+          $t = Measure-Command { cargo test --locked -q -p gitperoxide-testsuite --test switch | Out-Host }
+          "switch on: $($t.TotalSeconds) s"
+
+      - name: switch with the shim, Defender on
+        run: |
+          $env:GITSHIM_REAL = (Get-Command git).Source
+          $env:GITSHIM_LOG = "$env:RUNNER_TEMP\logs\switch-on.log"
+          $env:PATH = "$env:RUNNER_TEMP\shimbin;$env:PATH"
+          $t = Measure-Command { cargo test --locked -q -p gitperoxide-testsuite --test switch | Out-Host }
+          "switch with shim on: $($t.TotalSeconds) s"
+
+      - name: Turn real-time protection off
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled
+
+      - name: Spawn cost, Defender off
+        run: ./measure/spawn.ps1 off
+
+      - name: switch, Defender off
+        run: |
+          $t = Measure-Command { cargo test --locked -q -p gitperoxide-testsuite --test switch | Out-Host }
+          "switch off: $($t.TotalSeconds) s"
+
+      - name: switch with the shim, Defender off
+        run: |
+          $env:GITSHIM_REAL = (Get-Command git).Source
+          $env:GITSHIM_LOG = "$env:RUNNER_TEMP\logs\switch-off.log"
+          $env:PATH = "$env:RUNNER_TEMP\shimbin;$env:PATH"
+          $t = Measure-Command { cargo test --locked -q -p gitperoxide-testsuite --test switch | Out-Host }
+          "switch with shim off: $($t.TotalSeconds) s"
+
+      - name: Summaries
+        if: always()
+        run: |
+          ./measure/summarize.ps1 "$env:RUNNER_TEMP\logs\switch-on.log"
+          ./measure/summarize.ps1 "$env:RUNNER_TEMP\logs\switch-off.log"

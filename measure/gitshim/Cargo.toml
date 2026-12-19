@@ -1,0 +1,10 @@
+[package]
+name = "git"
+version = "0.0.0"
+edition = "2021"
+
+[workspace]
+
+[[bin]]
+name = "git"
+path = "src/main.rs"
