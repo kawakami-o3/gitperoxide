@@ -10,10 +10,9 @@ use crate::git;
 /// What a checkout scenario compares between implementations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
-    /// `git ls-files -s`.
+    /// `git ls-files -s -v`: the entries with their stage, each after the tag that `-v` gives
+    /// (lowercase for those that are assume-unchanged, `S` for skip-worktree, `M` for unmerged).
     pub index: String,
-    /// `git ls-files -v`, which marks entries that are assume-unchanged.
-    pub flags: String,
     /// The paths of the index entries added with intent-to-add.
     pub intent_to_add: Vec<String>,
     /// Every directory, file and symbolic link below the worktree root, `.git` excluded, and the
@@ -42,28 +41,28 @@ impl Snapshot {
             git::run(dir, &args)
         };
         let symbolic = git::output(dir, &["--no-optional-locks", "symbolic-ref", "-q", "HEAD"]);
-        let resolved = git::output(
-            dir,
-            &[
-                "--no-optional-locks",
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "HEAD",
-            ],
-        );
-        let head = format!(
-            "{} {}",
-            symbolic.stdout.escape_ascii(),
-            String::from_utf8_lossy(&resolved.stdout).trim()
-        );
+        // `HEAD` is listed with the refs where it resolves, in place of `git rev-parse HEAD`.
+        let listed = run(&[
+            "for-each-ref",
+            "--include-root-refs",
+            "--format=%(objectname) %(refname)",
+        ]);
+        let mut resolved = "";
+        let mut refs = Vec::new();
+        for line in listed.lines() {
+            match line.split_once(' ') {
+                Some((id, "HEAD")) => resolved = id,
+                Some((_, name)) if name.starts_with("refs/") => refs.push(line),
+                _ => {}
+            }
+        }
+        let head = format!("{} {resolved}", symbolic.stdout.escape_ascii());
         Snapshot {
-            index: run(&["ls-files", "-s"]),
-            flags: run(&["ls-files", "-v"]),
+            index: run(&["ls-files", "-s", "-v"]),
             intent_to_add: intent_to_add(dir),
             worktree: worktree(dir),
             head,
-            refs: run(&["for-each-ref", "--format=%(objectname) %(refname)"]),
+            refs: refs.join("\n"),
             status: status(dir),
         }
     }
@@ -489,17 +488,21 @@ pub struct GitDir {
 
 /// The [`GitDir`] of the worktree at `worktree`.
 pub fn git_dir(worktree: &Path) -> GitDir {
-    let path = |args: &[&str]| {
-        let out = git::run(worktree, args);
-        let path = Path::new(&out);
+    let path = |out: &str| {
+        let path = Path::new(out);
         if path.is_absolute() {
             path.to_owned()
         } else {
             worktree.join(path)
         }
     };
-    let git_dir = path(&["rev-parse", "--absolute-git-dir"]);
-    let common = path(&["rev-parse", "--git-common-dir"]);
+    let dirs = git::run(
+        worktree,
+        &["rev-parse", "--absolute-git-dir", "--git-common-dir"],
+    );
+    let mut dirs = dirs.lines();
+    let git_dir = path(dirs.next().expect("the git directory"));
+    let common = path(dirs.next().expect("the common directory"));
     let mut reflogs = BTreeMap::new();
     let mut roots = vec![("", git_dir.join("logs"))];
     let same = |a: &Path, b: &Path| {
