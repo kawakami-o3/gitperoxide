@@ -1251,6 +1251,32 @@ fn unsupported_reason(path: &BStr, reason: decision::Unsupported) -> String {
     }
 }
 
+/// The checks of [`update()`] that do not depend on the target tree, for `index` and `head`.
+pub(crate) fn check_before(
+    repo: &gix::Repository,
+    index: &gix::index::State,
+    head: &gix::index::State,
+    mode: Mode,
+) -> Result<(), Error> {
+    check_repository(repo)?;
+    for (state, what) in [(index, "index"), (head, "tree of HEAD")] {
+        if state.is_sparse() {
+            return Err(Error::Unsupported(format!("a sparse {what}")));
+        }
+    }
+    if mode == Mode::Safe && index.entries().iter().any(|entry| entry.stage_raw() != 0) {
+        return Err(Error::Unmerged);
+    }
+    let fs = repo
+        .filesystem_options()
+        .map_err(Error::boxed(Error::Status))?;
+    let symlinks_setting = repo.config_snapshot().boolean("core.symlinks");
+    for (state, what) in [(index, "index"), (head, "tree of HEAD")] {
+        check_entries(state, what, fs.executable_bit, symlinks_setting)?;
+    }
+    check_recurse(repo, [index, head, head])
+}
+
 /// Refuse repository configuration that the checkout does not handle: a repository that gix
 /// does not fully trust, conversion settings and system or global attribute files that git reads
 /// in another way than gix, and states of the repository that are not supported.

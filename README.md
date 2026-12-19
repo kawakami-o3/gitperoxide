@@ -74,6 +74,23 @@ repository kept. The documentation of the `clone` module says how to go on from 
 for repositories that use Git LFS, and lists the settings that are followed and the differences
 from git.
 
+## Pulling
+
+`pull::fast_forward(&repo, mode)` fetches the upstream of the current branch and moves the
+branch, the index and the worktree forward to it, like `git pull --ff-only`:
+
+```rust,ignore
+let outcome = gitperoxide::pull::fast_forward(&repo, gitperoxide::pull::Mode::Safe)
+    .with_credentials(credentials)
+    .execute(&mut progress, &should_interrupt)?;
+```
+
+With `Mode::Safe`, local changes are kept, and the pull is refused where they would be lost. With
+`Mode::Force`, they are discarded, like `git reset --hard` after the fetch. Histories that
+diverged are refused in both modes. What can be refused without the fetched commit is refused
+before anything is fetched. The documentation of the `pull` module lists what is fetched and
+written, the settings with which a pull is refused, and the differences from git.
+
 ## TLS
 
 No TLS implementation is enabled by default; choose one to push, fetch or clone over https:

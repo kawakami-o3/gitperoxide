@@ -326,6 +326,23 @@ fn conflicts<V>(names: &BTreeMap<BString, V>, name: &BStr) -> bool {
             .is_some_and(|(other, _)| other.starts_with(&below))
 }
 
+/// A reflog line to append to the reflogs of one or more refs.
+pub(crate) struct Lines {
+    /// The reflogs, and whether each is created if it does not exist.
+    to_append: Vec<(std::path::PathBuf, bool)>,
+    line: BString,
+}
+
+impl Lines {
+    /// Append the line to each reflog.
+    pub(crate) fn append(&self) -> std::io::Result<()> {
+        for (path, create) in &self.to_append {
+            reflog::append(path, *create, &self.line)?;
+        }
+        Ok(())
+    }
+}
+
 /// Writes refs and their reflogs as git does.
 ///
 /// The ref transactions of gix 0.91 leave out reflog lines that git writes, so a line is appended
@@ -460,25 +477,22 @@ impl<'repo> Writer<'repo> {
         (old, new): (Option<gix::ObjectId>, gix::ObjectId),
         message: &str,
     ) -> Result<(), BoxError> {
-        let mut to_append = Vec::new();
-        for log in logs {
-            let path = reflog::path(self.repo, log)?;
-            // A deleted ref `a/b` may leave an empty directory where the reflog of `a` goes.
-            remove_empty_directories(&path);
-            let exists = reflog::check_place(&reflog::logs(self.repo, log), log)?;
-            let create = self.policy.creates(log);
-            if exists || create {
-                to_append.push((path, create));
-            }
-        }
-        let line = if to_append.is_empty() {
-            None
-        } else {
-            let old = old.unwrap_or_else(|| gix::ObjectId::null(self.repo.object_hash()));
-            let committer = self.committer.as_ref().map_err(String::clone)?;
-            Some(reflog::line(&old, &new, committer, message.into()))
-        };
-        let transaction = self.prepare(
+        let lines = self.lines(logs, (old, new), message)?;
+        let transaction = self.lock(name, target, expected)?;
+        lines.append()?;
+        transaction.commit(None)?;
+        Ok(())
+    }
+
+    /// Lock `name` to set it to `target` once the transaction is committed, if its value is
+    /// `expected` now. No reflog line is written: append it with [`Writer::lines()`] first.
+    pub(crate) fn lock(
+        &self,
+        name: &FullName,
+        target: Target,
+        expected: PreviousValue,
+    ) -> Result<gix::refs::file::Transaction<'_, '_>, BoxError> {
+        self.prepare(
             [RefEdit {
                 change: Change::Update {
                     log: LogChange {
@@ -493,14 +507,37 @@ impl<'repo> Writer<'repo> {
                 deref: false,
             }],
             self.timeouts,
-        )?;
-        if let Some(line) = line {
-            for (path, create) in to_append {
-                reflog::append(&path, create, &line)?;
+        )
+    }
+
+    /// The reflog line from `old` to `new` with `message`, for the reflogs of `logs` that are
+    /// written: those that exist or that `core.logAllRefUpdates` creates. Fails if one is written
+    /// and there is no committer.
+    pub(crate) fn lines(
+        &self,
+        logs: &[&BStr],
+        (old, new): (Option<gix::ObjectId>, gix::ObjectId),
+        message: &str,
+    ) -> Result<Lines, BoxError> {
+        let mut to_append = Vec::new();
+        for log in logs {
+            let path = reflog::path(self.repo, log)?;
+            // A deleted ref `a/b` may leave an empty directory where the reflog of `a` goes.
+            remove_empty_directories(&path);
+            let exists = reflog::check_place(&reflog::logs(self.repo, log), log)?;
+            let create = self.policy.creates(log);
+            if exists || create {
+                to_append.push((path, create));
             }
         }
-        transaction.commit(None)?;
-        Ok(())
+        let line = if to_append.is_empty() {
+            BString::default()
+        } else {
+            let old = old.unwrap_or_else(|| gix::ObjectId::null(self.repo.object_hash()));
+            let committer = self.committer.as_ref().map_err(String::clone)?;
+            reflog::line(&old, &new, committer, message.into())
+        };
+        Ok(Lines { to_append, line })
     }
 
     /// Delete `refs`, given with their values, with their reflogs. If this fails before anything is

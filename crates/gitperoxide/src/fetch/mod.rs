@@ -233,6 +233,7 @@ pub fn prepare<'repo>(repo: &'repo gix::Repository, name: &BStr) -> Prepare<'rep
         configure_client: None,
         prune: None,
         skip_hooks: false,
+        action: "fetch",
     }
 }
 
@@ -244,9 +245,19 @@ pub struct Prepare<'repo> {
     configure_client: Option<Box<ConfigureClientFn>>,
     prune: Option<bool>,
     skip_hooks: bool,
+    /// What the reflog lines of updated refs start with.
+    action: &'static str,
 }
 
 impl Prepare<'_> {
+    /// Start the reflog lines of updated refs with `action` instead of `fetch`, as git does where
+    /// another command fetches (`GIT_REFLOG_ACTION`). The line of `refs/remotes/<name>/HEAD`
+    /// keeps `fetch`, as with git.
+    pub(crate) fn reflog_action(mut self, action: &'static str) -> Self {
+        self.action = action;
+        self
+    }
+
     /// Use `authenticate` to obtain credentials when the remote asks for them.
     ///
     /// This follows the rules of
@@ -315,6 +326,7 @@ impl Prepare<'_> {
             configure_client,
             prune,
             skip_hooks,
+            action,
         } = self;
         let Plan {
             remote,
@@ -322,6 +334,7 @@ impl Prepare<'_> {
             settings,
             mut updater,
         } = plan(repo, name.as_bstr(), prune, skip_hooks)?;
+        updater.action = action;
         check_interrupt(should_interrupt)?;
 
         let fetch_head = fetch_head::path(repo);
@@ -519,6 +532,7 @@ pub(crate) fn plan<'repo>(
             refs,
             writer,
             in_use,
+            action: "fetch",
         },
     })
 }
