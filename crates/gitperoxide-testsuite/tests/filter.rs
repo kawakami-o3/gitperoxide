@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gitperoxide::checkout;
 use gitperoxide::gix;
@@ -102,6 +102,28 @@ impl Repo {
         names.sort();
         names
     }
+}
+
+/// A modification time long before any repository of a test is made. Not zero: git takes an
+/// index modified at zero as one that makes no entry racy.
+fn past() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000)
+}
+
+fn set_mtime(path: &Path, time: SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(time))
+        .expect("set the modification time");
+}
+
+/// Make every entry of `repo` racy: an index modified before all its files makes `git status`
+/// compare the content of each file, through `clean` where a driver converts it, instead of
+/// trusting the recorded metadata.
+/// Which entries a checkout leaves racy depends on the second it wrote each file and the index.
+fn make_all_racy(repo: &Repo) {
+    set_mtime(&repo.path.join(".git/index"), past());
 }
 
 /// How a scenario checks out.
@@ -218,6 +240,8 @@ fn compare_logs(
         );
         cleanable(&repo);
         cleanable(&git_repo);
+        make_all_racy(&repo);
+        make_all_racy(&git_repo);
         assert_eq!(
             Snapshot::take(&repo.path),
             Snapshot::take(&git_repo.path),
@@ -234,8 +258,8 @@ fn compare_logs(
 }
 
 /// Give every driver of `repo` a single-file `clean` and nothing else, so that `git status`
-/// compares racy files the same way whichever files are racy: which ones are depends on when
-/// they were written.
+/// compares the content of racy files, which [`make_all_racy`] makes them all, with the same
+/// `clean` in both repositories, whatever driver the scenario set.
 fn cleanable(repo: &Repo) {
     let out = git::output(
         &repo.path,
@@ -917,28 +941,28 @@ fn converted_files_are_unchanged_once_cleaned() {
     ]);
     for config in [&BOTH[..], &PROCESS] {
         for how in [How::Tree(checkout::Mode::Safe), How::Switch, How::Detach] {
-            for wait in [false, true] {
+            for racy in [true, false] {
                 compare_logs(
                     how,
                     |format| {
                         let repo = Repo::new(format, config, &head, &changed);
-                        if wait {
-                            // No longer racy: the metadata shows the files unchanged.
-                            std::thread::sleep(Duration::from_millis(1100));
-                        } else {
-                            // Racy, as an index written in the same moment as the files makes
+                        let modified = |path: &str| {
+                            std::fs::metadata(repo.path.join(path))
+                                .and_then(|metadata| metadata.modified())
+                                .expect("modification time")
+                        };
+                        let index = repo.path.join(".git/index");
+                        let tracked = git::run(&repo.path, &["ls-files"]);
+                        let times = tracked.lines().map(modified);
+                        if racy {
+                            // Racy, as an index written in the same second as the files makes
                             // them, which a busy machine may not do in both repositories.
-                            let modified = |path: &str| {
-                                std::fs::metadata(repo.path.join(path))
-                                    .and_then(|metadata| metadata.modified())
-                                    .expect("modification time")
-                            };
-                            let earliest = modified("one.bin").min(modified("two.bin"));
-                            std::fs::File::options()
-                                .write(true)
-                                .open(repo.path.join(".git/index"))
-                                .and_then(|index| index.set_modified(earliest))
-                                .expect("set the modification time of the index");
+                            set_mtime(&index, times.min().expect("tracked files"));
+                        } else {
+                            // Not racy, whatever the second: the metadata shows the files
+                            // unchanged. Times are compared in whole seconds unless configured.
+                            let latest = times.max().expect("tracked files");
+                            set_mtime(&index, latest + Duration::from_secs(2));
                         }
                         repo
                     },
