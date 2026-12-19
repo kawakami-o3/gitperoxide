@@ -36,8 +36,8 @@ jobs:
       - name: Machine and Defender
         run: |
           Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors
-          Get-MpComputerStatus | Select-Object AMServiceEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled
-          (Get-MpPreference).ExclusionPath
+          Get-MpComputerStatus | Format-List AMServiceEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled
+          'ExclusionPath: ' + ((Get-MpPreference).ExclusionPath -join ', ')
 
       - name: Build the tests and the shim
         run: |
@@ -66,7 +66,7 @@ jobs:
       - name: Turn real-time protection off
         run: |
           Set-MpPreference -DisableRealtimeMonitoring $true
-          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled
+          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled
 
       - name: Spawn cost, Defender off
         run: ./measure/spawn.ps1 off
