@@ -28,19 +28,53 @@
 //! - `transfer.credentialsInUrl` or `protocol.allow` (also per protocol, and
 //!   `GIT_ALLOW_PROTOCOL`) forbids the URL,
 //! - git would run a `pre-push` hook, or whether it would cannot be read from the settings of
-//!   hooks, unless [`Prepare::skip_hooks()`] is used.
+//!   hooks, unless [`Prepare::skip_hooks()`] is used,
+//! - an update has a remote-tracking ref (see below), and git would run a `reference-transaction`
+//!   hook when it writes it (unless [`Prepare::skip_hooks()`] is used), the repository is shared
+//!   with a group (`core.sharedRepository`), or a reflog line is to be written and the committer
+//!   is one that git changes before it writes it: an empty name or e-mail address, one with
+//!   characters that git leaves out (`<x@example.com>`), or a `GIT_COMMITTER_DATE` that is not of
+//!   the form `@<seconds> <offset>`. As in [`fetch`](crate::fetch), any update counts, since the
+//!   remote may accept each.
+//!
+//! A value of `push.gpgSign` or `push.pushOption` on which git fails is an [`Error::Configure`]
+//! before anything is sent.
 //!
 //! Hooks are looked for with the configuration that the repository was opened with: one opened with
 //! [`gix::open::Options::isolated()`] does not tell of hooks of the global configuration or of
 //! included files. Settings of hooks that cannot be read are those on which git fails,
 //! `core.hooksPath` below `%(prefix)/`, and any `includeIf "worktree:"`, which may lead to hooks.
 //!
-//! A `reference-transaction` hook, which git runs when it updates remote-tracking refs, is not run
-//! and does not stop a push.
+//! git runs a `reference-transaction` hook after the remote changed, and stops with the
+//! remote-tracking refs not written if it fails. Unlike `git push --no-verify`,
+//! [`Prepare::skip_hooks()`] skips it too.
 //!
-//! Settings that only change what `git push` does on its own (`push.*`, `remote.<name>.push`)
-//! are not used, since the caller gives the updates. `http.<url>.extraHeader` and
-//! `http.<url>.followRedirects`, which git applies to matching URLs, are not read.
+//! # Settings of `git push`
+//!
+//! - `push.gpgSign` is read as git reads it. A push git would sign is refused with
+//!   [`Error::Unsupported`] after the handshake, since signing runs a program such as `gpg`: one
+//!   with something to send to a remote that advertises `push-cert`, with `true` or `if-asked`.
+//!   With `true`, a remote that does not advertise it fails the push as in git. To push without
+//!   signing, change the setting with `config_snapshot_mut()`.
+//! - `push.pushOption` is sent where no options are given with [`Prepare::push_options()`].
+//! - `push.recurseSubmodules` and `submodule.recurse`, with which git checks or pushes the commits
+//!   of submodules, are not read.
+//! - Settings that only change how much is sent are not read: `push.negotiate`,
+//!   `push.useBitmaps`, and `transfer.advertiseSID`. `push.useForceIfIncludes` applies only to a
+//!   `--force-with-lease` without an expected value, which an [`Expect`] always has.
+//! - Settings that choose the updates (`push.default`, `push.followTags`,
+//!   `push.autoSetupRemote`, `remote.<name>.push` and others) are not used, since the caller gives
+//!   them.
+//!
+//! `http.<url>.extraHeader` and `http.<url>.followRedirects`, which git applies to matching
+//! URLs, are not read.
+//!
+//! # Shallow repositories
+//!
+//! As git does, a push from a shallow repository sends the commits at the shallow boundary before
+//! the updates, and the history past the boundary counts neither for the fast-forward check nor
+//! for what is sent. A remote that lacks the history past the boundary refuses the push, or takes
+//! the boundary, as its `receive.shallowUpdate` says.
 //!
 //! # Git LFS
 //!
@@ -52,7 +86,10 @@
 //! # Remote-tracking refs
 //!
 //! For each update the remote accepted or already had, the remote-tracking ref that the remote's
-//! fetch refspecs map it to is updated.
+//! fetch refspecs map it to is updated. The refs and their reflogs are written as git writes
+//! them, with the committer and reflog settings that [`fetch`](crate::fetch) uses: the symbolic
+//! refs leading to the remote-tracking ref, and `HEAD` if it leads to it, get a line too, also for
+//! a value that does not change.
 //!
 //! # Differences from git
 //!
@@ -69,11 +106,21 @@
 //!   counts.
 //! - After a server that answers with the "dumb" HTTP protocol, git goes on to the next push URL.
 //!   Here the push stops.
+//! - Where `HEAD` leads to an updated remote-tracking ref through another symbolic ref, git reads
+//!   `HEAD` one level only and writes no reflog line for it, although its value changes. Here it
+//!   gets the line, as in fetch. Where `HEAD` points to a symbolic remote-tracking ref, git writes
+//!   its line with a zero previous value; here it has the previous value.
+//! - Where an update reaches the point at which git checks the capabilities (see
+//!   [`Prepare::atomic()`]) but none is sent, git from a shallow repository may still send a
+//!   request with the shallow boundary alone, which changes nothing. Here nothing is sent then.
+//! - The length of push options, given or configured, is checked before connecting, also where
+//!   nothing is sent. git fails only when it writes them.
 
 mod error;
 mod objects;
 mod pack;
 mod report;
+mod settings;
 mod tracking;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,7 +136,7 @@ use crate::connection::{
     self, Connection, Credentials, Purpose, SharedConfigureClientFn, Target, check_object_format,
 };
 use crate::hooks;
-use crate::ref_update::{is_ancestor, without_replacements};
+use crate::ref_update::{Writer, is_ancestor, without_replacements};
 use crate::remote_config::{self, Remotes};
 
 pub use error::{Error, Failure};
@@ -365,10 +412,14 @@ impl<'repo> Prepare<'repo> {
 
     /// Apply all updates or none.
     ///
-    /// If the remote does not support atomic pushes and there is something to send,
-    /// [`Prepare::execute()`] fails before sending. If an update is rejected before sending,
-    /// nothing is sent and the other updates that would have been sent are rejected with
-    /// [`Rejection::AtomicPushFailed`].
+    /// If the remote does not support atomic pushes and an update reaches the point where git
+    /// checks that, [`Prepare::execute()`] fails before sending: one that is sent, or one rejected
+    /// as [`Rejection::FetchFirst`], [`Rejection::NeedsForce`] or
+    /// [`Rejection::DeletesNotSupported`], unless another is rejected as
+    /// [`Rejection::NonFastForward`], [`Rejection::Stale`] or [`Rejection::AlreadyExists`].
+    ///
+    /// If an update is rejected before sending, nothing is sent and the other updates that would
+    /// have been sent are rejected with [`Rejection::AtomicPushFailed`].
     pub fn atomic(mut self, atomic: bool) -> Self {
         self.atomic = atomic;
         self
@@ -376,16 +427,25 @@ impl<'repo> Prepare<'repo> {
 
     /// Send `options` to the remote, where hooks can read them.
     ///
-    /// Options must not contain newlines nor be longer than 65516 bytes. If options are given, the
-    /// remote does not accept them and there is something to send, [`Prepare::execute()`] fails
-    /// before sending.
+    /// Options must not contain newlines nor be longer than 65516 bytes. If there are options and
+    /// the remote does not accept them, [`Prepare::execute()`] fails before sending where git
+    /// checks that: if an update is sent, or rejected as [`Rejection::FetchFirst`],
+    /// [`Rejection::NeedsForce`] or [`Rejection::DeletesNotSupported`], unless an atomic push
+    /// stopped before (see [`Prepare::atomic()`]).
+    ///
+    /// Without options given here, those of `push.pushOption` are sent, as git sends them without
+    /// `--push-option`. To send none, remove that setting with `config_snapshot_mut()`.
     pub fn push_options(mut self, options: impl IntoIterator<Item = impl Into<BString>>) -> Self {
         self.push_options = options.into_iter().map(Into::into).collect();
         self
     }
 
-    /// Push without running the `pre-push` hook, like `git push --no-verify`, instead of failing
-    /// if there is one. The settings of hooks are not read then.
+    /// Push without running the `pre-push` and `reference-transaction` hooks instead of failing if
+    /// there is one. The settings of hooks are not read then.
+    ///
+    /// Unlike `git push --no-verify`, which skips `pre-push` only, this also passes over the
+    /// `reference-transaction` hook, which git runs when it updates remote-tracking refs, as
+    /// [`fetch`](crate::fetch) does.
     ///
     /// The hook may be what checks a push, or what sends the content of
     /// [Git LFS](crate::push#git-lfs) files.
@@ -425,8 +485,20 @@ impl<'repo> Prepare<'repo> {
         } = self;
         let interrupted = || should_interrupt.load(Ordering::Relaxed);
         let updates = validate(repo, updates, &push_options).map_err(Failure::before_connecting)?;
-        let Plan { targets, tracking } =
-            plan(repo, &to, &updates, skip_hooks).map_err(Failure::before_connecting)?;
+        let Plan {
+            targets,
+            tracking,
+            writer,
+            signing,
+            configured_options,
+        } = plan(repo, &to, &updates, skip_hooks).map_err(Failure::before_connecting)?;
+        let push_options = if push_options.is_empty() {
+            check_push_options(&configured_options)
+                .map_err(|reason| Failure::before_connecting(Error::Configure(reason.into())))?;
+            configured_options
+        } else {
+            push_options
+        };
         if interrupted() {
             return Err(Failure::before_connecting(Error::Interrupted));
         }
@@ -437,10 +509,12 @@ impl<'repo> Prepare<'repo> {
             repo,
             updates: &updates,
             tracking: tracking.as_ref(),
+            writer: writer.as_ref(),
             options: Options {
                 quiet,
                 atomic,
                 push_options: &push_options,
+                signing,
             },
         };
         let mut destinations = Vec::with_capacity(targets.len());
@@ -481,24 +555,32 @@ impl<'repo> Prepare<'repo> {
 }
 
 /// Where a push goes.
-struct Plan {
+struct Plan<'repo> {
     targets: Vec<Target>,
     /// The remote whose remote-tracking refs are updated.
     tracking: Option<remote_config::Remote>,
+    /// What writes the remote-tracking refs, if an update has one.
+    writer: Option<Writer<'repo>>,
+    signing: settings::Signing,
+    /// The options of `push.pushOption`.
+    configured_options: Vec<BString>,
 }
 
 /// Find where to push to, and fail for everything that can be known before connecting.
-fn plan(
-    repo: &gix::Repository,
+fn plan<'repo>(
+    repo: &'repo gix::Repository,
     to: &To,
     updates: &[Update],
     skip_hooks: bool,
-) -> Result<Plan, Error> {
+) -> Result<Plan<'repo>, Error> {
     let snapshot = repo.config_snapshot();
     let config = snapshot.plumbing();
     connection::check_repository(repo, config)?;
     let remotes = Remotes::from_config(config, repo.object_hash()).map_err(Error::Unsupported)?;
     remote_config::check_http(config).map_err(Error::boxed(Error::Configure))?;
+    let signing = settings::signing(config).map_err(Error::boxed(Error::Configure))?;
+    let configured_options =
+        settings::push_options(config).map_err(Error::boxed(Error::Configure))?;
 
     let (urls, fetch_urls, remote_name, tracking) = match to {
         To::Remote(name) => {
@@ -571,10 +653,75 @@ fn plan(
             "a pre-push hook, which is not run".into(),
         ));
     }
+    let writer = tracking_writer(repo, tracking, updates, skip_hooks)?;
     Ok(Plan {
         targets,
         tracking: tracking.cloned(),
+        writer,
+        signing,
+        configured_options,
     })
+}
+
+/// What writes the remote-tracking refs of `updates`, if any has one. Fails for what keeps them
+/// from being written as git writes them, so that this is known before anything is sent.
+fn tracking_writer<'repo>(
+    repo: &'repo gix::Repository,
+    tracking: Option<&remote_config::Remote>,
+    updates: &[Update],
+    skip_hooks: bool,
+) -> Result<Option<Writer<'repo>>, Error> {
+    let tracked: Vec<(BString, Option<gix::ObjectId>)> = tracking
+        .map(|remote| {
+            updates
+                .iter()
+                .filter_map(|update| {
+                    let name = remote.tracking_ref(update.remote_ref.as_bstr())?;
+                    Some((name, update.local))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if tracked.is_empty() {
+        return Ok(None);
+    }
+    crate::git_config::check_shared_repository(&repo.config_snapshot())
+        .map_err(Error::Unsupported)?;
+    // git runs the hook when it writes the remote-tracking refs, after the remote has changed.
+    if !skip_hooks && hooks::exists(repo, "reference-transaction").map_err(Error::Unsupported)? {
+        return Err(Error::Unsupported(
+            "a reference-transaction hook, which is not run".into(),
+        ));
+    }
+    let writer = Writer::new(repo).map_err(Error::Unsupported)?;
+    if let Some(reason) = writer.committer_error() {
+        // Any update may be accepted, so each one counts.
+        let head = tracking::head_branch(repo);
+        if tracked
+            .iter()
+            .any(|(name, new)| tracking::logs(repo, &writer, head.as_ref(), name.as_bstr(), *new))
+        {
+            return Err(Error::Unsupported(reason.to_owned()));
+        }
+    }
+    Ok(Some(writer))
+}
+
+/// Check the options of `push.pushOption` where they are sent, as git checks them.
+fn check_push_options(options: &[BString]) -> Result<(), String> {
+    for option in options {
+        if option.contains(&b'\n') {
+            return Err(format!(
+                "the push option {option:?} of push.pushOption contains a newline"
+            ));
+        }
+        if option.len() > MAX_PACKET_DATA {
+            return Err(format!(
+                "a push option of push.pushOption is longer than {MAX_PACKET_DATA} bytes"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether git would take `url` for the name of a remote: one in the configuration, or a file of
@@ -607,6 +754,7 @@ struct Push<'a> {
     repo: &'a gix::Repository,
     updates: &'a [Update],
     tracking: Option<&'a remote_config::Remote>,
+    writer: Option<&'a Writer<'a>>,
     options: Options<'a>,
 }
 
@@ -619,6 +767,8 @@ struct Decision {
     statuses: Vec<Option<Status>>,
     /// The updates in the order in which git sends them and writes their remote-tracking refs.
     order: Vec<usize>,
+    /// Whether git would reach `send_pack()`, where it checks the capabilities the push needs.
+    checks_capabilities: bool,
 }
 
 impl Push<'_> {
@@ -685,6 +835,7 @@ impl Push<'_> {
         for (update, old) in self.updates.iter().zip(&olds) {
             statuses.push(decide(self.repo, update, *old, delete_refs)?);
         }
+        let checks_capabilities = reaches_send_pack(&statuses, self.options.atomic);
         if self.options.atomic
             && statuses
                 .iter()
@@ -708,6 +859,7 @@ impl Push<'_> {
             olds,
             statuses,
             order,
+            checks_capabilities,
         })
     }
 
@@ -730,7 +882,18 @@ impl Push<'_> {
                 remote_ref: &self.updates[index].remote_ref,
             })
             .collect();
-        let (reported, error) = if commands.is_empty() {
+        let checked = if decision.checks_capabilities {
+            check_capabilities(
+                &connection.handshake.capabilities,
+                &self.options,
+                !commands.is_empty(),
+            )
+        } else {
+            Ok(())
+        };
+        let (reported, error) = if let Err(error) = checked {
+            (Vec::new(), Some(error))
+        } else if commands.is_empty() {
             (Vec::new(), None)
         } else {
             match send(
@@ -779,15 +942,16 @@ impl Push<'_> {
             if !matches!(outcome.status, Status::Ok | Status::UpToDate) {
                 continue;
             }
-            let Some(name) = self
-                .tracking
-                .and_then(|remote| remote.tracking_ref(outcome.remote_ref.as_bstr()))
-            else {
+            let (Some(name), Some(writer)) = (
+                self.tracking
+                    .and_then(|remote| remote.tracking_ref(outcome.remote_ref.as_bstr())),
+                self.writer,
+            ) else {
                 continue;
             };
             outcome.tracking_ref_error = match self.updates[index].local {
-                Some(new) => tracking::update(self.repo, name.as_bstr(), new),
-                None => tracking::delete(self.repo, name.as_bstr()),
+                Some(new) => tracking::update(self.repo, writer, name.as_bstr(), new),
+                None => tracking::delete(self.repo, writer, name.as_bstr()),
             }
             .err()
             .map(Arc::new);
@@ -937,6 +1101,56 @@ struct Options<'a> {
     quiet: bool,
     atomic: bool,
     push_options: &'a [BString],
+    signing: settings::Signing,
+}
+
+/// Whether git over HTTP would reach `send_pack()` given the statuses of the updates, before an
+/// atomic push marks the others as failed.
+///
+/// git's remote helper leaves out the updates that are up to date or rejected as not
+/// fast-forward, stale or already existing, and calls `send_pack()` if any other is left, also one
+/// that is rejected there. An atomic push stops before if one is rejected in that way.
+fn reaches_send_pack(statuses: &[Option<Status>], atomic: bool) -> bool {
+    let left_out = |status: &Option<Status>| {
+        matches!(
+            status,
+            Some(Status::Rejected(
+                Rejection::NonFastForward | Rejection::Stale | Rejection::AlreadyExists
+            ))
+        )
+    };
+    if atomic && statuses.iter().any(left_out) {
+        return false;
+    }
+    statuses
+        .iter()
+        .any(|status| !left_out(status) && !matches!(status, Some(Status::UpToDate)))
+}
+
+/// Check that the remote supports what the push needs, in the order of git's `send_pack()`.
+/// `sends` tells whether there are commands to send: only then would git sign the push.
+fn check_capabilities(
+    capabilities: &gix::protocol::transport::client::Capabilities,
+    options: &Options<'_>,
+    sends: bool,
+) -> Result<(), Error> {
+    use settings::Signing;
+    let asks_for_signature = capabilities.contains("push-cert");
+    if options.signing == Signing::Always && !asks_for_signature {
+        return Err(Error::MissingCapability("push-cert"));
+    }
+    if options.atomic && !capabilities.contains("atomic") {
+        return Err(Error::MissingCapability("atomic"));
+    }
+    if !options.push_options.is_empty() && !capabilities.contains("push-options") {
+        return Err(Error::MissingCapability("push-options"));
+    }
+    if sends && asks_for_signature && options.signing != Signing::Never {
+        return Err(Error::Unsupported(
+            "a signed push (push.gpgSign), which needs a program such as gpg to sign".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Send `commands`, with the pack and push options they need, and read the remote's report.
@@ -955,14 +1169,6 @@ fn send(
     } = connection;
     let advertised = handshake.refs.unwrap_or_default();
     let capabilities = handshake.capabilities;
-    // Like git over HTTP, these are only checked when there is something to send, and atomic is
-    // checked first.
-    if options.atomic && !capabilities.contains("atomic") {
-        return Err(Error::MissingCapability("atomic"));
-    }
-    if !options.push_options.is_empty() && !capabilities.contains("push-options") {
-        return Err(Error::MissingCapability("push-options"));
-    }
     let report_status = if capabilities.contains("report-status-v2") {
         "report-status-v2"
     } else if capabilities.contains("report-status") {
@@ -1025,9 +1231,18 @@ fn send(
     }
 
     let null = gix::ObjectId::null(repo.object_hash());
+    let shallow = shallow_commits(repo)?;
     let mut writer = transport
         .request(WriteMode::Binary, MessageKind::Flush, false)
         .map_err(|err| Error::Transport(crate::redact::error(err)))?;
+    // Like git, the shallow boundary goes first, so that the remote can tell whether it has the
+    // history the pack leaves out.
+    for id in shallow {
+        use std::io::Write;
+        writer
+            .write_all(format!("shallow {id}\n").as_bytes())
+            .map_err(Error::Io)?;
+    }
     for (index, command) in commands.iter().enumerate() {
         use std::io::Write;
         let mut line = BString::from(format!(
@@ -1078,6 +1293,21 @@ fn send(
     })?;
     drop(response);
     Ok(report)
+}
+
+/// The commits at the shallow boundary of `repo`, in the order and without the repetitions of
+/// git's list of grafts.
+fn shallow_commits(repo: &gix::Repository) -> Result<Vec<gix::ObjectId>, Error> {
+    let Some(commits) = repo
+        .shallow_commits()
+        .map_err(|err| Error::Objects(err.into()))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut commits: Vec<gix::ObjectId> = commits.iter().copied().collect();
+    commits.sort();
+    commits.dedup();
+    Ok(commits)
 }
 
 /// The commit `new` leads to, and the tags on the way.
@@ -1178,6 +1408,112 @@ fn advertised_alternates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_pack_is_reached_as_over_git_http() {
+        let rejected = |rejection| Some(Status::Rejected(rejection));
+        let cases: [(&[Option<Status>], bool, bool); 9] = [
+            (&[Some(Status::UpToDate)], false, false),
+            (&[None], false, true),
+            (&[rejected(Rejection::NonFastForward)], false, false),
+            (&[rejected(Rejection::Stale)], false, false),
+            (&[rejected(Rejection::AlreadyExists)], false, false),
+            (&[rejected(Rejection::FetchFirst)], false, true),
+            (&[rejected(Rejection::NeedsForce)], false, true),
+            (&[rejected(Rejection::DeletesNotSupported)], false, true),
+            (&[rejected(Rejection::NonFastForward), None], false, true),
+        ];
+        for (statuses, atomic, expected) in cases {
+            assert_eq!(
+                reaches_send_pack(statuses, atomic),
+                expected,
+                "{statuses:?}"
+            );
+        }
+        // An atomic push stops before, also with others that would reach it.
+        let stopped = [
+            rejected(Rejection::NonFastForward),
+            rejected(Rejection::FetchFirst),
+            None,
+        ];
+        assert!(!reaches_send_pack(&stopped, true));
+        assert!(reaches_send_pack(
+            &[rejected(Rejection::FetchFirst), None],
+            true
+        ));
+    }
+
+    #[test]
+    fn capabilities_are_checked_in_the_order_of_git() {
+        use settings::Signing;
+        let capabilities = |list: &str| {
+            gix::protocol::transport::client::Capabilities::from_bytes(
+                format!("\0{list}").as_bytes(),
+            )
+            .expect("valid capabilities")
+            .0
+        };
+        fn options(atomic: bool, push_options: &[BString], signing: Signing) -> Options<'_> {
+            Options {
+                quiet: false,
+                atomic,
+                push_options,
+                signing,
+            }
+        }
+        let a = [BString::from("a")];
+        let option = &a[..];
+        let error = |caps: &str, options: &Options<'_>, sends| {
+            check_capabilities(&capabilities(caps), options, sends)
+                .err()
+                .map(|error| error.to_string())
+        };
+        let missing = |name| Some(Error::MissingCapability(name).to_string());
+        let all = "report-status atomic push-options push-cert=nonce";
+
+        assert!(error(all, &options(true, option, Signing::Always), true).is_some());
+        assert_eq!(
+            error(all, &options(true, option, Signing::Always), false),
+            None
+        );
+        assert_eq!(
+            error(all, &options(true, option, Signing::IfAsked), false),
+            None
+        );
+        assert_eq!(error(all, &options(false, &[], Signing::Never), true), None);
+        assert_eq!(
+            error(
+                "report-status",
+                &options(true, option, Signing::Always),
+                true
+            ),
+            missing("push-cert")
+        );
+        assert_eq!(
+            error(
+                "report-status",
+                &options(true, option, Signing::IfAsked),
+                true
+            ),
+            missing("atomic")
+        );
+        assert_eq!(
+            error(
+                "report-status push-cert=n",
+                &options(false, option, Signing::Always),
+                true
+            ),
+            missing("push-options")
+        );
+        assert_eq!(
+            error(
+                "report-status",
+                &options(false, &[], Signing::IfAsked),
+                true
+            ),
+            None
+        );
+    }
 
     #[test]
     fn reported_status_uses_the_last_status_and_finds_no_missing_ones() {

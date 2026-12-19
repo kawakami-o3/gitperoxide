@@ -74,16 +74,26 @@ pub(crate) fn path(repo: &gix::Repository, name: &BStr) -> Result<PathBuf, Strin
 
 /// The directory `logs` that the reflog of the ref `name` is in.
 pub(crate) fn logs(repo: &gix::Repository, name: &BStr) -> PathBuf {
+    ref_base(repo, name).join("logs")
+}
+
+/// The loose ref file of `name`.
+pub(crate) fn ref_path(repo: &gix::Repository, name: &BStr) -> Result<PathBuf, String> {
+    Ok(ref_base(repo, name).join(native(name)?))
+}
+
+/// The directory that the ref `name` and its reflog are below: the worktree's git directory for
+/// refs of each worktree, the common directory for others.
+pub(crate) fn ref_base<'a>(repo: &'a gix::Repository, name: &BStr) -> &'a Path {
     let per_worktree = !name.starts_with(b"refs/")
         || ["refs/bisect/", "refs/worktree/", "refs/rewritten/"]
             .iter()
             .any(|prefix| name.starts_with(prefix.as_bytes()));
-    let base = if per_worktree {
+    if per_worktree {
         repo.git_dir()
     } else {
         repo.common_dir()
-    };
-    base.join("logs")
+    }
 }
 
 /// `name` as a path of the platform.

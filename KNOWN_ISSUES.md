@@ -311,9 +311,9 @@ follows at most four symbolic refs.
 - **Affects:** Reflog lines of symbolic remote-tracking refs (such as `origin/HEAD`) when the pushed
   ref is up to date, when the chain of symbolic refs is longer than four, or when the pushed ref is
   deleted.
-- **Handling:** The lines are written with a zero previous value, where git records the resolved
-  previous value. Ref values, new values and messages match git.
-- **Category:** Accepted
+- **Handling:** A push writes the reflog lines of remote-tracking refs itself, as fetch does, with
+  the previous values git records.
+- **Category:** Worked around
 - **Scenarios:** `up_to_date_through_a_symbolic_tracking_ref_writes_reflog_lines`,
   `chains_of_symbolic_tracking_refs`, `deletions_through_symbolic_tracking_refs`
 
@@ -352,6 +352,29 @@ git writes it for an update of a symbolic ref.
 - **Category:** Worked around
 - **Scenarios:** `branch_to_the_same_branch_keeps_or_discards_changes`
 
+### Locks of refs that get reflog lines
+
+A gix 0.91 ref transaction locks only the ref it changes, and releases the lock of a ref whose value
+does not change before it returns. git also locks each symbolic ref and `HEAD` that gets a reflog
+line for the update, and keeps the lock of an unchanged ref while it writes the lines.
+
+- **Affects:** Remote-tracking refs written by `push`, where a symbolic ref or `HEAD` leads to
+  them; and the refs `fetch` and `push` change, where a symbolic ref or `HEAD` leads to them.
+- **Handling:** Where the value of a remote-tracking ref does not change, or it is deleted, `push`
+  holds the locks itself, in git's order (the symbolic refs, the ref, `HEAD`), and reads the refs
+  again under them. One lock stays out of that order: for a deletion, the gix transaction takes the
+  lock of `packed-refs` with the ref's, before `HEAD`'s, where git takes it after all others. Only
+  where both git and gitperoxide wait for locks without limit (a negative
+  `core.filesRefLockTimeout`) can that make them wait for each other. Where a ref is changed, the symbolic refs and `HEAD` that get its line are not
+  locked: a line can be appended while another program holds their lock, which git would wait for
+  or fail on. Taking those locks before the transaction is not the answer for `fetch`: when the
+  lock of `HEAD` is held, git's `fetch` still moves the ref, leaves out only that line, and exits
+  with an error, whereas taking the lock first would fail before moving the ref.
+- **Category:** Worked around (`push`, unchanged values and deletions), Deferred (changed values)
+- **Scenarios:** `unchanged_tracking_refs_are_locked_for_their_reflog_lines`,
+  `deleted_tracking_refs_are_locked_for_their_reflog_lines`,
+  `locks_leave_the_directories_of_refs_in_place`
+
 ### Existing reflogs with `core.logAllRefUpdates=false`
 
 A gix 0.91 ref transaction does not append to a reflog that exists when `core.logAllRefUpdates` is
@@ -359,10 +382,23 @@ false; git does.
 
 - **Affects:** `checkout::switch` and `checkout::detach` in such repositories, and the reflogs of
   remote-tracking refs after a push.
-- **Handling:** `checkout::switch` and `checkout::detach` write the reflog line themselves, as git
-  does. After a push, fewer lines are written than git writes, which is valid on disk.
-- **Category:** Worked around (switch, detach), Accepted (push)
-- **Scenarios:** `reflog_settings`
+- **Handling:** `checkout::switch`, `checkout::detach` and push write the reflog lines themselves,
+  as git does.
+- **Category:** Worked around
+- **Scenarios:** `reflog_settings`,
+  `existing_tracking_reflogs_are_appended_to_without_log_all_ref_updates`
+
+### Merge bases in shallow repositories
+
+gix 0.91 finds merge bases through the history past the shallow boundary of a shallow repository,
+where git stops at the boundary. That history may be incomplete, and git does not count it.
+
+- **Affects:** Whether an update is a fast-forward, in push, fetch and pull from a shallow
+  repository whose commits past the boundary are present.
+- **Handling:** In a shallow repository, gitperoxide tells whether a commit is an ancestor of
+  another with a revision walk, which stops at the boundary.
+- **Category:** Worked around
+- **Scenarios:** `shallow_repositories_send_their_boundary`
 
 ### `core.logAllRefUpdates` in new repositories
 
