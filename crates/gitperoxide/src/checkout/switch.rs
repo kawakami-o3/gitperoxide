@@ -32,7 +32,7 @@ const BRANCH_STATE: [&str; 4] = ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_
 pub(super) fn run(
     repo: &gix::Repository,
     goal: Goal,
-    mode: Mode,
+    (mode, run_filters): (Mode, bool),
     progress: &mut dyn gix::DynNestedProgress,
     should_interrupt: &AtomicBool,
 ) -> Result<Outcome, Error> {
@@ -132,13 +132,24 @@ pub(super) fn run(
         ));
     }
 
+    // A filter process gets the branch and the commit, as `git switch` sends them.
+    let filters = super::engine::Filters {
+        run: run_filters,
+        metadata: super::filter::Metadata {
+            ref_name: match &goal {
+                Goal::Branch(branch) => Some(branch.as_bstr().to_owned()),
+                Goal::Detach(_) => None,
+            },
+            treeish: Some(target.commit),
+        },
+    };
     // An error of the engine drops the transaction, which leaves `HEAD` as it was.
     let outcome = super::run_engine(
         repo,
         &workdir,
         super::Start::Tree(head_tree),
         target.tree,
-        mode,
+        (mode, filters),
         progress,
         should_interrupt,
     )?;

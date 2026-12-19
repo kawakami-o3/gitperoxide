@@ -4,7 +4,9 @@
 //! it creates the repository, sets up the remote, receives all branches and tags with their
 //! history, points `HEAD` to the branch that the remote's `HEAD` points to, and checks it out.
 //! No `git` is needed, and no hook, filter, credential helper or other program is run unless the
-//! caller asks for it.
+//! caller asks for it. [`Prepare::run_filters()`] asks for filter drivers, and with them for what
+//! they start, such as the credential helpers of `git-lfs` (see the
+//! [checkout documentation](crate::checkout#filter-drivers)).
 //!
 //! # What is created
 //!
@@ -43,10 +45,13 @@
 //!   Where the repository has submodules and `submodule.recurse` is set, open it with
 //!   `submodule.recurse=false` as an override first.
 //! - If it is [`checkout::Error::Unsupported`], that fails in
-//!   the same way. This includes every repository that uses Git LFS, where LFS is configured, as
-//!   its filter is a program. Opened with options that do not read the configuration of the user
-//!   and the system, the files are written as LFS pointers. Other settings from there, such as
-//!   `core.autocrlf`, do not apply then either.
+//!   the same way. Without [`Prepare::run_filters()`], this includes every repository that uses
+//!   Git LFS, where LFS is configured, as its filter is a program. Opened with options that do not
+//!   read the configuration of the user and the system, the files are written as LFS pointers.
+//!   Other settings from there, such as `core.autocrlf`, do not apply then either.
+//! - If it is [`checkout::Error::Filter`], a required filter driver failed, such as `git-lfs`
+//!   where its server cannot be reached, and nothing was written. Check out again as above with
+//!   [`checkout::Prepare::run_filters()`] once the driver can work.
 //!
 //! # Settings
 //!
@@ -189,6 +194,7 @@ pub fn prepare(url: &BStr, directory: impl Into<PathBuf>) -> Prepare {
         configure_client: None,
         options: gix::open::Options::default(),
         skip_hooks: false,
+        run_filters: false,
     }
 }
 
@@ -200,6 +206,7 @@ pub struct Prepare {
     configure_client: Option<Box<ConfigureClientFn>>,
     options: gix::open::Options,
     skip_hooks: bool,
+    run_filters: bool,
 }
 
 impl Prepare {
@@ -248,6 +255,15 @@ impl Prepare {
         self
     }
 
+    /// Run the filter drivers of the configuration in the checkout, as
+    /// [`checkout::Prepare::run_filters()`] describes, instead of failing if one applies. A
+    /// failure of a required driver leaves the repository with [`Error::Checkout`]; the checkout
+    /// can be done again with [`checkout::tree()`] in [`checkout::Mode::Force`].
+    pub fn run_filters(mut self, run: bool) -> Self {
+        self.run_filters = run;
+        self
+    }
+
     /// Clone.
     ///
     /// `should_interrupt` is checked until the first file is checked out. After that, the clone
@@ -283,6 +299,7 @@ impl Prepare {
             configure_client,
             options,
             skip_hooks,
+            run_filters,
         } = self;
         let url = url.as_bstr();
 
@@ -405,7 +422,15 @@ impl Prepare {
             Head::Unborn(_) => None,
         };
         let checkout = commit
-            .map(|commit| checkout::fresh(&repository, commit, progress, should_interrupt))
+            .map(|commit| {
+                // As `git clone`, which sends no `ref` where `HEAD` is detached.
+                let ref_name = match &head {
+                    Head::Branch(branch) => Some(branch.as_ref()),
+                    _ => None,
+                };
+                let filters = (run_filters, ref_name);
+                checkout::fresh(&repository, commit, filters, progress, should_interrupt)
+            })
             .transpose();
         destination.check()?;
         let checkout = checkout.map_err(|source| match source {

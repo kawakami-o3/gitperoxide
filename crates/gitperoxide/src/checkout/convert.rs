@@ -395,6 +395,30 @@ impl<'repo> Converter<'repo> {
         drivers: &HashSet<BString>,
         has_id: impl FnOnce() -> Result<bool, Error>,
     ) -> Result<Option<Refusal>, Error> {
+        let (refusal, driver) = self.examine(path, drivers, false, has_id)?;
+        Ok(refusal.or(driver.map(Refusal::Driver)))
+    }
+
+    /// Like [`Converter::refusal`], where filter drivers are run: return the refusal, or else
+    /// the name of the driver that applies, if any. The other attributes are checked whatever
+    /// the driver.
+    pub(super) fn refusal_and_driver(
+        &mut self,
+        path: &BStr,
+        drivers: &HashSet<BString>,
+        has_id: impl FnOnce() -> Result<bool, Error>,
+    ) -> Result<(Option<Refusal>, Option<BString>), Error> {
+        self.examine(path, drivers, true, has_id)
+    }
+
+    /// The refusal of `path`, counting a driver as one unless `run_drivers`, and the driver.
+    fn examine(
+        &mut self,
+        path: &BStr,
+        drivers: &HashSet<BString>,
+        run_drivers: bool,
+        has_id: impl FnOnce() -> Result<bool, Error>,
+    ) -> Result<(Option<Refusal>, Option<BString>), Error> {
         use gix::attrs::StateRef;
 
         self.selected.reset();
@@ -403,16 +427,21 @@ impl<'repo> Converter<'repo> {
             .map_err(Error::boxed(Error::Attributes))?
             .matching_attributes(&mut self.selected);
         let mut ident = false;
+        let mut driver = None;
         for found in self.selected.iter_selected() {
             let state = found.assignment.state;
             let refusal = match found.assignment.name.as_str() {
+                // git looks drivers up by their exact name: `filter=LFS` names no driver where
+                // the configuration has `[filter "lfs"]` only.
                 "filter" => match state {
-                    StateRef::Value(name)
-                        if drivers
-                            .iter()
-                            .any(|driver| driver.eq_ignore_ascii_case(name.as_bstr())) =>
-                    {
-                        Some(Refusal::Driver(name.as_bstr().to_owned()))
+                    StateRef::Value(name) if drivers.contains(name.as_bstr()) => {
+                        let name = name.as_bstr().to_owned();
+                        if run_drivers {
+                            driver = Some(name);
+                            None
+                        } else {
+                            Some(Refusal::Driver(name))
+                        }
                     }
                     _ => None,
                 },
@@ -429,10 +458,10 @@ impl<'repo> Converter<'repo> {
                 },
             };
             if refusal.is_some() {
-                return Ok(refusal);
+                return Ok((refusal, None));
             }
         }
-        Ok((ident && has_id()?).then_some(Refusal::ExpandedId))
+        Ok(((ident && has_id()?).then_some(Refusal::ExpandedId), driver))
     }
 
     /// Whether any of `filter`, `ident` and `working-tree-encoding` is set, unset or has a value
@@ -447,6 +476,54 @@ impl<'repo> Converter<'repo> {
             .selected
             .iter_selected()
             .any(|found| !matches!(found.assignment.state, gix::attrs::StateRef::Unspecified)))
+    }
+
+    /// Convert `data`, the content of the worktree file at `path` once a filter driver cleaned
+    /// it, as git stores it. `index_blob` is the blob of the index entry, which `text=auto`
+    /// needs: a blob with CRLF in it keeps its line endings.
+    pub(super) fn convert_to_git(
+        &mut self,
+        data: &[u8],
+        path: &BStr,
+        index_blob: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
+        use std::io::Read as _;
+
+        let entry = self
+            .stack
+            .at_entry(path, None, &self.repo.objects)
+            .map_err(Error::boxed(Error::Attributes))?;
+        let rela_path = gix::path::from_bstr(path).map_err(Error::boxed(Error::Attributes))?;
+        let converted = self
+            .pipeline
+            .convert_to_git(
+                data,
+                &rela_path,
+                &mut |_, attributes| {
+                    entry.matching_attributes(attributes);
+                },
+                &mut |buf| {
+                    buf.clear();
+                    buf.extend_from_slice(index_blob);
+                    Ok(Some(()))
+                },
+            )
+            .map_err(Error::boxed(Error::Attributes))?;
+        let mut out = Vec::new();
+        match converted {
+            ToGitOutcome::Unchanged(mut data) => data
+                .read_to_end(&mut out)
+                .map_err(Error::Worktree)
+                .map(drop)?,
+            ToGitOutcome::Buffer(data) => out.extend_from_slice(data),
+            ToGitOutcome::Process(_) => {
+                return Err(Error::Attributes(
+                    "a filter driver was asked to convert, though none is configured".into(),
+                ));
+            }
+        }
+        Ok(out)
     }
 
     /// Convert the blob `data` of `path` for the worktree. `changed` tells whether the result

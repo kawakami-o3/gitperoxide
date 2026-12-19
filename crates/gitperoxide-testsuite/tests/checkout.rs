@@ -1295,6 +1295,30 @@ fn conversions_are_not_supported() {
     }
 }
 
+/// git looks filter drivers up by their exact name, so a `filter` attribute that names a defined
+/// driver in another case applies none, and the file is written as it is.
+#[test]
+fn filter_names_in_another_case_name_no_driver() {
+    compare_success(|format| {
+        Repo::configured(
+            format,
+            &[
+                ("filter.lfs.smudge", "false"),
+                ("filter.lfs.required", "true"),
+            ],
+            &[
+                (File, ".gitattributes", "new filter=LFS\n"),
+                (File, "a", "a\n"),
+            ],
+            &[
+                (File, ".gitattributes", "new filter=LFS\n"),
+                (File, "a", "a\n"),
+                (File, "new", "new\n"),
+            ],
+        )
+    });
+}
+
 /// Conversion settings that git fails on: gitperoxide refuses them, and neither changes anything.
 /// Settings that git reads in another way than gix are checked by scenarios (`co6_*`).
 #[test]

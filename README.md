@@ -90,10 +90,14 @@ reqwest 0.13 with its `rustls-no-provider` feature and install the provider with
 ## Conversions on checkout
 
 Checkout writes files with the line-ending and `ident` conversions of git (`text`, `eol`,
-`crlf`, `core.autocrlf`, `core.eol`), and never runs an external program. Files to which a
-filter driver of the configuration applies, `working-tree-encoding`, and a few settings and
-attribute files that git reads in another way than gix are refused with `Error::Unsupported`
-before anything is changed; the documentation of the `checkout` module lists them. So is a
+`crlf`, `core.autocrlf`, `core.eol`), and runs no external program unless the caller allows
+filter drivers with `run_filters(true)`. Then the drivers of the configuration, Git LFS among
+them, run as git runs them, all before the first change: a required driver that fails, and an
+interrupt, leave the worktree and the index as they were, and a driver that does not answer is
+stopped when the checkout is interrupted. Without it, files to which a filter driver of the
+configuration applies are refused with `Error::Unsupported`, as are `working-tree-encoding`
+and a few settings and attribute files that git reads in another way than gix, before anything
+is changed; the documentation of the `checkout` module lists them. So is a
 repository that gix does not fully trust, such as one owned by another user that
 `safe.directory` does not list, also for checkouts without conversions; a caller that opens a
 repository with full trust whatever its owner bypasses that refusal.
@@ -104,8 +108,9 @@ Windows, gix finds it by asking the installed git, so on a machine with Git for 
 that installation's `etc/gitconfig`, which may set `core.autocrlf=true`; checkout then converts
 line endings as git does. On a machine without git it reads none. Where Git LFS is installed,
 that configuration may define the `filter.lfs` driver, and checkouts of repositories whose
-`.gitattributes` apply `filter=lfs` to the files they write are refused. Without a `filter.lfs`
-driver, LFS pointer files are written as they are, as git does. Repositories opened with
+`.gitattributes` apply `filter=lfs` to the files they write run it or are refused, as
+`run_filters` says. Without a `filter.lfs` driver, LFS pointer files are written as they are,
+as git does. Repositories opened with
 isolated options read neither the system nor the global configuration, nor includes and
 configuration from the environment.
 
