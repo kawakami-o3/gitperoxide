@@ -128,11 +128,24 @@ pub(crate) fn without_replacements(repo: &gix::Repository) -> gix::Repository {
 }
 
 /// Whether an update from the commit `ancestor` to `descendant` is a fast-forward.
+///
+/// In a shallow repository, the history past the shallow boundary does not count, as in git: the
+/// commits there may be missing, and those that are present are not part of the history.
 pub(crate) fn is_ancestor(
     repo: &gix::Repository,
     ancestor: gix::ObjectId,
     descendant: gix::ObjectId,
 ) -> Result<bool, BoxError> {
+    if repo.is_shallow()? {
+        // gix's merge base walks past the boundary; its revision walk stops there. A shallow
+        // repository has little history, so walking all of it is acceptable.
+        for info in repo.rev_walk([descendant]).all()? {
+            if info?.id == ancestor {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
     let base = repo.merge_base(ancestor, descendant)?;
     Ok(base.map(gix::Id::detach) == Some(ancestor))
 }
@@ -510,6 +523,35 @@ impl<'repo> Writer<'repo> {
         )
     }
 
+    /// Lock the refs `names`, in that order, without changing them, until the returned locks are
+    /// dropped, as git holds the locks of the refs it writes reflog lines for.
+    ///
+    /// A gix 0.91 ref transaction locks only the ref it changes, and releases the lock of one whose
+    /// value does not change before it returns.
+    pub(crate) fn hold(&self, names: &[&BStr]) -> Result<Vec<gix::lock::Marker>, BoxError> {
+        let mut locks = Vec::new();
+        for name in names {
+            let path = reflog::ref_path(self.repo, name)?;
+            // Like git and gix, directories made for the lock are removed after it, but never
+            // `refs` or one directly below it.
+            let mut boundary = reflog::ref_base(self.repo, name).to_owned();
+            let mut parts = name.split(|byte| *byte == b'/');
+            if parts.next() == Some(b"refs") {
+                boundary.push("refs");
+                if let (Some(second), Some(_)) = (parts.next(), parts.next()) {
+                    boundary.push(gix::path::from_byte_slice(second)?);
+                }
+            }
+            locks.push(gix::lock::Marker::acquire_to_hold_resource(
+                path,
+                self.timeouts.0,
+                Some(boundary),
+                Default::default(),
+            )?);
+        }
+        Ok(locks)
+    }
+
     /// The reflog line from `old` to `new` with `message`, for the reflogs of `logs` that are
     /// written: those that exist or that `core.logAllRefUpdates` creates. Fails if one is written
     /// and there is no committer.
@@ -571,6 +613,26 @@ impl<'repo> Writer<'repo> {
         };
         self.prepare(edits, timeouts)?.commit(None)?;
         Ok(())
+    }
+
+    /// Lock the ref `name` to delete it with its reflog once the transaction is committed, if its
+    /// value is `value` now.
+    pub(crate) fn lock_deletion(
+        &self,
+        name: &FullName,
+        value: gix::ObjectId,
+    ) -> Result<gix::refs::file::Transaction<'_, '_>, BoxError> {
+        self.prepare(
+            [RefEdit {
+                change: Change::Delete {
+                    expected: PreviousValue::MustExistAndMatch(Target::Object(value)),
+                    log: RefLog::AndReference,
+                },
+                name: name.clone(),
+                deref: false,
+            }],
+            self.timeouts,
+        )
     }
 
     fn prepare(

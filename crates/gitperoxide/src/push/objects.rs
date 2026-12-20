@@ -38,8 +38,15 @@ pub(crate) fn to_send(
     }
     let walked: HashSet<gix::ObjectId> = commits.iter().copied().collect();
 
+    // Like git's `pack-objects --shallow`, the commits at the shallow boundary have no parents,
+    // even where the parents are present.
+    let shallow: HashSet<gix::ObjectId> = repo
+        .shallow_commits()
+        .map_err(|err| Error::Objects(err.into()))?
+        .map(|commits| commits.iter().copied().collect())
+        .unwrap_or_default();
     let mut boundary: HashSet<gix::ObjectId> = hidden.iter().copied().collect();
-    for id in &commits {
+    for id in commits.iter().filter(|id| !shallow.contains(*id)) {
         let commit = repo
             .find_commit(*id)
             .map_err(|err| Error::Objects(err.into()))?;
