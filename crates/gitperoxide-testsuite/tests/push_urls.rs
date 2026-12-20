@@ -1390,8 +1390,7 @@ fn errors_leave_passwords_out() {
             "https://u:secret@h/x.a",
             format!("[remotes \"{name}\"]\na = origin\n"),
         ),
-        ("origin", "[http]\nproxy = http://u:se%zzcret@p:1\n".into()),
-        ("origin", "proxy = http://u:secret@p:bad\n".into()),
+        ("origin", "[http]\nlowSpeedLimit = secret\n".into()),
         ("origin", format!("[url \"{name}\"]\ninsteadOf\n")),
         ("origin", format!("[http]\nfollowRedirects = {name}\n")),
     ] {

@@ -66,8 +66,17 @@
 //!   `push.autoSetupRemote`, `remote.<name>.push` and others) are not used, since the caller gives
 //!   them.
 //!
-//! `http.<url>.extraHeader` and `http.<url>.followRedirects`, which git applies to matching
-//! URLs, are not read.
+//! `http.extraHeader` and `http.followRedirects` are read for the push URL from `[http]` and the
+//! `[http "<url>"]` sections that match it, and `credential.*` from `[credential]` and the
+//! `[credential "<url>"]` sections, with git's rules for matching URLs. As in git, a value of
+//! `http.*` is passed over, unread, after a section that matches the URL more closely, and the
+//! headers add up in the order of the sections. Sections from files gix does not trust are not
+//! read.
+//!
+//! Other `http.*` settings for the URL are not used, but a value on which git fails as it reads
+//! it, such as an `http.lowSpeedLimit` that is not a number, is an [`Error::Configure`] before
+//! connecting. An `http.sslBackend` git was not built with and paths git cannot expand are not
+//! checked (see KNOWN_ISSUES.md, "TLS settings").
 //!
 //! # Shallow repositories
 //!
@@ -115,6 +124,11 @@
 //!   request with the shallow boundary alone, which changes nothing. Here nothing is sent then.
 //! - The length of push options, given or configured, is checked before connecting, also where
 //!   nothing is sent. git fails only when it writes them.
+//! - With several push URLs, a value of an `http.*` setting that git fails on in a section for
+//!   one of them stops the push before anything is sent, with [`Error::Configure`]. git pushes to
+//!   the URLs before it and fails at that one.
+//! - A value of `http.extraHeader` or `credential.username` that is not UTF-8 is an
+//!   [`Error::Configure`]. git sends the bytes as they are.
 
 mod error;
 mod objects;
@@ -354,7 +368,9 @@ impl<'repo> Prepare<'repo> {
     /// called and the push fails with [`Error::Authentication`]; git would ask for credentials
     /// for the new location. To push there, change the remote's URL. The URL in the `Get`
     /// context is the one the credentials will be sent to, which differs from the push URL after
-    /// a redirect.
+    /// a redirect. Where `credential.username` (or `credential.<url>.username`) applies to it, as
+    /// git reads them when it asks for credentials, the context has that user name, also in its
+    /// URL if it is not empty.
     ///
     /// With several push URLs, `authenticate` is called for each that asks for credentials, with
     /// that URL in the context. One that returns the same credentials for every URL sends them to
@@ -368,8 +384,9 @@ impl<'repo> Prepare<'repo> {
     }
 
     /// Obtain credentials from the configured credential helpers (`credential.helper` and
-    /// `credential.<url>.*`), as git does. Helpers are selected by the URL the credentials will be
-    /// sent to, which is the new location after a redirect.
+    /// `credential.<url>.*`), as git does: they are selected, with `credential.username` and
+    /// `credential.useHttpPath`, by git's rules for matching URLs, for the URL the credentials
+    /// will be sent to, which is the new location after a redirect.
     ///
     /// Unlike git, the user is never prompted, neither on the terminal nor through an askpass
     /// program: if the helpers do not provide complete credentials, the push fails with
@@ -390,7 +407,8 @@ impl<'repo> Prepare<'repo> {
     /// settings are not read. Use the `reqwest` re-exported as [`crate::reqwest`].
     ///
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
-    /// runs. Use git's `http.followRedirects` setting instead: by default only the first request
+    /// runs. Use git's `http.followRedirects` setting instead (also per URL, as
+    /// `http.<url>.followRedirects`): by default only the first request
     /// is redirected, which is the unauthenticated request for the remote's refs. No redirect is
     /// followed if `protocol.allow` forbids it for a URL the remote chooses, as `user` does.
     ///
@@ -503,7 +521,7 @@ impl<'repo> Prepare<'repo> {
             return Err(Failure::before_connecting(Error::Interrupted));
         }
 
-        let mut authenticate = credentials.into_fn(repo);
+        let mut credentials = credentials;
         let configure_client = configure_client.map(|configure| Arc::new(Mutex::new(configure)));
         let push = Push {
             repo,
@@ -529,7 +547,7 @@ impl<'repo> Prepare<'repo> {
             }
             let (destination, next) = push.to(
                 target,
-                &mut authenticate,
+                &mut credentials,
                 configure_client.clone(),
                 progress,
                 should_interrupt,
@@ -577,12 +595,11 @@ fn plan<'repo>(
     let config = snapshot.plumbing();
     connection::check_repository(repo, config)?;
     let remotes = Remotes::from_config(config, repo.object_hash()).map_err(Error::Unsupported)?;
-    remote_config::check_http(config).map_err(Error::boxed(Error::Configure))?;
     let signing = settings::signing(config).map_err(Error::boxed(Error::Configure))?;
     let configured_options =
         settings::push_options(config).map_err(Error::boxed(Error::Configure))?;
 
-    let (urls, fetch_urls, remote_name, tracking) = match to {
+    let (urls, fetch_urls, tracking) = match to {
         To::Remote(name) => {
             let name = name.as_bstr();
             let shown = remote_config::shown(name);
@@ -603,7 +620,6 @@ fn plan<'repo>(
             (
                 remotes.push_urls(remote),
                 remotes.fetch_urls(remote),
-                Some(name),
                 Some(remote),
             )
         }
@@ -615,12 +631,7 @@ fn plan<'repo>(
             } else {
                 remotes.only_remote_pushing_to(push_url.as_bstr())
             };
-            (
-                vec![push_url],
-                vec![remotes.instead_of(url)],
-                None,
-                tracking,
-            )
+            (vec![push_url], vec![remotes.instead_of(url)], tracking)
         }
     };
     if urls.is_empty() {
@@ -630,7 +641,7 @@ fn plan<'repo>(
     let several = urls.len() > 1;
     let targets = urls
         .into_iter()
-        .map(|url| connection::target(Purpose::Push, repo, config, url, remote_name))
+        .map(|url| connection::target(Purpose::Push, config, url))
         .collect::<Result<Vec<_>, _>>()?;
 
     for new in updates.iter().filter_map(|update| update.local) {
@@ -776,7 +787,7 @@ impl Push<'_> {
     fn to(
         &self,
         target: Target,
-        authenticate: &mut gix::remote::AuthenticateFn<'static>,
+        credentials: &mut Credentials,
         configure_client: Option<SharedConfigureClientFn>,
         progress: &mut dyn gix::DynNestedProgress,
         should_interrupt: &AtomicBool,
@@ -791,7 +802,8 @@ impl Push<'_> {
             Purpose::Push,
             Protocol::V1,
             target,
-            authenticate,
+            self.repo,
+            credentials,
             configure_client,
             progress,
         ) {

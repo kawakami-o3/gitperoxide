@@ -71,6 +71,8 @@
 //! - `fetch.showForcedUpdates=false` is not followed. With it, git rewinds refs without `+`.
 //! - `http.followRedirects=true` is taken as `initial`: only the first request is redirected, so
 //!   that credentials are not sent to another host.
+//! - A value of `http.extraHeader` or `credential.username` that is not UTF-8 is an
+//!   [`Error::Configure`]. git sends the bytes as they are.
 //! - Submodules are not fetched, whatever `fetch.recurseSubmodules` says. Fetch in each.
 //! - In a bare repository with `remote.<name>.mirror`, `HEAD` is left as it is.
 //! - Reflog messages have `fetch: ` before them, as from `git fetch` without arguments, and
@@ -264,7 +266,8 @@ impl Prepare<'_> {
     /// [`push::Prepare::with_credentials()`](crate::push::Prepare::with_credentials): credentials
     /// are only sent over https, to the host and port of the remote's URL. If a redirect leads
     /// elsewhere and credentials are asked for there, the fetch fails with
-    /// [`Error::Authentication`]. To fetch from there, change the remote's URL.
+    /// [`Error::Authentication`]. To fetch from there, change the remote's URL. As for a push,
+    /// the context has the user name of `credential.username` where it applies.
     ///
     /// Without this or [`Prepare::with_credential_helpers()`], no credentials are sent and no
     /// credential helper is run. The last of the two calls applies.
@@ -274,7 +277,9 @@ impl Prepare<'_> {
     }
 
     /// Obtain credentials from the configured credential helpers (`credential.helper` and
-    /// `credential.<url>.*`), as git does, but without ever prompting the user: if the helpers do
+    /// `credential.<url>.*`), selected by git's rules for matching URLs as for
+    /// [`push::Prepare::with_credential_helpers()`](crate::push::Prepare::with_credential_helpers),
+    /// but without ever prompting the user: if the helpers do
     /// not provide complete credentials, the fetch fails with [`Error::Authentication`].
     pub fn with_credential_helpers(mut self) -> Self {
         self.credentials = Credentials::Helpers;
@@ -289,7 +294,8 @@ impl Prepare<'_> {
     /// `reqwest` re-exported as [`crate::reqwest`].
     ///
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
-    /// runs. `http.followRedirects=false` turns them off. Headers added here (with
+    /// runs. `http.followRedirects=false` (or `http.<url>.followRedirects=false` for a URL that
+    /// matches) turns them off. Headers added here (with
     /// `default_headers`) are also sent after a redirect to another host, so do not put
     /// credentials in them.
     pub fn with_http_client(mut self, configure: Box<ConfigureClientFn>) -> Self {
@@ -322,7 +328,7 @@ impl Prepare<'_> {
         let Prepare {
             repo,
             name,
-            credentials,
+            mut credentials,
             configure_client,
             prune,
             skip_hooks,
@@ -344,7 +350,8 @@ impl Prepare<'_> {
             Purpose::Fetch,
             settings.version,
             target,
-            &mut credentials.into_fn(repo),
+            repo,
+            &mut credentials,
             configure_client.map(|configure| Arc::new(Mutex::new(configure))),
             progress,
         )?;
@@ -493,7 +500,6 @@ pub(crate) fn plan<'repo>(
     let config = snapshot.plumbing();
     connection::check_repository(repo, config)?;
     let remotes = Remotes::from_config(config, repo.object_hash()).map_err(Error::Unsupported)?;
-    remote_config::check_http(config).map_err(|err| Error::Configure(err.into()))?;
     let shown = remote_config::shown(name);
     if remote_config::is_group(config, name).map_err(Error::Unsupported)? {
         return Err(Error::Unsupported(format!(
@@ -507,7 +513,7 @@ pub(crate) fn plan<'repo>(
     let urls = remotes.fetch_urls(remote);
     remote_config::check_credentials_in_urls(config, &urls).map_err(Error::Unsupported)?;
     let url = urls.into_iter().next().ok_or(Error::NoUrl)?;
-    let target = connection::target(Purpose::Fetch, repo, config, url, Some(name))?;
+    let target = connection::target(Purpose::Fetch, config, url)?;
 
     crate::git_config::check_shared_repository(&snapshot).map_err(Error::Unsupported)?;
     if !skip_hooks && hooks::exists(repo, "reference-transaction").map_err(Error::Unsupported)? {

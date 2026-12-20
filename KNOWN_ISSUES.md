@@ -39,6 +39,19 @@ if such a file has one.
 - **Category:** Worked around
 - **Scenarios:** `urls_of_included_files_are_refused`
 
+### Several paths in one include section
+
+gix 0.91 places each file of an `[include]` or `[includeIf]` section right after that section, so
+where one section has several `path` values, the files are read in reverse order. git reads them in
+the order they are written.
+
+- **Affects:** Settings whose order counts and that come from several files included by one section:
+  the order of `http.extraHeader` headers and of credential helpers, and which value of a setting
+  read once applies.
+- **Handling:** Not detected. Include each file from a section of its own to keep git's order.
+- **Category:** Deferred
+- **Scenarios:** `several_paths_of_one_include_section_are_read_in_reverse`
+
 ### `includeIf "worktree:"`
 
 gix-config 0.63 does not know the condition `includeIf "worktree:<path>"`, which git has since 2.56,
@@ -112,16 +125,6 @@ them.
 - **Category:** Accepted
 - **Scenarios:** `credentials_are_not_sent_over_plain_http`, `callback_is_not_called_for_plain_http`
 
-### `credential.username`
-
-gix 0.91 does not pass the `credential.username` setting to credential helpers.
-
-- **Affects:** Credential helpers that select credentials by a user name configured that way.
-- **Handling:** Helpers are run without the user name. Putting it in the URL is not an alternative,
-  since gitperoxide refuses URLs with credentials.
-- **Category:** Deferred
-- **Scenarios:** none
-
 ### Secrets in error messages
 
 The errors of gix-transport 0.63 and reqwest show whole URLs, also those that a redirect led to.
@@ -180,7 +183,8 @@ gix 0.91 does not follow a redirect from https to plain http. git does.
 gix 0.91 does not follow redirects when `http.extraHeader` is set, since the extra headers could
 carry credentials to another host. git follows them.
 
-- **Affects:** Remotes that redirect, with `http.extraHeader` configured.
+- **Affects:** Remotes that redirect, with `http.extraHeader` configured in `[http]` or in an
+  `[http "<url>"]` section that matches the remote's URL.
 - **Handling:** The push, fetch or clone fails with `Error::Handshake`. This is a deliberate safety
   default, not a defect.
 - **Category:** Accepted
@@ -240,14 +244,18 @@ The reqwest backend of gix 0.91 does not read git's `http.sslCAInfo`, `http.sslV
 - **Affects:** Pushes and fetches over https that rely on those settings.
 - **Handling:** Configure the client through `Prepare::with_http_client()` instead. Without that,
   connecting fails; nothing is changed on disk.
+  Values on which git fails as it reads them, such as an `http.sslVerify` that is not a boolean,
+  fail with `Error::Configure`. Not checked are an `http.sslBackend` that git was not built with
+  and a path git cannot expand (`~<user>/` of an unknown user), on which git fails too.
 - **Category:** Deferred
 - **Scenarios:** none
 
 ### `http.proxy`
 
-The reqwest backend of gix 0.91 ignores `http.proxy` (#3015).
+The reqwest backend of gix 0.91 ignores `http.proxy` (#3015). gitperoxide does not read
+`http.proxy`, `http.<url>.proxy` or `remote.<name>.proxy` either, and does not check their values.
 
-- **Affects:** Pushes and fetches that need a proxy configured in git.
+- **Affects:** Pushes, fetches and clones that need a proxy configured in git.
 - **Handling:** Set the proxy through `Prepare::with_http_client()`.
 - **Category:** Deferred
 - **Scenarios:** none
