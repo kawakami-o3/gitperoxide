@@ -57,8 +57,9 @@
 //!   With `true`, a remote that does not advertise it fails the push as in git. To push without
 //!   signing, change the setting with `config_snapshot_mut()`.
 //! - `push.pushOption` is sent where no options are given with [`Prepare::push_options()`].
-//! - `push.recurseSubmodules` and `submodule.recurse`, with which git checks or pushes the commits
-//!   of submodules, are not read.
+//! - `push.recurseSubmodules` and `submodule.recurse` are read as git reads them, the last value
+//!   of either counting; see [Submodules](#submodules). A value git fails on is an
+//!   [`Error::Configure`] before connecting.
 //! - Settings that only change how much is sent are not read: `push.negotiate`,
 //!   `push.useBitmaps`, and `transfer.advertiseSID`. `push.useForceIfIncludes` applies only to a
 //!   `--force-with-lease` without an expected value, which an [`Expect`] always has.
@@ -77,6 +78,32 @@
 //! it, such as an `http.lowSpeedLimit` that is not a number, is an [`Error::Configure`] before
 //! connecting. An `http.sslBackend` git was not built with and paths git cannot expand are not
 //! checked (see KNOWN_ISSUES.md, "TLS settings").
+//!
+//! # Submodules
+//!
+//! With `push.recurseSubmodules=check`, git refuses a push that refers to commits of submodules
+//! that no remote has, and so does this push, with [`Error::UnpushedSubmodules`] before
+//! connecting. The commits checked are those of the updates (tags peeled, deletions and objects
+//! that do not lead to a commit left out) and their history, less what the remote-tracking refs
+//! of the remote reach, those under `refs/remotes/<remote>/`, where `<remote>` is the name of the
+//! remote, or for a push to a URL, the URL as given. Each commit counts the gitlinks it changes
+//! against its parent; a merge, those that differ from all its parents; a commit without parents,
+//! none.
+//!
+//! A submodule is found by the name `.gitmodules` of that commit gives its path, and checked at
+//! the path that the worktree's `.gitmodules` gives that name. It needs pushing if it has the
+//! commits, reaches them from a ref or the `HEAD` of a worktree, has remote-tracking refs, and
+//! none of these, of any remote, reach them all. A submodule that is not checked out, lacks the
+//! commits, or has no remote-tracking refs does not, as in git.
+//!
+//! `on-demand`, and `submodule.recurse=true`, make git push those submodules first; that runs
+//! `git push` in them, and the push fails with [`Error::Unsupported`] if one needs pushing, and
+//! otherwise goes on. `only` pushes the submodules and not the updates, and is refused with
+//! [`Error::Unsupported`]. A repository without a worktree is not checked, as in git.
+//!
+//! To push without the check, set `push.recurseSubmodules` to `false` with
+//! `config_snapshot_mut()`, and also `submodule.recurse` if it is set: gix writes the value in the
+//! last `[push]` section, and a later `submodule.recurse=true` would still count.
 //!
 //! # Shallow repositories
 //!
@@ -129,12 +156,32 @@
 //!   the URLs before it and fails at that one.
 //! - A value of `http.extraHeader` or `credential.username` that is not UTF-8 is an
 //!   [`Error::Configure`]. git sends the bytes as they are.
+//! - The check of submodules is done before connecting. Where the remote cannot be reached, git
+//!   fails to connect and this push fails the check.
+//! - Where a submodule cannot be read, as for a broken object or ref other than one that leads to
+//!   a missing object, git counts it as not needing a push. Here the push fails with
+//!   [`Error::SubmoduleCheck`].
+//! - A submodule whose path in the worktree's `.gitmodules` is absolute, or whose name is
+//!   absolute where git takes the name for the path, fails the push with
+//!   [`Error::SubmoduleCheck`]. git looks for its repository below the worktree, and runs `git
+//!   rev-list` at the path as it is.
+//! - Where the history of the superproject lacks a commit, also one that the remote-tracking refs
+//!   reach and that git would not walk, the push fails with [`Error::SubmoduleCheck`]. git leaves
+//!   out what it cannot read of the commits it does not check.
+//! - Where a gitlink names an object of a submodule that is not a commit and the submodule is not
+//!   checked out but has its repository in `.git/modules`, git fails. Here it is passed over, as
+//!   any submodule that is not checked out.
+//! - Where the check reaches a graft (`info/grafts` or `GIT_GRAFT_FILE`), or an object that the
+//!   superproject or a submodule lacks and could fetch from a promisor remote, the push fails with
+//!   [`Error::SubmoduleCheck`]. git applies the grafts, and fetches the object.
 
 mod error;
+mod gitmodules;
 mod objects;
 mod pack;
 mod report;
 mod settings;
+mod submodules;
 mod tracking;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -509,6 +556,7 @@ impl<'repo> Prepare<'repo> {
             writer,
             signing,
             configured_options,
+            submodules,
         } = plan(repo, &to, &updates, skip_hooks).map_err(Failure::before_connecting)?;
         let push_options = if push_options.is_empty() {
             check_push_options(&configured_options)
@@ -520,6 +568,8 @@ impl<'repo> Prepare<'repo> {
         if interrupted() {
             return Err(Failure::before_connecting(Error::Interrupted));
         }
+        check_submodules(repo, &to, &updates, submodules, should_interrupt)
+            .map_err(Failure::before_connecting)?;
 
         let mut credentials = credentials;
         let configure_client = configure_client.map(|configure| Arc::new(Mutex::new(configure)));
@@ -582,6 +632,8 @@ struct Plan<'repo> {
     signing: settings::Signing,
     /// The options of `push.pushOption`.
     configured_options: Vec<BString>,
+    /// What `push.recurseSubmodules` and `submodule.recurse` ask for.
+    submodules: submodules::Mode,
 }
 
 /// Find where to push to, and fail for everything that can be known before connecting.
@@ -598,6 +650,14 @@ fn plan<'repo>(
     let signing = settings::signing(config).map_err(Error::boxed(Error::Configure))?;
     let configured_options =
         settings::push_options(config).map_err(Error::boxed(Error::Configure))?;
+    let submodules = submodules::mode(config).map_err(Error::boxed(Error::Configure))?;
+    if submodules == submodules::Mode::Only {
+        return Err(Error::Unsupported(
+            "push.recurseSubmodules=only, with which git pushes the submodules and not the given \
+             updates"
+                .into(),
+        ));
+    }
 
     let (urls, fetch_urls, tracking) = match to {
         To::Remote(name) => {
@@ -671,6 +731,41 @@ fn plan<'repo>(
         writer,
         signing,
         configured_options,
+        submodules,
+    })
+}
+
+/// git's check of the submodules of the commits to send, for `check` and `on-demand`, which a
+/// repository without a worktree does not do.
+fn check_submodules(
+    repo: &gix::Repository,
+    to: &To,
+    updates: &[Update],
+    mode: submodules::Mode,
+    should_interrupt: &AtomicBool,
+) -> Result<(), Error> {
+    if !matches!(mode, submodules::Mode::Check | submodules::Mode::OnDemand)
+        || repo.workdir().is_none()
+    {
+        return Ok(());
+    }
+    // git takes the name of the remote, or the URL as given, for the remote-tracking refs.
+    let remote = match to {
+        To::Remote(name) => name.as_bstr(),
+        To::Url(url) => url.as_bstr(),
+    };
+    let new_values = updates.iter().filter_map(|update| update.local);
+    let paths = submodules::unpushed(repo, remote, new_values, should_interrupt)?;
+    if paths.is_empty() {
+        return Ok(());
+    }
+    Err(match mode {
+        submodules::Mode::Check => Error::UnpushedSubmodules(paths),
+        _ => Error::Unsupported(
+            "push.recurseSubmodules=on-demand (or submodule.recurse), with which git runs git push \
+             in submodules whose commits no remote has"
+                .into(),
+        ),
     })
 }
 

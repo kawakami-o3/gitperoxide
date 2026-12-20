@@ -139,6 +139,15 @@ pub enum Error {
     Remote(String),
     /// The push was interrupted.
     Interrupted,
+    /// `push.recurseSubmodules` (or `submodule.recurse`) asks to check that the commits of
+    /// submodules that the push refers to are on a remote, and the submodules at these paths, in
+    /// the order of their bytes, have commits that no remote-tracking ref of theirs reaches.
+    /// Nothing was sent. Push these submodules first.
+    UnpushedSubmodules(Vec<BString>),
+    /// The check of `push.recurseSubmodules` (or `submodule.recurse`) could not be done, for
+    /// something git fails on, such as a submodule path through a symbolic link, or for something
+    /// that cannot be read. Nothing was sent.
+    SubmoduleCheck(BoxError),
     /// Updating the local remote-tracking ref failed.
     ///
     /// The push itself succeeded, so this is not returned by
@@ -190,6 +199,12 @@ impl fmt::Display for Error {
             Error::RemoteUnpack(message) => write!(f, "the remote failed to unpack: {message}"),
             Error::Remote(message) => write!(f, "the remote reported an error: {message}"),
             Error::Interrupted => f.write_str("interrupted"),
+            Error::UnpushedSubmodules(paths) => write!(
+                f,
+                "{} submodule(s) have commits that no remote has",
+                paths.len()
+            ),
+            Error::SubmoduleCheck(_) => f.write_str("could not check the submodules"),
             Error::TrackingRef(_) => f.write_str("could not update the remote-tracking ref"),
         }
     }
@@ -205,6 +220,7 @@ impl std::error::Error for Error {
             | Error::Transport(err)
             | Error::Objects(err)
             | Error::Pack(err)
+            | Error::SubmoduleCheck(err)
             | Error::TrackingRef(err) => Some(err.as_ref()),
             Error::Io(err) => Some(err),
             _ => None,
