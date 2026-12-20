@@ -418,6 +418,32 @@ configuration. git does so only if it is not set elsewhere.
 - **Category:** Worked around
 - **Scenarios:** `settings_are_followed`
 
+## Push
+
+### Broken `.gitmodules`
+
+gix 0.91 reads a configuration file whole or not at all, and does not tell where an error is. git
+reads a `.gitmodules` up to the error, and for one of a commit, or from the index or `HEAD`, goes
+on with what it read.
+
+- **Affects:** The check of `push.recurseSubmodules`, which finds submodules by `.gitmodules`.
+- **Handling:** gitperoxide reads `.gitmodules` with a reader of its own that follows git's.
+- **Category:** Worked around
+- **Scenarios:** `submodules_are_found_by_name_at_their_current_path`
+
+### Grafts and promisor remotes
+
+gix 0.91 does not apply grafts (`info/grafts`, `GIT_GRAFT_FILE`) to history, and does not fetch
+objects that a partial clone lacks.
+
+- **Affects:** The check of `push.recurseSubmodules`, which walks the history of the superproject
+  and of submodules.
+- **Handling:** Where the check reaches a graft, or an object that the superproject or a
+  submodule with a promisor remote lacks, the push fails with `Error::SubmoduleCheck`.
+- **Category:** Deferred
+- **Scenarios:** `grafts_stop_the_check`, `objects_a_promisor_remote_would_bring_stop_the_check`,
+  `gitmodules_a_promisor_remote_would_bring_stop_the_check`
+
 ## Fetch
 
 ### New tags on known commits
