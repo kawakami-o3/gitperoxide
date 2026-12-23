@@ -47,11 +47,23 @@ impl Entries {
         )
     }
 
-    /// The index with these entries.
-    pub(super) fn into_state(self, object_hash: gix::hash::Kind) -> gix::index::State {
+    /// An index with the entries for which `select` holds.
+    pub(super) fn select(
+        &self,
+        object_hash: gix::hash::Kind,
+        select: impl Fn(&BStr, &Item) -> bool,
+    ) -> gix::index::State {
         let mut out = gix::index::State::new(object_hash);
         for ((path, _), item) in &self.0 {
-            out.dangerously_push_entry(item.stat, item.id, item.flags, item.mode, path.as_bstr());
+            if select(path.as_bstr(), item) {
+                out.dangerously_push_entry(
+                    item.stat,
+                    item.id,
+                    item.flags,
+                    item.mode,
+                    path.as_bstr(),
+                );
+            }
         }
         out
     }
@@ -82,7 +94,7 @@ impl Entries {
     }
 
     /// The entries at `path`, whatever their stage.
-    fn at<'a>(&'a self, path: &BStr) -> impl Iterator<Item = &'a Item> + use<'a> {
+    pub(super) fn at<'a>(&'a self, path: &BStr) -> impl Iterator<Item = &'a Item> + use<'a> {
         self.0
             .range((path.to_owned(), 0)..=(path.to_owned(), 3))
             .map(|(_, item)| item)
@@ -114,6 +126,14 @@ impl Entries {
     /// Whether there are entries in the directory `dir`.
     pub(super) fn has_below(&self, dir: &BStr) -> bool {
         self.below(dir).next().is_some()
+    }
+
+    /// Whether there are entries in the directory `dir`, all of them marked skip-worktree.
+    pub(super) fn has_only_skipped_below(&self, dir: &BStr) -> bool {
+        self.has_below(dir)
+            && self
+                .below(dir)
+                .all(|(_, item)| item.flags.contains(Flags::SKIP_WORKTREE))
     }
 
     /// The entries that a merged entry at `path` replaces or leaves no room for: those at `path`,

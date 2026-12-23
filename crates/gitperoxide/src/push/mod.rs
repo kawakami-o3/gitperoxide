@@ -176,7 +176,6 @@
 //!   [`Error::SubmoduleCheck`]. git applies the grafts, and fetches the object.
 
 mod error;
-mod gitmodules;
 mod objects;
 mod pack;
 mod report;

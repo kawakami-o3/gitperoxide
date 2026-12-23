@@ -1,4 +1,4 @@
-//! `.gitmodules`, read as git reads it when it checks the submodules of a push.
+//! `.gitmodules`, read as git reads it when it checks the submodules of a push or adds them.
 //!
 //! git reads these files with its configuration parser and a callback of its own
 //! (`parse_config()` in submodule-config.c), which differ from reading them as configuration with
@@ -12,7 +12,7 @@ use crate::git_config::git_bool;
 
 /// Why reading stopped early.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Halt {
+pub(crate) enum Halt {
     /// A line git cannot read, or a value its callback refuses: git reports a bad line, and stops
     /// reading the file.
     BadLine,
@@ -21,14 +21,14 @@ pub(super) enum Halt {
 }
 
 /// What receives each entry: the variable and its value, if it has one.
-pub(super) type Receiver<'a> = dyn FnMut(&BStr, Option<&BStr>) -> Result<(), Halt> + 'a;
+pub(crate) type Receiver<'a> = dyn FnMut(&BStr, Option<&BStr>) -> Result<(), Halt> + 'a;
 
 /// Parse `input` as git's configuration parser does (`git_parse_source()` in config.c), without
 /// includes, and pass each `section[.subsection].key` and value to `entry`, in order. The section
 /// and key are in lower case; a subsection keeps its case.
 ///
 /// Entries before a line that cannot be read are passed on.
-pub(super) fn parse(input: &[u8], entry: &mut Receiver<'_>) -> Result<(), Halt> {
+pub(crate) fn parse(input: &[u8], entry: &mut Receiver<'_>) -> Result<(), Halt> {
     let mut reader = Reader {
         input,
         pos: 0,
@@ -251,7 +251,7 @@ impl Reader<'_> {
 
 /// Where a `.gitmodules` was read from, which decides how git treats its values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Source {
+pub(crate) enum Source {
     /// The file of a commit: the first value of a submodule counts, and a broken line ends the
     /// reading with what was read before it.
     Commit,
@@ -275,11 +275,13 @@ struct Submodule {
     update: bool,
     shallow: bool,
     fetch_recurse: bool,
+    /// Whether `ignore` is `all`; `None` without a value that git knows.
+    ignore_all: Option<bool>,
 }
 
 /// The submodules of one `.gitmodules`.
 #[derive(Debug, Default)]
-pub(super) struct Gitmodules {
+pub(crate) struct Gitmodules {
     submodules: Vec<Submodule>,
     by_name: HashMap<BString, usize>,
     by_path: HashMap<BString, usize>,
@@ -287,7 +289,7 @@ pub(super) struct Gitmodules {
 
 impl Gitmodules {
     /// Read `input`, from `source`. An error is a value on which git fails.
-    pub(super) fn read(input: &[u8], source: Source) -> Result<Gitmodules, String> {
+    pub(crate) fn read(input: &[u8], source: Source) -> Result<Gitmodules, String> {
         let mut modules = Gitmodules::default();
         let result = parse(input, &mut |var, value| modules.entry(var, value, source));
         match result {
@@ -301,19 +303,26 @@ impl Gitmodules {
     }
 
     /// The name of the submodule at `path`. With several, the last one counts, as in git.
-    pub(super) fn name_of(&self, path: &BStr) -> Option<&BStr> {
+    pub(crate) fn name_of(&self, path: &BStr) -> Option<&BStr> {
         self.by_path
             .get(path)
             .map(|&index| self.submodules[index].name.as_bstr())
     }
 
+    /// Whether `submodule.<name>.ignore` is `all` for the submodule at `path`.
+    pub(crate) fn ignores_all(&self, path: &BStr) -> bool {
+        self.by_path
+            .get(path)
+            .is_some_and(|&index| self.submodules[index].ignore_all == Some(true))
+    }
+
     /// Whether there is a submodule called `name`.
-    pub(super) fn has(&self, name: &BStr) -> bool {
+    pub(crate) fn has(&self, name: &BStr) -> bool {
         self.by_name.contains_key(name)
     }
 
     /// The submodule called `name`: `None` if there is none, and `Some(None)` if it has no path.
-    pub(super) fn path_of(&self, name: &BStr) -> Option<Option<&BStr>> {
+    pub(crate) fn path_of(&self, name: &BStr) -> Option<Option<&BStr>> {
         self.by_name.get(name).map(|&index| {
             self.submodules[index]
                 .path
@@ -365,7 +374,15 @@ impl Gitmodules {
                     )));
                 }
             }
-            b"ignore" | b"url" | b"branch" => {
+            b"ignore" => {
+                let value = value.ok_or(Halt::BadLine)?;
+                if (overwrite || submodule.ignore_all.is_none())
+                    && matches!(value.as_bytes(), b"untracked" | b"dirty" | b"all" | b"none")
+                {
+                    submodule.ignore_all = Some(value == "all");
+                }
+            }
+            b"url" | b"branch" => {
                 value.ok_or(Halt::BadLine)?;
             }
             b"update" => {

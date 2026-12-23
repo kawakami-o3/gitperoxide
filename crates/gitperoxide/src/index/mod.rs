@@ -1,4 +1,4 @@
-//! Updating the index path by path, reading it, and writing the tree it describes.
+//! Updating the index by path or pattern, reading it, and writing the tree it describes.
 //!
 //! ```no_run
 //! use gitperoxide::index;
@@ -19,6 +19,8 @@
 //! - [`Prepare::add()`]: `git --literal-pathspecs add -f -- <path>`
 //! - [`Prepare::add_entry()`]: `git update-index --add --replace --cacheinfo <mode>,<id>,<path>`
 //! - [`Prepare::remove()`]: `git --literal-pathspecs rm --cached -- <path>`
+//! - [`Prepare::add_all()`]: `git add --all -- <patterns>`
+//! - [`Prepare::update_tracked()`]: `git add --update -- <patterns>`
 //!
 //! The operations are applied in the order of the calls, and the index is written once, after all
 //! of them succeeded. After a failure or an interruption it is what it was; blobs that were
@@ -27,14 +29,16 @@
 //!
 //! # Paths
 //!
-//! Paths are relative to the root of the worktree, with `/` as separator, and name a file or a
-//! symbolic link, not a directory or a pattern. As in git, names such as `.git` or `..` are
-//! refused, as are those that HFS+ or NTFS treat as `.git`, depending on `core.protectHFS` and
-//! `core.protectNTFS`. `index.maxPathLen` is not looked at.
+//! Paths are relative to the root of the worktree, with `/` as separator, and name a file, a
+//! symbolic link or a submodule, not another directory or a pattern. As in git, names such as
+//! `.git` or `..` are refused, as are those that HFS+ or NTFS treat as `.git`, depending on
+//! `core.protectHFS` and `core.protectNTFS`. `index.maxPathLen` is not looked at.
 //!
 //! With `core.ignoreCase`, a path to add takes the case in which the index has it, or has its
-//! directories, as in git. It fails with [`Error::Unsupported`] where the index has several names
-//! that differ in case only, or would get a file and a directory whose names do.
+//! directories, as in git. On macOS with `core.precomposeUnicode`, names are composed, but where
+//! the index has one that is not, it is kept, whereas git adds a second entry for the same file. It
+//! fails with [`Error::Unsupported`] where the index has several names that differ in this way
+//! only, or would get a file and a directory whose names do.
 //!
 //! # Adding files
 //!
@@ -42,23 +46,67 @@
 //! error where git does something else than adding it:
 //!
 //! - nothing is at the path. Git stages the removal of a tracked path; use [`Prepare::remove()`].
-//! - the path is below a symbolic link or in another repository, or is a directory
+//! - the path is below a symbolic link or in another repository, or is a directory that is not a
+//!   repository
 //! - the entry to replace, or one that has to go since a file cannot be a directory too, is marked
 //!   assume-unchanged or skip-worktree, whether the file was changed or not. Git leaves a file
 //!   alone that is marked assume-unchanged, without a message, and drops entries that have to go
 //!   whatever their marks.
 //!
+//! A submodule gets the commit of its `HEAD`. A repository that the index does not have as a
+//! submodule is refused unless [`Prepare::add_repositories()`] is set.
+//!
 //! The content is converted as git converts it: with the attributes of the worktree's
-//! `.gitattributes`, or else the index's, for `text`, `eol`, `crlf`, `ident`, `core.autocrlf` and
-//! `core.eol`. With `core.safecrlf=true`, a file whose line endings would not survive is an error;
-//! the warning of the default, `core.safecrlf=warn`, is not given.
+//! `.gitattributes`, or else the index's at that point of the update, for `text`, `eol`, `crlf`,
+//! `ident`, `core.autocrlf` and `core.eol`. With `core.safecrlf=true`, a file whose line endings
+//! would not survive is an error; the warning of the default, `core.safecrlf=warn`, is not given.
 //!
 //! A file to which a filter driver applies fails with [`Error::Unsupported`] unless
 //! [`Prepare::run_filters()`] allows to run it. What that means is described in
 //! [`checkout`](crate::checkout#filter-drivers); here, the `clean` command or process is run.
 //!
 //! Off Unix, symbolic links and files that the index has as executable are not supported, except
-//! where `core.symlinks` and `core.fileMode` are false.
+//! where they were not changed, or `core.symlinks` and `core.fileMode` are false.
+//!
+//! # Patterns
+//!
+//! [`Prepare::add_all()`] and [`Prepare::update_tracked()`] take the patterns of git
+//! (`gitglossary(7)`, "pathspec"), relative to the root of the worktree: a file, a directory with
+//! all that is in it, or a name with wildcards, where `*` matches `/` too. The magic `top`,
+//! `literal`, `glob`, `icase` and `exclude` is supported, `attr` is not. A pattern that excludes,
+//! such as `:!target`, applies to what the other patterns of the same call select. No pattern, or
+//! only ones that exclude, select everything. For a path that is not meant as a pattern, use
+//! [`Prepare::add()`] or `:(literal)`. The environment variables with which git reads patterns in
+//! another way (`GIT_LITERAL_PATHSPECS` and others) are not looked at.
+//!
+//! An entry is removed only if looking for its file shows that it is not there. What cannot be read
+//! is an error: a file, a directory, or a file with rules for ignored files. Git goes on with a
+//! warning, except for the content of a file. On Windows, an entry with a name that Windows does
+//! not allow is such an error too. An entry that is not in the worktree is removed, also one that
+//! [`Prepare::add_entry()`] added before in the same update. Entries marked assume-unchanged or
+//! skip-worktree are left alone. For files whose metadata does not show that they are unchanged,
+//! such as after a clone, a filter driver that applies has to run.
+//!
+//! Ignored files are left alone. Naming one is an error ([`Error::Ignored`]), where git adds the
+//! other files and then fails. Excluding one is not naming it, and tracked files are not ignored.
+//! See [`Prepare::add_ignored()`].
+//!
+//! These also differ from git:
+//!
+//! - A pattern has to match a file to add or an entry, and one that names a directory, something
+//!   that was looked at ([`Error::Unmatched`]). Git accepts whatever exists, such as a file in a
+//!   nested repository, without adding it.
+//! - With `core.ignoreCase`, patterns that exclude ignore case, and other patterns fail if the
+//!   index has their name in another case only. Git takes new files for them and leaves out
+//!   changes. Files that the filesystem does not take for the same are refused.
+//! - A pattern that excludes may lead through a symbolic link or into a submodule. Others fail with
+//!   [`Error::Beyond`].
+//! - Entries of `.gitattributes` files that are gone are removed first, so all files are converted
+//!   with the attributes that remain.
+//! - A submodule is refused if its repository cannot be read. A file that became a repository
+//!   without commits is refused.
+//! - On Windows, tracked files below a directory that became a symbolic link or a junction are
+//!   refused, and so are links to directories that patterns select.
 //!
 //! # Removing entries
 //!
@@ -91,13 +139,18 @@
 //!   they apply to a file that is converted.
 //! - a sparse index
 //! - a `post-index-change` hook, unless [`Prepare::skip_hooks()`] is set
+//! - patterns that go by attributes (`:(attr:...)`)
+//! - a relative path in `core.excludesFile`, for [`Prepare::add_all()`]
 //! - with `core.symlinks=false`, a file that stands for a symbolic link and that attributes would
 //!   convert
 
 mod entries;
 mod error;
 mod names;
+mod pattern;
 mod update;
+mod walk;
+mod worktree;
 mod write_tree;
 
 use std::sync::atomic::AtomicBool;
@@ -116,6 +169,8 @@ pub fn update(repo: &gix::Repository) -> Prepare<'_> {
         run_filters: false,
         skip_hooks: false,
         discard_staged: false,
+        add_ignored: false,
+        add_repositories: false,
     }
 }
 
@@ -152,6 +207,8 @@ pub struct Prepare<'repo> {
     run_filters: bool,
     skip_hooks: bool,
     discard_staged: bool,
+    add_ignored: bool,
+    add_repositories: bool,
 }
 
 enum Operation {
@@ -162,6 +219,8 @@ enum Operation {
         id: gix::ObjectId,
     },
     Remove(BString),
+    AddAll(Vec<BString>),
+    UpdateTracked(Vec<BString>),
 }
 
 /// What an update did.
@@ -209,6 +268,44 @@ impl Prepare<'_> {
     /// written as the index has it, also with `core.ignoreCase`.
     pub fn remove(mut self, path: impl Into<BString>) -> Self {
         self.operations.push(Operation::Remove(path.into()));
+        self
+    }
+
+    /// Make the index have what the worktree has at the paths that `patterns` select: files that
+    /// were changed or are new, and entries whose files are gone (`git add --all`). Without
+    /// patterns, this is all of the worktree. See [the patterns](self#patterns).
+    pub fn add_all<P: Into<BString>>(mut self, patterns: impl IntoIterator<Item = P>) -> Self {
+        let patterns = patterns.into_iter().map(Into::into).collect();
+        self.operations.push(Operation::AddAll(patterns));
+        self
+    }
+
+    /// Like [`Prepare::add_all()`], but only for paths that the index has (`git add --update`).
+    pub fn update_tracked<P: Into<BString>>(
+        mut self,
+        patterns: impl IntoIterator<Item = P>,
+    ) -> Self {
+        let patterns = patterns.into_iter().map(Into::into).collect();
+        self.operations.push(Operation::UpdateTracked(patterns));
+        self
+    }
+
+    /// Let [`Prepare::add_all()`] add ignored files too (`git add --force`), instead of leaving
+    /// them alone or, if a pattern names them, failing with [`Error::Ignored`]. The same goes for
+    /// submodules whose `submodule.<name>.ignore` is `all`, which are left alone unless a pattern
+    /// names them.
+    pub fn add_ignored(mut self, add: bool) -> Self {
+        self.add_ignored = add;
+        self
+    }
+
+    /// Let repositories in the worktree that the index does not have as submodules be added as
+    /// such, with the commit of their `HEAD`, instead of failing with [`Error::Unsupported`].
+    ///
+    /// Git adds them with a warning, since whoever clones the repository does not learn where
+    /// their commits are to be found.
+    pub fn add_repositories(mut self, add: bool) -> Self {
+        self.add_repositories = add;
         self
     }
 

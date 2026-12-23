@@ -42,6 +42,22 @@ pub enum Error {
     },
     /// The index has no entry at the path to remove.
     NotInIndex(BString),
+    /// The pattern is not valid: it is empty, leads out of the worktree, or has magic that git does
+    /// not know.
+    #[non_exhaustive]
+    InvalidPattern {
+        /// The pattern as given.
+        pattern: BString,
+        /// What is wrong with it.
+        source: BoxError,
+    },
+    /// The pattern matches neither a file to add nor an entry, or it names something in another
+    /// case than the index has it in, with `core.ignoreCase`.
+    Unmatched(BString),
+    /// Patterns name these paths, which are ignored: files and directories, or submodules that
+    /// have moved and whose `submodule.<name>.ignore` is `all`. See
+    /// [`Prepare::add_ignored()`](super::Prepare::add_ignored).
+    Ignored(Vec<BString>),
     /// Removing the entry would lose what is staged: it is neither in `HEAD` nor in the worktree.
     /// See [`Prepare::discard_staged()`](super::Prepare::discard_staged).
     StagedChanges(BString),
@@ -86,6 +102,8 @@ pub enum Error {
     Head(BoxError),
     /// Reading or writing the index failed.
     Index(BoxError),
+    /// Reading the rules for ignored files failed.
+    Ignore(BoxError),
     /// Reading or writing an object failed.
     Objects(BoxError),
     /// Reading attributes or converting a file failed. This is also the error for a file whose
@@ -126,6 +144,18 @@ impl fmt::Display for Error {
                  directory, or another repository"
             ),
             Error::NotInIndex(path) => write!(f, "'{path}' is not in the index"),
+            Error::InvalidPattern { pattern, .. } => {
+                write!(f, "'{pattern}' is not a valid pattern")
+            }
+            Error::Unmatched(pattern) => write!(f, "the pattern '{pattern}' matches nothing"),
+            Error::Ignored(paths) => {
+                f.write_str("ignored paths are named:")?;
+                for (index, path) in paths.iter().enumerate() {
+                    let comma = if index == 0 { "" } else { "," };
+                    write!(f, "{comma} '{path}'")?;
+                }
+                Ok(())
+            }
             Error::StagedChanges(path) => write!(
                 f,
                 "'{path}' has staged content that is neither in HEAD nor in the worktree"
@@ -145,6 +175,7 @@ impl fmt::Display for Error {
             Error::Lock(_) => f.write_str("could not lock the index"),
             Error::Head(_) => f.write_str("could not read HEAD"),
             Error::Index(_) => f.write_str("could not read or write the index"),
+            Error::Ignore(_) => f.write_str("could not read the rules for ignored files"),
             Error::Objects(_) => f.write_str("could not read or write an object"),
             Error::Convert(_) => f.write_str("could not convert a file as git stores it"),
             Error::Worktree {
@@ -159,9 +190,11 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::InvalidPath { source: err, .. }
+            | Error::InvalidPattern { source: err, .. }
             | Error::Lock(err)
             | Error::Head(err)
             | Error::Index(err)
+            | Error::Ignore(err)
             | Error::Objects(err)
             | Error::Convert(err) => Some(err.as_ref()),
             Error::Worktree { source, .. } => Some(source),
