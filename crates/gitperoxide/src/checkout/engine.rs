@@ -120,8 +120,8 @@ pub(crate) fn update(
     let key = |path: &BStr| fs_key(path, fs.ignore_case, fs.precompose_unicode);
     check_same_names(entry_paths(&target), "the target tree", key)?;
     check_file_directory_changes([&target, &index, head])?;
-    check_attribute_files(repo, workdir, [&target, &index])?;
-    check_attribute_links(workdir, [&target, &index, head])?;
+    check_attribute_files(repo, workdir, &[&target, &index])?;
+    check_attribute_links(workdir, &[&target, &index, head])?;
 
     // gix-status never runs filter drivers; they run only to write files, where allowed.
     let drivers = convert::defined_drivers(&repo.config_snapshot());
@@ -316,7 +316,12 @@ pub(crate) fn update(
         });
     }
 
-    write_index(repo, lock, plan.result, &written)?;
+    for (entry, path) in plan.result.entries_mut_with_paths() {
+        if let Some(stat) = written.get(path) {
+            entry.stat = *stat;
+        }
+    }
+    write_index(repo, lock, plan.result, None)?;
     Ok(outcome)
 }
 
@@ -1280,7 +1285,7 @@ pub(crate) fn check_before(
 /// Refuse repository configuration that the checkout does not handle: a repository that gix
 /// does not fully trust, conversion settings and system or global attribute files that git reads
 /// in another way than gix, and states of the repository that are not supported.
-fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
+pub(crate) fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
     convert::check_trust(repo)?;
     let config = repo.config_snapshot();
     convert::check_conversion_settings(&config)?;
@@ -1472,10 +1477,10 @@ fn is_plain_link_name(path: &BStr) -> bool {
 /// files in the worktree, in the root and in each parent directory of a path of `states`, whether
 /// the index has a `.gitattributes` there or not. They decide how the files to write are
 /// converted, and whether files are changed.
-fn check_attribute_files(
+pub(crate) fn check_attribute_files(
     repo: &gix::Repository,
     workdir: &Path,
-    states: [&gix::index::State; 2],
+    states: &[&gix::index::State],
 ) -> Result<(), Error> {
     let mut blobs: BTreeMap<&BStr, BTreeSet<gix::ObjectId>> = BTreeMap::new();
     let mut dirs: BTreeSet<&BStr> = BTreeSet::new();
@@ -1533,7 +1538,7 @@ fn check_attribute_files(
 }
 
 /// The path of the `.gitattributes` in the directory `dir` (the root if empty).
-fn attributes_path(dir: &BStr) -> BString {
+pub(crate) fn attributes_path(dir: &BStr) -> BString {
     if dir.is_empty() {
         BString::from(".gitattributes")
     } else {
@@ -1546,7 +1551,10 @@ fn attributes_path(dir: &BStr) -> BString {
 /// Refuse a `.gitattributes` in the worktree that is a symbolic link, in the root or in a parent
 /// directory of a path of `states`. gix reads attributes through it, git does not, so the two
 /// would differ on whether a file is converted or changed.
-fn check_attribute_links(workdir: &Path, states: [&gix::index::State; 3]) -> Result<(), Error> {
+pub(crate) fn check_attribute_links(
+    workdir: &Path,
+    states: &[&gix::index::State],
+) -> Result<(), Error> {
     let mut dirs: BTreeSet<&BStr> = BTreeSet::new();
     dirs.insert("".into());
     for state in states {
@@ -1835,7 +1843,7 @@ fn check_lfs_config(
 }
 
 /// Read the driver `name` into `read`, unless it is there.
-fn read_driver(
+pub(crate) fn read_driver(
     repo: &gix::Repository,
     read: &mut HashMap<BString, Driver>,
     name: &BStr,
@@ -1876,7 +1884,7 @@ impl<'a> Launcher<'a> {
 
 /// The size `len` as the index records it, as git compares it: the lower 32 bits, and for a
 /// non-zero multiple of 4 GiB a value that is not zero, which would mark the entry racy.
-fn index_size(len: u64) -> u32 {
+pub(crate) fn index_size(len: u64) -> u32 {
     match len as u32 {
         0 if len != 0 => 0x8000_0000,
         size => size,
@@ -1999,13 +2007,17 @@ fn compare_cleaned<'a>(
             launch
                 .runner(repo, runner)?
                 .clean(&read_drivers[&name], path, &file, &output)?;
-        let data = if cleaned {
+        let data = if matches!(cleaned, filter::Cleaned::Converted) {
             std::fs::read(&output).map_err(Error::Worktree)?
         } else {
             std::fs::read(&file).map_err(Error::Worktree)?
         };
         std::fs::remove_file(&output).ok();
-        if converter.convert_to_git(&data, path, &blob.data)? == *blob.data {
+        let converted = converter.convert_to_git(&data, path, &mut |buf| {
+            buf.extend_from_slice(&blob.data);
+            Ok(Some(()))
+        })?;
+        if converted == *blob.data {
             let stat = file_stat(workdir, path, ListedKind::File)?.expect("a file");
             unchanged.push((
                 path.to_owned(),
@@ -3007,20 +3019,15 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Write `result` as the new index into `lock`, with the metadata of the `written` files.
-fn write_index(
+/// Write `result` as the new index into `lock`, and give it the modification time `modified`, if
+/// there is one.
+pub(crate) fn write_index(
     repo: &gix::Repository,
     lock: gix::lock::File,
-    mut result: gix::index::State,
-    written: &HashMap<BString, Stat>,
+    result: gix::index::State,
+    modified: Option<std::time::SystemTime>,
 ) -> Result<(), Error> {
     use std::io::Write;
-
-    for (entry, path) in result.entries_mut_with_paths() {
-        if let Some(stat) = written.get(path) {
-            entry.stat = *stat;
-        }
-    }
 
     let config = repo.config_snapshot();
     let skip_hash = config
@@ -3038,9 +3045,13 @@ fn write_index(
     )
     .map_err(Error::boxed(Error::Index))?;
     out.flush().map_err(Error::boxed(Error::Index))?;
-    let lock = out
+    let mut lock = out
         .into_inner()
         .map_err(|err| Error::Index(err.into_error().into()))?;
+    if let Some(modified) = modified {
+        lock.with_mut(|file| file.set_modified(modified))
+            .map_err(Error::boxed(Error::Index))?;
+    }
     lock.commit()
         .map_err(|err| Error::Index(err.error.into()))?;
     Ok(())
@@ -3094,14 +3105,14 @@ fn listed_kind(metadata: &std::fs::Metadata) -> ListedKind {
 }
 
 #[cfg(windows)]
-fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 #[cfg(not(windows))]
-fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 
@@ -3482,7 +3493,7 @@ fn absolute(workdir: &Path, path: &BStr) -> Result<PathBuf, PathError> {
     })
 }
 
-fn worktree_path(workdir: &Path, path: &BStr) -> Result<PathBuf, Error> {
+pub(crate) fn worktree_path(workdir: &Path, path: &BStr) -> Result<PathBuf, Error> {
     let relative =
         gix::path::from_bstr(path).map_err(|err| Error::Worktree(std::io::Error::other(err)))?;
     Ok(workdir.join(relative))
@@ -3541,7 +3552,7 @@ fn too_long_without_long_paths(path: &str) -> bool {
 }
 
 /// Whether `err` means that nothing exists at the path, including because a parent is a file.
-fn is_absent(err: &std::io::Error) -> bool {
+pub(crate) fn is_absent(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory

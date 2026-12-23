@@ -464,11 +464,11 @@
 //! fails it at once, before any file is written; git stops there too, after writing the files
 //! that come before it.
 
-mod convert;
+pub(crate) mod convert;
 mod decision;
-mod engine;
+pub(crate) mod engine;
 mod error;
-mod filter;
+pub(crate) mod filter;
 mod switch;
 
 use std::path::Path;
@@ -737,21 +737,7 @@ fn run_engine(
     progress: &mut dyn gix::DynNestedProgress,
     should_interrupt: &AtomicBool,
 ) -> Result<Outcome, Error> {
-    let lock = gix::lock::File::acquire_to_update_resource(
-        repo.index_path(),
-        gix::lock::acquire::Fail::Immediately,
-        None,
-        // `core.sharedRepository` other than the default is refused before anything is
-        // written, so the lock gets the permissions of the default policy.
-        Default::default(),
-    )
-    .map_err(|err| {
-        if err.is_retryable() {
-            Error::Locked
-        } else {
-            Error::Lock(err.into())
-        }
-    })?;
+    let lock = lock_index(repo)?;
 
     // With the lock held, read the index and HEAD again: they may have changed since `repo`
     // was opened, and nobody else can change the index until it is written.
@@ -837,8 +823,27 @@ fn peel_to_tree(repo: &gix::Repository, id: gix::ObjectId) -> Result<gix::Object
     }
 }
 
+/// Lock the index until the lock is committed or dropped.
+pub(crate) fn lock_index(repo: &gix::Repository) -> Result<gix::lock::File, Error> {
+    gix::lock::File::acquire_to_update_resource(
+        repo.index_path(),
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        // `core.sharedRepository` other than the default is refused before anything is
+        // written, so the lock gets the permissions of the default policy.
+        Default::default(),
+    )
+    .map_err(|err| {
+        if err.is_retryable() {
+            Error::Locked
+        } else {
+            Error::Lock(err.into())
+        }
+    })
+}
+
 /// Read the index from disk, or start from an empty one if there is no index file.
-fn read_index(repo: &gix::Repository) -> Result<gix::index::State, Error> {
+pub(crate) fn read_index(repo: &gix::Repository) -> Result<gix::index::State, Error> {
     match std::fs::symlink_metadata(repo.index_path()) {
         Ok(_) => Ok(repo
             .open_index()
@@ -852,7 +857,7 @@ fn read_index(repo: &gix::Repository) -> Result<gix::index::State, Error> {
 }
 
 /// The tree of `HEAD`, or the empty tree if `HEAD` is unborn.
-fn head_tree(repo: &gix::Repository) -> Result<gix::ObjectId, Error> {
+pub(crate) fn head_tree(repo: &gix::Repository) -> Result<gix::ObjectId, Error> {
     let mut head = repo.head().map_err(Error::boxed(Error::Head))?;
     if head.is_unborn() {
         return Ok(gix::ObjectId::empty_tree(repo.object_hash()));

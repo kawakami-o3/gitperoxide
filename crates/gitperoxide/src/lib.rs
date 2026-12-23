@@ -5,6 +5,7 @@
 //! - [`clone`]: cloning over HTTP(S), as one operation
 //! - [`checkout`]: checkout into an existing worktree (including switch / detach)
 //! - [`pull`]: fast-forward-only pull
+//! - [`index`]: updating the index path by path, and writing its tree
 
 #![forbid(unsafe_code)]
 
@@ -32,6 +33,7 @@ mod connection;
 pub mod fetch;
 mod git_config;
 mod hooks;
+pub mod index;
 pub mod pull;
 pub mod push;
 mod redact;
