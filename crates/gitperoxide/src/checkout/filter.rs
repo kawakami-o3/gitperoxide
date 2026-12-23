@@ -55,7 +55,7 @@ const INHERITED_VARIABLES: &[&str] = &[
 
 /// A filter driver as the configuration defines it.
 #[derive(Debug, Clone)]
-pub(super) struct Driver {
+pub(crate) struct Driver {
     /// The name the `filter` attribute gives.
     pub name: BString,
     commands: Commands,
@@ -79,7 +79,7 @@ enum Commands {
 
 /// What a driver converts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Operation {
+pub(crate) enum Operation {
     /// From the index to the worktree.
     Smudge,
     /// From the worktree to the index.
@@ -108,7 +108,7 @@ impl Driver {
     /// Settings that git fails on, or that gitperoxide reads in another way than git, are refused
     /// with [`Error::Unsupported`]: `process`, `smudge` or `clean` without a value, and a
     /// `required` that is neither a boolean word nor a decimal number.
-    pub(super) fn read(config: &gix::config::Snapshot<'_>, name: &BStr) -> Result<Driver, Error> {
+    pub(crate) fn read(config: &gix::config::Snapshot<'_>, name: &BStr) -> Result<Driver, Error> {
         const KEYS: [&str; 4] = ["process", "smudge", "clean", "required"];
         let mut values: [Option<Option<BString>>; 4] = Default::default();
         let sections = config
@@ -228,7 +228,7 @@ fn quote(value: &BStr, out: &mut BString) {
 
 /// How drivers are started: in the root of the worktree, with the variables that describe the
 /// repository, as git starts them.
-pub(super) struct Launch {
+pub(crate) struct Launch {
     context: gix::command::Context,
     workdir: PathBuf,
     removed: Vec<&'static str>,
@@ -236,7 +236,7 @@ pub(super) struct Launch {
 }
 
 impl Launch {
-    pub(super) fn new(repo: &gix::Repository) -> Result<Launch, Error> {
+    pub(crate) fn new(repo: &gix::Repository) -> Result<Launch, Error> {
         let context = repo
             .command_context()
             .map_err(Error::boxed(Error::Attributes))?;
@@ -353,7 +353,7 @@ fn receive<T>(events: &Receiver<T>, should_interrupt: &AtomicBool) -> Result<Opt
 
 /// What a driver gets as its input.
 #[derive(Clone)]
-pub(super) enum Input {
+pub(crate) enum Input {
     /// The bytes, such as a blob converted for the worktree.
     Bytes(Arc<[u8]>),
     /// The content of a file, such as one of the worktree.
@@ -401,7 +401,7 @@ struct Round<'a, 'job> {
 
 /// What became of the conversion of one file.
 #[derive(Debug)]
-pub(super) enum Converted {
+pub(crate) enum Converted {
     /// The driver converted it.
     Done,
     /// No command of the driver applies, or the process does not offer the operation.
@@ -411,7 +411,7 @@ pub(super) enum Converted {
 }
 
 /// A file to convert for the worktree.
-pub(super) struct Job<'a> {
+pub(crate) struct Job<'a> {
     pub path: &'a BStr,
     pub blob: gix::ObjectId,
     pub driver: &'a Driver,
@@ -421,11 +421,11 @@ pub(super) struct Job<'a> {
 
 /// Loads the input of the job with the given index: the blob with `ident` and end-of-line
 /// conversion applied, which the driver gets. Inputs are loaded one at a time, not kept.
-pub(super) type LoadInput<'a> = dyn FnMut(usize) -> Result<Arc<[u8]>, Error> + 'a;
+pub(crate) type LoadInput<'a> = dyn FnMut(usize) -> Result<Arc<[u8]>, Error> + 'a;
 
 /// What [`Runner::smudge_all()`] made of a job.
 #[derive(Debug)]
-pub(super) enum Smudged {
+pub(crate) enum Smudged {
     /// The output has what the driver wrote.
     Converted,
     /// The output has the input. The failure is reported to the caller where it was one.
@@ -439,8 +439,18 @@ pub(crate) struct Metadata {
     pub treeish: Option<gix::ObjectId>,
 }
 
+/// What [`Runner::clean`] did with a file.
+pub(crate) enum Cleaned {
+    /// The driver converted it.
+    Converted,
+    /// The driver has no command for it.
+    NotRun,
+    /// The driver, which is not required, failed.
+    Failed(FilterError),
+}
+
 /// Runs the drivers of one checkout.
-pub(super) struct Runner<'a> {
+pub(crate) struct Runner<'a> {
     launch: Launch,
     metadata: Metadata,
     processes: HashMap<BString, Process>,
@@ -453,7 +463,7 @@ pub(super) struct Runner<'a> {
 }
 
 impl<'a> Runner<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         launch: Launch,
         metadata: Metadata,
         should_interrupt: &'a AtomicBool,
@@ -470,15 +480,15 @@ impl<'a> Runner<'a> {
 
     /// Run the clean side of `driver` on the worktree file `file` at `path`, into `output`, as
     /// git runs it to compare a file with its blob: a `process` gets only the path, without
-    /// `ref`, `treeish` or `blob`. Return whether it converted; a driver that is not required and
-    /// failed, or has no command for it, did not. A required one fails with [`Error::Filter`].
-    pub(super) fn clean(
+    /// `ref`, `treeish` or `blob`. A required driver that did not convert fails with
+    /// [`Error::Filter`].
+    pub(crate) fn clean(
         &mut self,
         driver: &Driver,
         path: &BStr,
         file: &Path,
         output: &Path,
-    ) -> Result<bool, Error> {
+    ) -> Result<Cleaned, Error> {
         let input = || Input::File(file.to_owned());
         let converted = match driver.command(Operation::Clean) {
             None => Converted::NotRun,
@@ -502,10 +512,10 @@ impl<'a> Runner<'a> {
                 }
             }
         };
-        let failure = match converted {
-            Converted::Done => return Ok(true),
-            Converted::NotRun => FilterError::NotRun,
-            Converted::Failed(failure) => failure,
+        let (failure, unconverted) = match converted {
+            Converted::Done => return Ok(Cleaned::Converted),
+            Converted::NotRun => (FilterError::NotRun, true),
+            Converted::Failed(failure) => (failure, false),
         };
         if driver.required {
             return Err(Error::Filter {
@@ -514,14 +524,18 @@ impl<'a> Runner<'a> {
                 source: failure,
             });
         }
-        Ok(false)
+        Ok(if unconverted {
+            Cleaned::NotRun
+        } else {
+            Cleaned::Failed(failure)
+        })
     }
 
     /// Convert each job's input for the worktree into its output, in order, with delayed output
     /// fetched at the end. A failure of a required driver stops with [`Error::Filter`] at once.
     /// Otherwise each job gets a result, and the output of a job that was not converted holds the
     /// input. `progress` counts the files.
-    pub(super) fn smudge_all(
+    pub(crate) fn smudge_all(
         &mut self,
         jobs: &[Job<'_>],
         load: &mut LoadInput<'_>,
@@ -905,7 +919,7 @@ impl<'a> Runner<'a> {
 
     /// Close the input and output of every process and wait for it to exit, as git does at the
     /// end of a checkout. The exit status is not looked at.
-    pub(super) fn finish(mut self) -> Result<(), Error> {
+    pub(crate) fn finish(mut self) -> Result<(), Error> {
         for (_, mut process) in self.processes.drain() {
             // The thread closes the input and the output once the requests end.
             process.requests = None;
@@ -1263,12 +1277,12 @@ fn read_exact(input: &mut impl Read, buf: &mut [u8]) -> Result<(), Stop> {
 
 /// A directory in the git directory for the output of drivers, removed with everything in it when
 /// dropped. git never looks at its name.
-pub(super) struct Temporary {
+pub(crate) struct Temporary {
     dir: PathBuf,
 }
 
 impl Temporary {
-    pub(super) fn create(git_dir: &Path) -> Result<Temporary, Error> {
+    pub(crate) fn create(git_dir: &Path) -> Result<Temporary, Error> {
         let base = format!(
             "gitperoxide-filter-{}-{}",
             std::process::id(),
@@ -1290,7 +1304,7 @@ impl Temporary {
     }
 
     /// The path of the `index`th file.
-    pub(super) fn file(&self, index: usize) -> PathBuf {
+    pub(crate) fn file(&self, index: usize) -> PathBuf {
         self.dir.join(index.to_string())
     }
 }

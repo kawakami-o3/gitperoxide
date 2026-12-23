@@ -46,7 +46,7 @@ const OTHER_SYSTEM_ATTRIBUTE_FILES: &[&str] = &[
 /// configuration, leaving out settings such as `filter.<driver>.*`, `core.attributesFile` and
 /// `core.safecrlf`. The trust is the one gix gave the repository when it was opened, so a
 /// repository opened with full trust is accepted whatever its owner.
-pub(super) fn check_trust(repo: &gix::Repository) -> Result<(), Error> {
+pub(crate) fn check_trust(repo: &gix::Repository) -> Result<(), Error> {
     if repo.git_dir_trust() != gix::sec::Trust::Full {
         return Err(Error::Unsupported(
             "a repository that gix does not fully trust, such as one owned by another user that \
@@ -62,7 +62,7 @@ pub(super) fn check_trust(repo: &gix::Repository) -> Result<(), Error> {
 /// (git takes the first two as true, gix as false or as another value), and a value that gix's
 /// strict reading does not accept, such as `bogus` (on which git fails), `INPUT` (input to git)
 /// or `CRLF`.
-pub(super) fn check_conversion_settings(config: &gix::config::Snapshot<'_>) -> Result<(), Error> {
+pub(crate) fn check_conversion_settings(config: &gix::config::Snapshot<'_>) -> Result<(), Error> {
     use gix::config::tree::Core;
 
     let sections = config
@@ -100,7 +100,7 @@ pub(super) fn check_conversion_settings(config: &gix::config::Snapshot<'_>) -> R
 
 /// Refuse `GIT_ATTR_SOURCE` in the environment, whose value is `variable`: with it, git reads the
 /// attributes from a tree instead of the index and the worktree, which gix does not.
-pub(super) fn check_attribute_source_variable(
+pub(crate) fn check_attribute_source_variable(
     variable: Option<&std::ffi::OsStr>,
 ) -> Result<(), Error> {
     match variable {
@@ -115,7 +115,7 @@ pub(super) fn check_attribute_source_variable(
 
 /// Refuse `attr.tree` in any section of the configuration, whatever its trust: with it, git
 /// reads the attributes from that tree instead of the index and the worktree, which gix does not.
-pub(super) fn check_attribute_tree(config: &gix::config::Snapshot<'_>) -> Result<(), Error> {
+pub(crate) fn check_attribute_tree(config: &gix::config::Snapshot<'_>) -> Result<(), Error> {
     let set = config
         .plumbing()
         .sections_by_name("attr")
@@ -133,7 +133,7 @@ pub(super) fn check_attribute_tree(config: &gix::config::Snapshot<'_>) -> Result
 
 /// The names of the filter drivers that the configuration defines: those with a
 /// `filter.<name>.*` section, in any part of the configuration, whatever its trust.
-pub(super) fn defined_drivers(config: &gix::config::Snapshot<'_>) -> HashSet<BString> {
+pub(crate) fn defined_drivers(config: &gix::config::Snapshot<'_>) -> HashSet<BString> {
     config
         .plumbing()
         .sections_by_name("filter")
@@ -144,7 +144,7 @@ pub(super) fn defined_drivers(config: &gix::config::Snapshot<'_>) -> HashSet<BSt
 }
 
 /// Why git may read an attribute file or blob of `size` bytes in another way than gix, if it may.
-pub(super) fn size_problem(size: u64) -> Option<&'static str> {
+pub(crate) fn size_problem(size: u64) -> Option<&'static str> {
     (size >= MAX_ATTRIBUTE_FILE_SIZE).then_some("is 100 MiB or larger, which git ignores")
 }
 
@@ -152,7 +152,7 @@ pub(super) fn size_problem(size: u64) -> Option<&'static str> {
 /// of 2048 bytes or more (counting a carriage return before the newline), which git ignores; a
 /// NUL byte, at which git stops reading a blob; or a UTF-8 byte order mark at the start, which
 /// git removes from files but not from blobs.
-pub(super) fn content_problem(data: &[u8]) -> Option<&'static str> {
+pub(crate) fn content_problem(data: &[u8]) -> Option<&'static str> {
     if let Some(problem) = size_problem(data.len() as u64) {
         return Some(problem);
     }
@@ -177,7 +177,7 @@ pub(super) fn content_problem(data: &[u8]) -> Option<&'static str> {
 /// (`diff=astextplain`, `-diff`): set (`diff`) or unspecified (`!diff`), they may stand for a
 /// macro of that name that the repository's `.gitattributes` defines, which git applies to the
 /// lines of these files too.
-pub(super) fn global_attribute_problem(data: &[u8]) -> Option<String> {
+pub(crate) fn global_attribute_problem(data: &[u8]) -> Option<String> {
     use gix::attrs::StateRef;
     use gix::attrs::parse::Kind;
 
@@ -221,7 +221,7 @@ pub(super) fn global_attribute_problem(data: &[u8]) -> Option<String> {
 /// with the prefixes `/`, `/usr/local` and `/opt/homebrew`, whatever `GIT_ATTR_NOSYSTEM` says.
 /// Files that do not exist are skipped. Finding git's own prefix would mean running git, so a
 /// system file of git installed elsewhere is not found.
-pub(super) fn check_global_attribute_files(repo: &gix::Repository) -> Result<(), Error> {
+pub(crate) fn check_global_attribute_files(repo: &gix::Repository) -> Result<(), Error> {
     let mut paths: Vec<PathBuf> = repo
         .attribute_global_paths()
         .map_err(Error::boxed(Error::Attributes))?;
@@ -292,7 +292,7 @@ fn global_attribute_file_problem(path: &Path) -> Result<Option<String>, Error> {
 /// metadata only and runs nothing; without the drivers, nothing is run, and such a file is
 /// compared without its driver. gix-status also fails on a file whose line endings do not
 /// survive a round trip with `core.safecrlf=true`, which git only checks when it writes objects.
-pub(super) fn without_drivers(repo: &gix::Repository) -> Result<gix::Repository, Error> {
+pub(crate) fn without_drivers(repo: &gix::Repository) -> Result<gix::Repository, Error> {
     let mut repo = repo.clone();
     {
         let mut config = repo.config_snapshot_mut();
@@ -319,7 +319,7 @@ pub(super) fn without_drivers(repo: &gix::Repository) -> Result<gix::Repository,
 }
 
 /// The conversion attributes of a path that gitperoxide does not convert as git does.
-pub(super) enum Refusal {
+pub(crate) enum Refusal {
     /// A `filter` attribute naming a driver that the configuration defines.
     Driver(BString),
     /// A `working-tree-encoding` attribute, in any state but unspecified.
@@ -332,7 +332,7 @@ pub(super) enum Refusal {
 }
 
 impl Refusal {
-    pub(super) fn describe(&self, path: &BStr) -> String {
+    pub(crate) fn describe(&self, path: &BStr) -> String {
         match self {
             Refusal::Driver(name) => {
                 format!("'{path}', to which the filter driver '{name}' applies")
@@ -351,7 +351,7 @@ impl Refusal {
 }
 
 /// The filter pipeline of gix without drivers, with the attributes of an index.
-pub(super) struct Converter<'repo> {
+pub(crate) struct Converter<'repo> {
     repo: &'repo gix::Repository,
     pipeline: gix::filter::plumbing::Pipeline,
     stack: gix::worktree::Stack,
@@ -361,7 +361,7 @@ pub(super) struct Converter<'repo> {
 impl<'repo> Converter<'repo> {
     /// Convert with the settings of `repo`, which should have no filter drivers
     /// ([`without_drivers`]), and with the attributes of `index` read from `source`.
-    pub(super) fn new(
+    pub(crate) fn new(
         repo: &'repo gix::Repository,
         index: &gix::index::State,
         source: gix::worktree::stack::state::attributes::Source,
@@ -389,7 +389,7 @@ impl<'repo> Converter<'repo> {
     /// Why the blob at `path` cannot be converted as git converts it, if it cannot. `drivers` are
     /// the names of the filter drivers that the configuration defines. `has_id` tells whether the
     /// blob has `$Id:` in it; it is called only where `ident` applies.
-    pub(super) fn refusal(
+    pub(crate) fn refusal(
         &mut self,
         path: &BStr,
         drivers: &HashSet<BString>,
@@ -402,7 +402,7 @@ impl<'repo> Converter<'repo> {
     /// Like [`Converter::refusal`], where filter drivers are run: return the refusal, or else
     /// the name of the driver that applies, if any. The other attributes are checked whatever
     /// the driver.
-    pub(super) fn refusal_and_driver(
+    pub(crate) fn refusal_and_driver(
         &mut self,
         path: &BStr,
         drivers: &HashSet<BString>,
@@ -466,7 +466,7 @@ impl<'repo> Converter<'repo> {
 
     /// Whether any of `filter`, `ident` and `working-tree-encoding` is set, unset or has a value
     /// for `path`.
-    pub(super) fn has_conversion_attributes(&mut self, path: &BStr) -> Result<bool, Error> {
+    pub(crate) fn has_conversion_attributes(&mut self, path: &BStr) -> Result<bool, Error> {
         self.selected.reset();
         self.stack
             .at_entry(path, None, &self.repo.objects)
@@ -479,13 +479,14 @@ impl<'repo> Converter<'repo> {
     }
 
     /// Convert `data`, the content of the worktree file at `path` once a filter driver cleaned
-    /// it, as git stores it. `index_blob` is the blob of the index entry, which `text=auto`
-    /// needs: a blob with CRLF in it keeps its line endings.
-    pub(super) fn convert_to_git(
+    /// it, as git stores it. `index_blob` reads the blob of the index entry into a buffer, if there
+    /// is one. It is called where `text=auto` needs it: a blob with CRLF in it keeps its line
+    /// endings.
+    pub(crate) fn convert_to_git(
         &mut self,
         data: &[u8],
         path: &BStr,
-        index_blob: &[u8],
+        index_blob: &mut dyn FnMut(&mut Vec<u8>) -> gix::Result<Option<()>>,
     ) -> Result<Vec<u8>, Error> {
         use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
         use std::io::Read as _;
@@ -505,8 +506,7 @@ impl<'repo> Converter<'repo> {
                 },
                 &mut |buf| {
                     buf.clear();
-                    buf.extend_from_slice(index_blob);
-                    Ok(Some(()))
+                    index_blob(buf)
                 },
             )
             .map_err(Error::boxed(Error::Attributes))?;
@@ -528,7 +528,7 @@ impl<'repo> Converter<'repo> {
 
     /// Convert the blob `data` of `path` for the worktree. `changed` tells whether the result
     /// differs from `data`.
-    pub(super) fn convert_to_worktree(
+    pub(crate) fn convert_to_worktree(
         &mut self,
         data: &[u8],
         path: &BStr,

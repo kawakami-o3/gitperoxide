@@ -550,12 +550,27 @@ files. git examines them before a checkout overwrites or removes them.
 gix-index 0.59 writes index versions 2 and 3 only, and cannot create the cache-tree (`TREE`)
 extension for a new index.
 
-- **Affects:** Checkout in a repository whose index is in version 4, or has extensions such as the
-  cache-tree, the untracked cache or a split index.
+- **Affects:** Checkouts and index updates in a repository whose index is in version 4, or has
+  extensions such as the cache-tree, the untracked cache or a split index.
 - **Handling:** gitperoxide writes the index in version 2 (or 3) without extensions. git reads it
-  and recreates the extensions when it needs them.
+  and recreates the extensions when it needs them, except for the one that records resolved
+  conflicts: after an index update resolved one, `git checkout -m` cannot bring it back.
 - **Category:** Accepted
 - **Scenarios:** none
+
+### Index files with the time of their lock
+
+gix 0.91 keeps the index that `Repository::index()` read until the index file has a newer
+modification time. An index update gives the file the time at which it was locked, so that a file
+changed during the update is compared by content.
+
+- **Affects:** Reading the index through gix after an index update, on a filesystem with coarse
+  timestamps or after an index with a time in the future.
+- **Handling:** Where the time of the lock is not newer than that of the previous index, the file
+  gets a time just after it, if that is within the same second. `index::read()` always reads the
+  file.
+- **Category:** Accepted
+- **Scenarios:** `an_index_from_the_future_does_not_hide_changes`
 
 ## Checkout: attributes and conversion
 
@@ -573,9 +588,9 @@ subdirectories; git gives it the highest (#3262).
 
 ### Expanded `$Id$`
 
-gix-filter 0.37 replaces only `$Id$` with the `ident` attribute when writing, and collapses only
-that form when comparing. git also replaces an expanded `$Id: <id> $` with the current id, and
-leaves `$Id: ` forms with a space inside.
+gix-filter 0.37 replaces only `$Id$` with the `ident` attribute when writing files. git also
+replaces an expanded `$Id: <id> $` with the current id, and leaves `$Id: ` forms with a space
+inside. Both collapse the same forms when storing files (`ids_are_collapsed`).
 
 - **Affects:** Checkout of files with the `ident` attribute whose blob has `$Id:` in it.
 - **Handling:** Checkout fails with `Error::Unsupported` before anything is changed.
