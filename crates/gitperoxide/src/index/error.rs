@@ -6,7 +6,8 @@ use crate::checkout::{self, FilterError};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// A failure to update the index or to write a tree. The index was not changed.
+/// A failure to update the index or to write a tree. The index was not changed, and no file was
+/// deleted.
 ///
 /// Blobs written before the failure may stay in the object database, where nothing refers to
 /// them.
@@ -31,11 +32,11 @@ pub enum Error {
     },
     /// Nothing is in the worktree at the path to add.
     NotFound(BString),
-    /// The path to add is not a path of this worktree: one of its parents is a symbolic link, is
-    /// not a directory, or is the directory of a submodule or of another repository.
+    /// The path is not one of this worktree: one of its parents is a symbolic link, is not a
+    /// directory, or is the directory of a submodule or of another repository.
     #[non_exhaustive]
     Beyond {
-        /// The path to add.
+        /// The path to add, or to delete.
         path: BString,
         /// The parent.
         parent: BString,
@@ -58,9 +59,16 @@ pub enum Error {
     /// have moved and whose `submodule.<name>.ignore` is `all`. See
     /// [`Prepare::add_ignored()`](super::Prepare::add_ignored).
     Ignored(Vec<BString>),
-    /// Removing the entry would lose what is staged: it is neither in `HEAD` nor in the worktree.
-    /// See [`Prepare::discard_staged()`](super::Prepare::discard_staged).
+    /// Removing the entry would lose what is staged, which `HEAD` does not have.
+    ///
+    /// For [`Prepare::remove()`](super::Prepare::remove), the worktree does not have it either; see
+    /// [`Prepare::discard_staged()`](super::Prepare::discard_staged). For
+    /// [`Prepare::remove_file()`](super::Prepare::remove_file), see
+    /// [`Prepare::discard_changes()`](super::Prepare::discard_changes).
     StagedChanges(BString),
+    /// The file to delete has changes that are not in the index, or for an unmerged path, is none
+    /// of its versions. See [`Prepare::discard_changes()`](super::Prepare::discard_changes).
+    LocalChanges(BString),
     /// The object given to [`Prepare::add_entry()`](super::Prepare::add_entry) is not in the
     /// repository, or is of another kind than the entry needs.
     #[non_exhaustive]
@@ -158,7 +166,11 @@ impl fmt::Display for Error {
             }
             Error::StagedChanges(path) => write!(
                 f,
-                "'{path}' has staged content that is neither in HEAD nor in the worktree"
+                "'{path}' has staged changes that HEAD does not have, which would be lost"
+            ),
+            Error::LocalChanges(path) => write!(
+                f,
+                "the file '{path}' has changes that the index does not have, which would be lost"
             ),
             Error::InvalidObject { path, id } => {
                 write!(f, "{id} cannot be the object of the entry '{path}'")

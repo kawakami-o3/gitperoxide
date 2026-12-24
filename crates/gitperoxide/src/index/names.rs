@@ -136,6 +136,21 @@ impl Folded {
         self.only(&self.files, name, |name| entries.contains(name))
     }
 
+    /// The path of an entry for the same file as the entry `path`, but for that one.
+    pub(super) fn other_file<'a>(
+        &'a self,
+        path: &'a BStr,
+        entries: &'a Entries,
+    ) -> Option<&'a BStr> {
+        self.others(&self.files, path, |name| entries.contains(name))
+            .next()
+    }
+
+    /// Whether the filesystem takes `one` and `other` for the same name.
+    pub(super) fn is_same(&self, one: &BStr, other: &BStr) -> bool {
+        self.key(one) == self.key(other)
+    }
+
     pub(super) fn insert(&mut self, path: &BStr, submodule: bool) {
         let add = |names: &mut HashMap<Vec<u8>, BTreeSet<BString>>, key, name: &BStr| {
             let names = names.entry(key).or_default();

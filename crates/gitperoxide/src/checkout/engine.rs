@@ -2773,7 +2773,7 @@ fn remove_gitlink(workdir: &Path, path: &BStr) -> std::io::Result<()> {
 /// `std::fs::remove_dir` removes a link to a directory, where `rmdir` on Unix fails on it. Git
 /// for Windows refuses a symbolic link there; it treats a junction as a directory and removes it
 /// when empty, so leaving a junction removes less than git.
-fn remove_empty_directory(workdir: &Path, path: &BStr) -> std::io::Result<()> {
+pub(crate) fn remove_empty_directory(workdir: &Path, path: &BStr) -> std::io::Result<()> {
     let invalid = |_| std::io::Error::other("path is not valid on this platform");
     for (name, is_parent) in path_and_parents(path) {
         let metadata =
@@ -2801,7 +2801,7 @@ fn remove_empty_directory(workdir: &Path, path: &BStr) -> std::io::Result<()> {
 /// a junction or another reparse point on Windows), nothing is removed and the path counts as
 /// absent (`NotADirectory`), as git leaves it without a warning. The file found through such a
 /// parent may be outside the worktree.
-fn remove_file(workdir: &Path, path: &BStr) -> std::io::Result<()> {
+pub(crate) fn remove_file(workdir: &Path, path: &BStr) -> std::io::Result<()> {
     let invalid = |_| std::io::Error::other("path is not valid on this platform");
     for (name, _) in path_and_parents(path).filter(|(_, is_dir)| *is_dir) {
         match std::fs::symlink_metadata(worktree_path(workdir, name).map_err(invalid)?) {
