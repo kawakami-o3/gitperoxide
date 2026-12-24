@@ -1,17 +1,20 @@
 name: CI
 
-# Runs only when started by hand (Actions, CI, Run workflow): Actions minutes are limited for
-# this repository, and scripts/check.sh runs the checks and the tests on the author's machine
-# (see CONTRIBUTING.md). The tests run here on one OS, for what needs that OS's runner: Windows,
-# which cannot be tested locally, or Linux on x86_64, where timing differs from a local Docker.
+# Runs the tests on Windows for pull requests, as they cannot run on the author's machine, where
+# scripts/check.sh runs everything else (see CONTRIBUTING.md). Started by hand (Actions, CI, Run
+# workflow), it runs them on Windows, or on Linux on x86_64, where timing differs from a local
+# Docker.
 on:
+  pull_request:
+    branches: [main]
+    paths-ignore: ["**.md", "LICENSE-*"]
   workflow_dispatch:
     inputs:
       os:
         description: OS to run the tests on
         type: choice
-        options: [linux, windows]
-        default: linux
+        options: [windows, linux]
+        default: windows
       test_args:
         description: >-
           Arguments for cargo test instead of --workspace, such as
@@ -21,6 +24,11 @@ on:
 
 permissions:
   contents: read
+
+# A push to a pull request replaces the run for its previous commit. Runs started by hand go on.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,7 +48,7 @@ jobs:
           TEST_ARGS: ${{ inputs.test_args }}
 
   test-windows:
-    if: github.event_name == 'workflow_dispatch' && inputs.os == 'windows'
+    if: github.event_name == 'pull_request' || inputs.os == 'windows'
     runs-on: windows-2025
     timeout-minutes: 240
     steps:
