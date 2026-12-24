@@ -2,8 +2,8 @@
 
 ## Checks before a pull request
 
-The tests run on the author's machine, not in CI: Actions minutes are limited for this
-repository. Before opening a pull request, and again after merging `main` into its branch, run
+CI runs the tests on Windows only. Everything else runs on the author's machine. Before opening a
+pull request, and again after merging `main` into its branch, run
 
 ```sh
 git fetch origin
@@ -33,17 +33,16 @@ the two test stages. A stage whose tools are missing is skipped and shown so in 
 
 ## What CI runs
 
-Nothing runs on its own: pull requests, pushes and schedules start no workflow, since Actions
-minutes are limited for this repository. Both workflows are started by hand (Actions, the
-workflow, Run workflow):
+- `CI`: the tests on Windows, which cannot run locally, for every pull request to `main` that
+  changes more than Markdown files and licenses. They take about an hour. Another push to the pull
+  request starts them again and cancels the previous run.
 
-- `CI`: the tests on Windows or on Linux. Windows cannot be tested locally; Linux on CI runs on
-  x86_64 with two CPUs, where failures that depend on timing may show that a local run does
-  not. Run them only for changes that need it, and narrow them with `test_args`, such as
-  `-p gitperoxide-testsuite --test clone`, which builds and runs that test binary only. On
-  Windows, the whole workspace can take more than two hours, and a run costs about twenty times
-  as much as one on Linux.
-- `gix main`: the tests against gitoxide's main branch, before following a new gix release.
+  Started by hand (Actions, the workflow, Run workflow), it runs on Windows for any branch, or on
+  Linux: on x86_64, where failures that depend on timing may show that a local run does not.
+  `test_args` narrows such a run: `-p gitperoxide-testsuite --test clone` builds and runs that test
+  binary only.
+- `gix main`: the tests against gitoxide's main branch, started by hand before following a new gix
+  release.
 
 ## Setting up
 
