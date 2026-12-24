@@ -19,13 +19,14 @@
 //! - [`Prepare::add()`]: `git --literal-pathspecs add -f -- <path>`
 //! - [`Prepare::add_entry()`]: `git update-index --add --replace --cacheinfo <mode>,<id>,<path>`
 //! - [`Prepare::remove()`]: `git --literal-pathspecs rm --cached -- <path>`
+//! - [`Prepare::remove_file()`]: `git --literal-pathspecs rm -- <path>`
 //! - [`Prepare::add_all()`]: `git add --all -- <patterns>`
 //! - [`Prepare::update_tracked()`]: `git add --update -- <patterns>`
 //!
 //! The operations are applied in the order of the calls, and the index is written once, after all
-//! of them succeeded. After a failure or an interruption it is what it was; blobs that were
-//! already written stay in the object database, where nothing refers to them. [`write_tree()`] is
-//! `git write-tree`.
+//! of them succeeded. Only then are files deleted. After a failure or an interruption, the index
+//! and the files are what they were; blobs that were already written stay in the object database,
+//! where nothing refers to them. [`write_tree()`] is `git write-tree`.
 //!
 //! # Paths
 //!
@@ -113,8 +114,44 @@
 //! The worktree is left alone. Content that is in the index only, neither in `HEAD` nor in the
 //! worktree, is not dropped unless [`Prepare::discard_staged()`] is set, as `git rm --cached`
 //! needs `-f` for it. This also protects entries marked assume-unchanged, which git does not
-//! check, and submodules, whose repository is not looked at: with a non-empty directory, they
-//! have to be the same as in `HEAD`.
+//! check, and submodules: with a non-empty directory, the commit has to be the one in `HEAD`, or
+//! the one that is checked out in the submodule.
+//!
+//! # Deleting files
+//!
+//! [`Prepare::remove_file()`] deletes a file too, and the directories that become empty. What
+//! would be lost is an error unless [`Prepare::discard_changes()`] is set:
+//!
+//! - [`Error::StagedChanges`]: the entry is not the same as in `HEAD`
+//! - [`Error::LocalChanges`]: the file is not the same as its entry. Unlike git, this also protects
+//!   files marked assume-unchanged, and conflicts that are being resolved: the file of an unmerged
+//!   path has to be one of its versions.
+//!
+//! A file that is gone already is fine, whatever is staged. Files are compared by content unless
+//! the index has their exact metadata, which off Unix proves too little. Comparing a file to which
+//! a filter driver applies, such as one of Git LFS right after a clone, fails with
+//! [`Error::Unsupported`] unless [`Prepare::run_filters()`] is set.
+//!
+//! The files are deleted after the index was written, when it is no longer locked. One that cannot
+//! be deleted, or that was changed in the meantime, is an untracked file then, and is reported in
+//! [`Outcome::not_removed`]. Git deletes first, and keeps all entries if the first file cannot be
+//! deleted. On Windows, a symbolic link to a directory is not deleted.
+//!
+//! Whether a file was changed in the meantime is told by its metadata. On a filesystem that keeps
+//! whole seconds only, a change within the second that leaves the size as it is goes unnoticed, and
+//! off Unix, so does one after which the modification time was set back.
+//!
+//! These are refused, with [`Prepare::discard_changes()`] too:
+//!
+//! - a path below a symbolic link ([`Error::Beyond`]). Git deletes the file that the link leads
+//!   to.
+//! - a path that has become a directory. Use [`Prepare::remove()`] for the entry alone.
+//! - a submodule. Git moves its repository away, deletes its worktree, and changes `.gitmodules`.
+//! - a path for whose file the index has another name too, with `core.ignoreCase` or on macOS
+//! - an entry marked skip-worktree
+//! - an entry with a name that must not be in an index ([`Error::InvalidPath`]). Use
+//!   [`Prepare::remove()`], with [`Prepare::discard_staged()`] if `HEAD` does not have it.
+//! - adding files from the worktree later in the same update
 //!
 //! # The index file
 //!
@@ -169,6 +206,7 @@ pub fn update(repo: &gix::Repository) -> Prepare<'_> {
         run_filters: false,
         skip_hooks: false,
         discard_staged: false,
+        discard_changes: false,
         add_ignored: false,
         add_repositories: false,
     }
@@ -207,6 +245,7 @@ pub struct Prepare<'repo> {
     run_filters: bool,
     skip_hooks: bool,
     discard_staged: bool,
+    discard_changes: bool,
     add_ignored: bool,
     add_repositories: bool,
 }
@@ -219,6 +258,7 @@ enum Operation {
         id: gix::ObjectId,
     },
     Remove(BString),
+    RemoveFile(BString),
     AddAll(Vec<BString>),
     UpdateTracked(Vec<BString>),
 }
@@ -232,6 +272,9 @@ pub struct Outcome {
     /// Files for which a filter driver that is not required failed. They were added without it,
     /// as in git.
     pub unfiltered: Vec<PathError>,
+    /// Files that [`Prepare::remove_file()`] could not delete, or that were changed in the
+    /// meantime. They remain in the worktree, and the index no longer has them.
+    pub not_removed: Vec<PathError>,
 }
 
 impl Prepare<'_> {
@@ -268,6 +311,16 @@ impl Prepare<'_> {
     /// written as the index has it, also with `core.ignoreCase`.
     pub fn remove(mut self, path: impl Into<BString>) -> Self {
         self.operations.push(Operation::Remove(path.into()));
+        self
+    }
+
+    /// Like [`Prepare::remove()`], and delete the file or symbolic link from the worktree, with
+    /// the directories that become empty. See [what is refused](self#deleting-files).
+    ///
+    /// A file that could not be deleted does not fail the update: look at
+    /// [`Outcome::not_removed`].
+    pub fn remove_file(mut self, path: impl Into<BString>) -> Self {
+        self.operations.push(Operation::RemoveFile(path.into()));
         self
     }
 
@@ -330,9 +383,18 @@ impl Prepare<'_> {
         self
     }
 
-    /// Apply the operations and write the index.
+    /// Let [`Prepare::remove_file()`] delete files whatever they contain and whatever is staged,
+    /// as `git rm -f` does, instead of failing with [`Error::LocalChanges`] or
+    /// [`Error::StagedChanges`]. What is lost cannot be brought back.
+    pub fn discard_changes(mut self, discard: bool) -> Self {
+        self.discard_changes = discard;
+        self
+    }
+
+    /// Apply the operations, write the index, and then delete the files of
+    /// [`Prepare::remove_file()`].
     ///
-    /// The index is locked meanwhile. `should_interrupt` is checked until the index is written.
+    /// The index is locked until it is written, and `should_interrupt` is checked until then.
     pub fn execute(
         self,
         progress: &mut dyn gix::DynNestedProgress,

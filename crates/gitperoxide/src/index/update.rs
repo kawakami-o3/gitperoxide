@@ -1,5 +1,7 @@
 //! Applying operations to the index and writing it.
 
+mod deletion;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +12,7 @@ use gix::index::entry::{Flags, Mode, Stat};
 use gix::objs::tree::EntryKind;
 use gix::worktree::stack::state::attributes::Source;
 
+use self::deletion::{Deletion, is_exact};
 use super::entries::{Entries, Item, check_marks};
 use super::names::{self, Folded, Rules, parents};
 use super::pattern::Patterns;
@@ -36,11 +39,28 @@ pub(super) fn run(
         run_filters,
         skip_hooks,
         discard_staged,
+        discard_changes,
         add_ignored,
         add_repositories,
     } = prepare;
     if operations.is_empty() {
         return Ok(Outcome::default());
+    }
+    let reads_after_removal = operations
+        .iter()
+        .skip_while(|operation| !matches!(operation, Operation::RemoveFile(_)))
+        .any(|operation| {
+            matches!(
+                operation,
+                Operation::Add(_) | Operation::AddAll(_) | Operation::UpdateTracked(_)
+            )
+        });
+    if reads_after_removal {
+        return Err(Error::Unsupported(
+            "adding files after remove_file() in the same update, as they are deleted at its end; \
+             use another update"
+                .into(),
+        ));
     }
     let workdir = repo.workdir().ok_or(Error::NoWorktree)?;
     crate::git_config::check_ref_storage(repo.config_snapshot().plumbing())
@@ -98,10 +118,12 @@ pub(super) fn run(
         head: None,
         run_filters,
         discard_staged,
+        discard_changes,
         add_ignored,
         add_repositories,
         should_interrupt,
         unfiltered: Vec::new(),
+        deletions: Vec::new(),
     };
 
     let mut progress = progress.add_child("update index".into());
@@ -116,6 +138,10 @@ pub(super) fn run(
                 update.add_entry(path.as_bstr(), *mode, *id)?;
             }
             Operation::Remove(path) => update.remove(path.as_bstr())?,
+            Operation::RemoveFile(path) => {
+                finds_missing = true;
+                update.remove_file(path.as_bstr())?;
+            }
             Operation::AddAll(patterns) | Operation::UpdateTracked(patterns) => {
                 finds_missing = true;
                 let untracked = matches!(operation, Operation::AddAll(_));
@@ -135,15 +161,19 @@ pub(super) fn run(
     if changed {
         update.mark_unproven(seconds(locked))?;
         update.check_interrupt()?;
-        if finds_missing {
-            update.worktree.check_root()?;
-        }
+    }
+    if finds_missing {
+        update.worktree.check_root()?;
+    }
+    update.check_deletions()?;
+    if changed {
         let state = update.entries.select(repo.object_hash(), |_, _| true);
         engine::write_index(repo, lock, state, Some(index_time(locked, previous)))?;
     }
     Ok(Outcome {
         changed,
         unfiltered,
+        not_removed: update.delete(),
     })
 }
 
@@ -236,10 +266,12 @@ struct Update<'a> {
     head: Option<gix::Tree<'a>>,
     run_filters: bool,
     discard_staged: bool,
+    discard_changes: bool,
     add_ignored: bool,
     add_repositories: bool,
     should_interrupt: &'a AtomicBool,
     unfiltered: Vec<PathError>,
+    deletions: Vec<Deletion>,
 }
 
 impl<'a> Update<'a> {
@@ -379,7 +411,7 @@ impl<'a> Update<'a> {
         if !cfg!(unix)
             && replaced.len() == 1
             && let Some(item) = self.entries.get(path, 0).cloned()
-            && self.is_same_without_mode(path, &item, found)?
+            && self.is_same_without_mode(path, &item, found, false)?
         {
             return Ok(());
         }
@@ -412,12 +444,14 @@ impl<'a> Update<'a> {
 
     /// Whether `found` is what the entry `item` has, where the mode of a file cannot be told, as
     /// it cannot off Unix. The entry of an executable file or a symbolic link that was not changed
-    /// stays, then. Right after a checkout, metadata alone does not tell.
+    /// stays, then. Right after a checkout, metadata alone does not tell. `exact` is the one of
+    /// [`Update::is_unmodified()`].
     fn is_same_without_mode(
         &mut self,
         path: &BStr,
         item: &Item,
         found: &Found,
+        exact: bool,
     ) -> Result<bool, Error> {
         let same_kind = match item.mode {
             Mode::FILE | Mode::FILE_EXECUTABLE => found.kind == Kind::File,
@@ -434,7 +468,9 @@ impl<'a> Update<'a> {
         if !self.has_stat(item, &found.stat) {
             return Ok(false);
         }
-        Ok(self.is_unchanged(item, &found.stat) || self.has_content(path, item, found)?)
+        let is_unchanged =
+            self.is_unchanged(item, &found.stat) && (!exact || is_exact(&item.stat, &found.stat));
+        Ok(is_unchanged || self.has_content(path, item, found)?)
     }
 
     /// Make the index have what the worktree has at the paths that `given` select, with new files
@@ -827,11 +863,8 @@ impl<'a> Update<'a> {
     }
 
     fn remove(&mut self, path: &BStr) -> Result<(), Error> {
-        let path = self.worktree.composed(path);
+        let path = self.entry_name(path)?;
         let path = path.as_bstr();
-        if !self.entries.contains(path) {
-            return Err(Error::NotInIndex(path.to_owned()));
-        }
         for item in (0..=3).filter_map(|stage| self.entries.get(path, stage)) {
             check_marks(path, item, false)?;
         }
@@ -862,6 +895,9 @@ impl<'a> Update<'a> {
             return Ok(true);
         }
         self.rules.check(path, item.mode == Mode::SYMLINK)?;
+        if self.is_to_be_deleted(path) {
+            return Ok(false);
+        }
         let Some(found) = self.worktree.lstat(path)? else {
             return Ok(true);
         };
@@ -870,20 +906,14 @@ impl<'a> Update<'a> {
                 return Ok(true);
             }
             let mut content = std::fs::read_dir(&found.file).map_err(at(path))?;
-            return Ok(content.next().is_none());
+            // All that the entry has is the id of the commit.
+            return Ok(content.next().is_none()
+                || matches!(self.repository(path), Ok(Repository::Commit(id)) if id == item.id));
         }
-        if item.mode == Mode::COMMIT || found.kind == Kind::Other {
+        if item.mode == Mode::COMMIT {
             return Ok(false);
         }
-        let mode = self.mode_of(path, &found, Some(item.mode))?;
-        if mode != item.mode {
-            return Ok(false);
-        }
-        if self.is_unchanged(&item, &found.stat) {
-            return Ok(true);
-        }
-        let data = self.content(path, &found, mode, Purpose::Compare)?;
-        Ok(self.blob_id(&data)? == item.id)
+        self.is_unmodified(path, &item, &found, false)
     }
 
     fn is_in_head(&mut self, path: &BStr, item: &Item) -> Result<bool, Error> {

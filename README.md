@@ -7,8 +7,8 @@ A pure-Rust library built on [gitoxide](https://github.com/GitoxideLabs/gitoxide
 - clone (over HTTP(S), as one operation that leaves nothing behind if it fails)
 - checkout into an existing worktree (switch / detach)
 - pull (fast-forward only)
-- index updates by path (add / remove) or pattern (`git add --all`, `git add --update`), and trees
-  written from the index
+- index updates by path (add / remove, or `git rm` with the file) or pattern (`git add --all`,
+  `git add --update`), and trees written from the index
 
 ## Crates
 
@@ -122,6 +122,8 @@ index::update(&repo)
     .add_all(["src", ":!src/generated"])
     .execute(&mut progress, &should_interrupt)?;
 ```
+
+`remove()` leaves the file alone, and `remove_file()` deletes it, unless changes would be lost.
 
 All operations are applied, or the index stays as it was. Files are converted as git converts them,
 with filter drivers only if `run_filters(true)` allows them. Where git would do something else than
