@@ -10,8 +10,9 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::objs::tree::EntryKind;
 
 use super::Error;
-use super::gitmodules::{Gitmodules, Source};
 use crate::git_config::{entries, git_bool};
+use crate::gitmodules::{Gitmodules, Source};
+use crate::submodule::{self, entry_at};
 
 /// What git does with the submodules of a push.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -147,7 +148,9 @@ pub(super) fn unpushed(
         return Ok(Vec::new());
     }
     // git reads the worktree's file when it looks at the first gitlink, whatever follows.
-    let worktree_modules = worktree_gitmodules(repo, &workdir)?;
+    let worktree_modules =
+        submodule::worktree_gitmodules(repo, &workdir, &*repo.index_or_empty().map_err(failed)?)
+            .map_err(Error::SubmoduleCheck)?;
     let mut by_name: BTreeMap<BString, Vec<gix::ObjectId>> = BTreeMap::new();
     // The `.gitmodules` of commits, by the blob, as git keeps them.
     let mut blobs: HashMap<Option<gix::ObjectId>, Gitmodules> = HashMap::new();
@@ -420,7 +423,8 @@ fn changed_gitlinks(
             }
             let mut differs = true;
             for other in &other_trees {
-                if let Some((other_mode, other_id)) = entry_at(repo, *other, path.as_bstr())?
+                if let Some((other_mode, other_id)) =
+                    entry_at(repo, *other, path.as_bstr()).map_err(Error::SubmoduleCheck)?
                     && other_mode == mode
                     && other_id == id
                 {
@@ -448,71 +452,16 @@ fn commit_tree(repo: &gix::Repository, id: gix::ObjectId) -> Result<gix::ObjectI
         .map_err(failed)
 }
 
-/// The mode and id of the entry at `path` in `tree`.
-fn entry_at(
-    repo: &gix::Repository,
-    tree: gix::ObjectId,
-    path: &BStr,
-) -> Result<Option<(gix::objs::tree::EntryMode, gix::ObjectId)>, Error> {
-    let tree = repo.find_tree(tree).map_err(failed)?;
-    let entry = tree
-        .lookup_entry(path.split(|&byte| byte == b'/').map(BString::from))
-        .map_err(failed)?;
-    Ok(entry.map(|entry| (entry.mode(), entry.object_id())))
-}
-
 /// The blob of the `.gitmodules` of `commit`'s tree, if it has one.
 fn commit_gitmodules(
     repo: &gix::Repository,
     commit: gix::ObjectId,
 ) -> Result<Option<gix::ObjectId>, Error> {
     let tree = commit_tree(repo, commit)?;
-    Ok(entry_at(repo, tree, b".gitmodules".as_bstr())?
+    Ok(entry_at(repo, tree, b".gitmodules".as_bstr())
+        .map_err(Error::SubmoduleCheck)?
         .filter(|(mode, _)| !mode.is_tree() && !mode.is_commit())
         .map(|(_, id)| id))
-}
-
-/// The submodules of the worktree's `.gitmodules`: the file, or if there is none, the one in the
-/// index, or the one of `HEAD`. None while the file has a conflict in the index.
-fn worktree_gitmodules(repo: &gix::Repository, workdir: &Path) -> Result<Gitmodules, Error> {
-    let index = repo.index_or_empty().map_err(failed)?;
-    let name = b".gitmodules".as_bstr();
-    if index
-        .entry_range(name)
-        .is_some_and(|range| index.entries()[range].iter().any(|e| e.stage_raw() != 0))
-    {
-        return Ok(Gitmodules::default());
-    }
-    let file = workdir.join(".gitmodules");
-    // git looks for the file with `lstat()`, and reads nothing from one it cannot read, such as
-    // a directory or a symbolic link that leads nowhere.
-    if std::fs::symlink_metadata(&file).is_ok() {
-        return match std::fs::read(&file) {
-            Ok(content) => Gitmodules::read(&content, Source::WorktreeFile).map_err(fail),
-            Err(_) => Ok(Gitmodules::default()),
-        };
-    }
-    let staged = index
-        .entry_by_path_and_stage(name, gix::index::entry::Stage::Unconflicted)
-        .map(|entry| entry.id);
-    let blob = match staged {
-        Some(id) => Some(id),
-        None => match repo.head_tree_id_or_empty() {
-            Ok(tree) if !tree.is_empty_tree() => entry_at(repo, tree.detach(), name)?
-                .filter(|(mode, _)| !mode.is_tree() && !mode.is_commit())
-                .map(|(_, id)| id),
-            _ => None,
-        },
-    };
-    let Some(id) = blob else {
-        return Ok(Gitmodules::default());
-    };
-    match repo.try_find_object(id).map_err(failed)? {
-        Some(object) if object.kind == gix::object::Kind::Blob => {
-            Gitmodules::read(&object.data, Source::WorktreeBlob).map_err(fail)
-        }
-        _ => Ok(Gitmodules::default()),
-    }
 }
 
 /// Whether `<path>/.git` in the worktree leads to a git directory
@@ -538,13 +487,7 @@ fn in_worktree(workdir: &Path, path: &BStr) -> Option<PathBuf> {
 
 /// The git directory `<path>/.git` leads to, if it leads to one.
 fn git_dir_of(workdir: &Path, path: &BStr) -> Option<PathBuf> {
-    let dot_git = in_worktree(workdir, path)?.join(".git");
-    let git_dir = if dot_git.is_file() {
-        gix::discover::path::from_gitdir_file(&dot_git).ok()?
-    } else {
-        dot_git
-    };
-    gix::discover::is_git(&git_dir).ok().map(|_| git_dir)
+    submodule::git_dir(&in_worktree(workdir, path)?)
 }
 
 /// git's `validate_submodule_path()`: no component of `path` in the worktree is a symbolic link.
@@ -571,24 +514,6 @@ fn check_no_symbolic_links(workdir: &Path, path: &BStr) -> Result<(), Error> {
     Ok(())
 }
 
-/// Open the submodule whose git directory is `git_dir` as git's `rev-list` in it sees it: with
-/// the environment that git does not pass to it left out, and whoever owns it.
-fn open_submodule(
-    superproject: &gix::Repository,
-    git_dir: PathBuf,
-) -> Result<gix::Repository, Error> {
-    let mut options = superproject
-        .open_options()
-        .clone_without_trust()
-        .with_enforced_trust(gix::sec::Trust::Full);
-    options.permissions.env.objects = gix::sec::Permission::Deny;
-    let repo = options.open(git_dir).map_err(failed)?;
-    let snapshot = repo.config_snapshot();
-    crate::connection::check_repository(&repo, snapshot.plumbing())
-        .map_err(|err| fail(Error::from(err).to_string()))?;
-    Ok(repo)
-}
-
 /// Whether the submodule at `path` has commits of `ids` that no remote has
 /// (`submodule_needs_pushing()`).
 /// Where git cannot tell, as for a submodule that is not checked out, it does not.
@@ -609,7 +534,7 @@ fn needs_pushing(
     let Some(git_dir) = git_dir_of(workdir, path) else {
         return Ok(false);
     };
-    let repo = open_submodule(superproject, git_dir)?;
+    let repo = submodule::open(superproject, git_dir).map_err(Error::SubmoduleCheck)?;
     check_grafts(
         &repo.common_dir().join("info").join("grafts"),
         repo.object_hash(),

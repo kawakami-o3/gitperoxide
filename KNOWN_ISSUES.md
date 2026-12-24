@@ -572,6 +572,50 @@ changed during the update is compared by content.
 - **Category:** Accepted
 - **Scenarios:** `an_index_from_the_future_does_not_hide_changes`
 
+### Patterns
+
+gix-pathspec 0.23 reads some patterns in another way than git: `/` selects everything, and the
+`(top)` of `:!(top)x` is magic, not a part of the path. Of several patterns that match a path, only
+one is reported, so that it cannot be told which matched nothing.
+
+- **Affects:** Index updates by pattern.
+- **Handling:** gitperoxide reads and matches the patterns itself, and uses gix for the part that
+  starts with a wildcard.
+- **Category:** Worked around
+- **Scenarios:** `patterns_have_to_match_something`
+
+### Case in bracket expressions
+
+gix-glob 0.30 ignores case in bracket expressions where a pattern ignores case. git does not:
+`:(icase)[M]x` does not match `mx`.
+
+- **Affects:** Index updates with `icase` patterns, and with `core.ignoreCase`, patterns that
+  exclude paths and rules in `.gitignore` files.
+- **Handling:** None; gitperoxide does as gix does.
+- **Category:** Accepted
+- **Scenarios:** none
+
+### Ignore files that cannot be opened
+
+On Windows, gix-glob 0.30 takes a `.gitignore`, `info/exclude` or `core.excludesFile` that it may
+not open for one that does not exist, so that the files it ignores would be added.
+
+- **Affects:** `index::Prepare::add_all()`.
+- **Handling:** gitperoxide opens the files first, and fails if it cannot.
+- **Category:** Worked around
+- **Scenarios:** none; `what_cannot_be_read_is_not_taken_for_deleted` and
+  `rules_that_cannot_be_read_are_an_error` check this on Unix
+
+### Relative paths of ignore files
+
+gix 0.91 looks for a relative `core.excludesFile` from the current directory of the process. git,
+which works from the root of the worktree, finds it there.
+
+- **Affects:** `index::Prepare::add_all()`.
+- **Handling:** gitperoxide fails with `Error::Unsupported`.
+- **Category:** Deferred
+- **Scenarios:** `rules_that_cannot_be_read_are_an_error`
+
 ## Checkout: attributes and conversion
 
 ### Precedence of `info/attributes`

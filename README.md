@@ -7,7 +7,8 @@ A pure-Rust library built on [gitoxide](https://github.com/GitoxideLabs/gitoxide
 - clone (over HTTP(S), as one operation that leaves nothing behind if it fails)
 - checkout into an existing worktree (switch / detach)
 - pull (fast-forward only)
-- index updates path by path (add / remove), and trees written from the index
+- index updates by path (add / remove) or pattern (`git add --all`, `git add --update`), and trees
+  written from the index
 
 ## Crates
 
@@ -113,11 +114,20 @@ let outcome = index::update(&repo)
 let tree = index::write_tree(&repo, &index::read(&repo)?)?;
 ```
 
-All operations are applied, or the index stays as it was. Files are converted as git converts
-them, with filter drivers only if `run_filters(true)` allows them. Paths name files, not directories
-or patterns. Where git would do something else than what was asked for without an error, such as
-leaving a file alone that is marked assume-unchanged, the update fails. The documentation of the
-`index` module lists these cases and what is not supported.
+`add_all()` and `update_tracked()` take patterns, like `git add --all` and `git add --update`, and
+make the index follow the worktree, with what was deleted:
+
+```rust,ignore
+index::update(&repo)
+    .add_all(["src", ":!src/generated"])
+    .execute(&mut progress, &should_interrupt)?;
+```
+
+All operations are applied, or the index stays as it was. Files are converted as git converts them,
+with filter drivers only if `run_filters(true)` allows them. Where git would do something else than
+what was asked for without an error, such as leaving a file alone that is marked assume-unchanged,
+the update fails. The documentation of the `index` module lists these cases and what is not
+supported.
 
 ## TLS
 

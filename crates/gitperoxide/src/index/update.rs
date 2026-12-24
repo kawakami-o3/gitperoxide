@@ -1,7 +1,7 @@
 //! Applying operations to the index and writing it.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,12 +11,17 @@ use gix::objs::tree::EntryKind;
 use gix::worktree::stack::state::attributes::Source;
 
 use super::entries::{Entries, Item, check_marks};
-use super::names::{Folded, Rules, parents};
+use super::names::{self, Folded, Rules, parents};
+use super::pattern::Patterns;
+use super::walk::{self, Walk, Walked};
+use super::worktree::{Found, Kind, Worktree, at};
 use super::{Error, Operation, Outcome, PathError, Prepare};
 use crate::checkout::convert::{self, Converter, Refusal};
-use crate::checkout::engine::{self, index_size, is_absent, is_reparse_point, worktree_path};
+use crate::checkout::engine::{self, is_absent, is_reparse_point, worktree_path};
 use crate::checkout::filter::{self, Driver};
 use crate::checkout::{head_tree, lock_index, read_index};
+use crate::gitmodules::Gitmodules;
+use crate::submodule;
 
 pub(super) fn run(
     prepare: Prepare<'_>,
@@ -31,6 +36,8 @@ pub(super) fn run(
         run_filters,
         skip_hooks,
         discard_staged,
+        add_ignored,
+        add_repositories,
     } = prepare;
     if operations.is_empty() {
         return Ok(Outcome::default());
@@ -69,13 +76,16 @@ pub(super) fn run(
         repo,
         quiet: &quiet,
         workdir,
+        worktree: Worktree::new(repo, workdir, fs.precompose_unicode),
         index: &index,
-        folded: fs.ignore_case.then(|| Folded::new(&entries)),
+        attributes: attribute_entries(&entries, repo.object_hash()),
+        attributes_changed: false,
+        folded: Folded::new(&entries, fs.ignore_case, fs.precompose_unicode),
         entries,
         rules: Rules::new(repo),
         executable_bit: fs.executable_bit,
         symlinks: fs.symlink,
-        precompose: fs.precompose_unicode,
+        ignore_case: fs.ignore_case,
         symlinks_setting: config.boolean("core.symlinks"),
         stat_options: repo.stat_options().map_err(Error::boxed(Error::Index))?,
         drivers: convert::defined_drivers(&config),
@@ -88,12 +98,16 @@ pub(super) fn run(
         head: None,
         run_filters,
         discard_staged,
+        add_ignored,
+        add_repositories,
         should_interrupt,
         unfiltered: Vec::new(),
     };
 
     let mut progress = progress.add_child("update index".into());
-    progress.init(Some(operations.len()), gix::progress::count("files"));
+    progress.init(None, gix::progress::count("files"));
+    // A worktree that went away during the update looks like one without files.
+    let mut finds_missing = false;
     for operation in &operations {
         update.check_interrupt()?;
         match operation {
@@ -102,6 +116,12 @@ pub(super) fn run(
                 update.add_entry(path.as_bstr(), *mode, *id)?;
             }
             Operation::Remove(path) => update.remove(path.as_bstr())?,
+            Operation::AddAll(patterns) | Operation::UpdateTracked(patterns) => {
+                finds_missing = true;
+                let untracked = matches!(operation, Operation::AddAll(_));
+                update.add_matching(patterns, untracked, &mut || progress.inc())?;
+                continue;
+            }
         }
         progress.inc();
     }
@@ -115,7 +135,10 @@ pub(super) fn run(
     if changed {
         update.mark_unproven(seconds(locked))?;
         update.check_interrupt()?;
-        let state = update.entries.into_state(repo.object_hash());
+        if finds_missing {
+            update.worktree.check_root()?;
+        }
+        let state = update.entries.select(repo.object_hash(), |_, _| true);
         engine::write_index(repo, lock, state, Some(index_time(locked, previous)))?;
     }
     Ok(Outcome {
@@ -151,20 +174,22 @@ fn seconds(time: SystemTime) -> u32 {
         .map_or(0, |since| since.as_secs() as u32)
 }
 
-/// What `lstat` found at a path to add or remove.
-struct Found {
-    file: PathBuf,
-    kind: Kind,
-    executable: bool,
-    stat: Stat,
+/// What there is to do for an entry whose path patterns select.
+enum Action {
+    Remove,
+    /// Store the file or symbolic link.
+    Store(Kind),
+    /// Make it a submodule with this commit.
+    Link(gix::ObjectId, Stat),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    File,
-    Symlink,
-    Directory,
-    Other,
+/// What `<path>/.git` leads to.
+enum Repository {
+    /// There is no `.git`.
+    None,
+    Unborn,
+    Commit(gix::ObjectId),
+    Unreadable(Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// How [`Update::convert`] converts a file.
@@ -181,18 +206,22 @@ struct Update<'a> {
     /// `repo` without drivers and `core.safecrlf`.
     quiet: &'a gix::Repository,
     workdir: &'a Path,
-    /// The index as it was, for the attributes in it and to tell which entries were racy.
+    worktree: Worktree<'a>,
+    /// The index as it was, to tell which entries were racy.
     index: &'a gix::index::State,
     entries: Entries,
-    /// With `core.ignoreCase`.
+    /// The attribute files of `entries`, as they were when attributes were last looked up.
+    attributes: gix::index::State,
+    /// Whether `entries` got other attribute files since.
+    attributes_changed: bool,
     folded: Option<Folded>,
     rules: Rules,
     /// `core.fileMode`
     executable_bit: bool,
     /// `core.symlinks`
     symlinks: bool,
-    /// `core.precomposeUnicode`
-    precompose: bool,
+    /// `core.ignoreCase`
+    ignore_case: bool,
     /// Unlike `symlinks`, which falls back to a default, whether `core.symlinks` is set at all.
     symlinks_setting: Option<bool>,
     stat_options: gix::index::entry::stat::Options,
@@ -207,6 +236,8 @@ struct Update<'a> {
     head: Option<gix::Tree<'a>>,
     run_filters: bool,
     discard_staged: bool,
+    add_ignored: bool,
+    add_repositories: bool,
     should_interrupt: &'a AtomicBool,
     unfiltered: Vec<PathError>,
 }
@@ -219,52 +250,141 @@ impl<'a> Update<'a> {
         Ok(())
     }
 
-    /// `path` with composed characters where git composes those of its arguments.
-    fn composed(&self, path: &BStr) -> BString {
-        if cfg!(target_vendor = "apple") && self.precompose {
-            gix::utils::str::precompose_bstr(path.into()).into_owned()
-        } else {
-            path.to_owned()
-        }
+    fn add(&mut self, path: &BStr) -> Result<(), Error> {
+        let given = self.worktree.composed(path);
+        self.rules.check(given.as_bstr(), false)?;
+        self.add_file(given.as_bstr(), None)
     }
 
-    fn add(&mut self, path: &BStr) -> Result<(), Error> {
-        let given = self.composed(path);
-        let given = given.as_bstr();
-        self.rules.check(given, false)?;
+    /// Add what is at `given`. With `walked`, for [`Update::has_directory()`], the walk of the
+    /// worktree found it, which does not enter other repositories, and goes by the index as it was
+    /// before entries were removed.
+    fn add_file(
+        &mut self,
+        given: &BStr,
+        walked: Option<&mut HashMap<BString, bool>>,
+    ) -> Result<(), Error> {
         let path = match &self.folded {
             Some(folded) => folded.find(given, &self.entries)?,
             None => given.to_owned(),
         };
         let path = path.as_bstr();
-        self.check_parents(given, path)?;
-        let Some(found) = self.lstat(given)? else {
+        match walked {
+            Some(known) => {
+                if !self.has_directory(given, known)? {
+                    return Err(Error::NotFound(given.to_owned()));
+                }
+            }
+            None => self.check_parents(given, path)?,
+        }
+        let Some(found) = self.worktree.lstat(given)? else {
             return Err(Error::NotFound(given.to_owned()));
         };
-        if path != given {
-            self.check_same_file(given, path)?;
+        if path != given && self.worktree.is_same_file(given, path)? == Some(false) {
+            return Err(Error::Unsupported(format!(
+                "'{given}' and '{path}', which are different files though the filesystem should \
+                 take them for the same name"
+            )));
         }
         match found.kind {
-            Kind::File | Kind::Symlink => {}
+            Kind::File | Kind::Symlink => self.store(path, &found),
             Kind::Directory => {
-                return Err(Error::Unsupported(format!(
-                    "adding the directory '{given}'"
-                )));
+                let id = self.repository_to_add(given, path)?;
+                self.link(path, id, found.stat)
             }
-            Kind::Other => {
-                return Err(Error::Unsupported(format!(
-                    "adding '{given}', which is neither a file nor a symbolic link"
-                )));
-            }
+            Kind::Other => Err(Error::Unsupported(format!(
+                "adding '{given}', which is neither a file nor a symbolic link"
+            ))),
         }
-        self.rules.check(path, found.kind == Kind::Symlink)?;
+    }
 
+    /// The commit with which the directory `given`, `path` in the index, is to be added as a
+    /// submodule.
+    fn repository_to_add(&self, given: &BStr, path: &BStr) -> Result<gix::ObjectId, Error> {
+        if self.entries.has_below(path) {
+            return Err(Error::Unsupported(format!(
+                "adding the directory '{given}', in which the index has files"
+            )));
+        }
+        if !self.entries.is_submodule(path) && !self.worktree.is_repository(given)? {
+            return Err(Error::Unsupported(format!(
+                "adding the directory '{given}'"
+            )));
+        }
+        self.commit_to_link(given, path)
+    }
+
+    /// The commit of the repository `given`, `path` in the index, which is to be a submodule.
+    fn commit_to_link(&self, given: &BStr, path: &BStr) -> Result<gix::ObjectId, Error> {
+        if !self.entries.is_submodule(path) && !self.add_repositories {
+            return Err(Error::Unsupported(format!(
+                "adding the repository '{given}' without add_repositories()"
+            )));
+        }
+        match self.repository(given)? {
+            Repository::Commit(id) => Ok(id),
+            Repository::None => Err(Error::Unsupported(format!(
+                "adding the submodule '{given}', which is not checked out"
+            ))),
+            Repository::Unborn => Err(Error::Unsupported(format!(
+                "adding the repository '{given}', which has no commit"
+            ))),
+            Repository::Unreadable(err) => Err(unreadable(given, &*err)),
+        }
+    }
+
+    fn repository(&self, path: &BStr) -> Result<Repository, Error> {
+        let dir = self.worktree.path(path)?;
+        match std::fs::symlink_metadata(dir.join(".git")) {
+            Ok(_) => {}
+            Err(err) if is_absent(&err) => return Ok(Repository::None),
+            Err(err) => return Err(at(path)(err)),
+        }
+        Ok(match submodule::head(self.repo, &dir) {
+            Ok(submodule::Head::Unborn) => Repository::Unborn,
+            Ok(submodule::Head::Commit(id)) => Repository::Commit(id),
+            Err(err) => Repository::Unreadable(err),
+        })
+    }
+
+    /// Make `path` a submodule with the commit `id`.
+    fn link(&mut self, path: &BStr, id: gix::ObjectId, stat: Stat) -> Result<(), Error> {
+        let replaced = self.entries.replaced_by(path, true)?;
+        // What changes in the directory of a submodule is not a change of the entry.
+        if replaced.len() == 1
+            && self
+                .entries
+                .get(path, 0)
+                .is_some_and(|item| item.mode == Mode::COMMIT && item.id == id)
+        {
+            return Ok(());
+        }
+        self.rules.check(path, false)?;
+        let item = Item {
+            stat,
+            id,
+            flags: Flags::empty(),
+            mode: Mode::COMMIT,
+        };
+        self.put(path, item, &replaced);
+        Ok(())
+    }
+
+    /// Store the file or symbolic link `found` as the entry `path`.
+    fn store(&mut self, path: &BStr, found: &Found) -> Result<(), Error> {
         // Before a filter driver runs, and whether the file was changed or not, which is not known
         // without comparing it.
         let replaced = self.entries.replaced_by(path, true)?;
 
+        if !cfg!(unix)
+            && replaced.len() == 1
+            && let Some(item) = self.entries.get(path, 0).cloned()
+            && self.is_same_without_mode(path, &item, found)?
+        {
+            return Ok(());
+        }
         let prior = self.entries.prior(path).map(|item| item.mode);
-        let mode = self.mode_of(path, &found, prior)?;
+        let mode = self.mode_of(path, found, prior)?;
         if let Some(item) = self.entries.get(path, 0)
             && replaced.len() == 1
             && item.mode == mode
@@ -272,7 +392,9 @@ impl<'a> Update<'a> {
         {
             return Ok(());
         }
-        let data = self.content(path, &found, mode, Purpose::Store)?;
+        // An entry that stays may have a name that must not be added.
+        self.rules.check(path, found.kind == Kind::Symlink)?;
+        let data = self.content(path, found, mode, Purpose::Store)?;
         let id = self
             .repo
             .write_blob(&data)
@@ -288,6 +410,369 @@ impl<'a> Update<'a> {
         Ok(())
     }
 
+    /// Whether `found` is what the entry `item` has, where the mode of a file cannot be told, as
+    /// it cannot off Unix. The entry of an executable file or a symbolic link that was not changed
+    /// stays, then. Right after a checkout, metadata alone does not tell.
+    fn is_same_without_mode(
+        &mut self,
+        path: &BStr,
+        item: &Item,
+        found: &Found,
+    ) -> Result<bool, Error> {
+        let same_kind = match item.mode {
+            Mode::FILE | Mode::FILE_EXECUTABLE => found.kind == Kind::File,
+            Mode::SYMLINK => found.kind == Kind::Symlink,
+            _ => false,
+        };
+        if !same_kind || item.flags.contains(Flags::INTENT_TO_ADD) {
+            return Ok(false);
+        }
+        // Windows gives no size for a symbolic link, and git records the length of the target.
+        if found.kind == Kind::Symlink {
+            return self.has_content(path, item, found);
+        }
+        if !self.has_stat(item, &found.stat) {
+            return Ok(false);
+        }
+        Ok(self.is_unchanged(item, &found.stat) || self.has_content(path, item, found)?)
+    }
+
+    /// Make the index have what the worktree has at the paths that `given` select, with new files
+    /// if `untracked`. `done` is called for each path.
+    fn add_matching(
+        &mut self,
+        given: &[BString],
+        untracked: bool,
+        done: &mut dyn FnMut(),
+    ) -> Result<(), Error> {
+        let patterns = Patterns::new(given, self.ignore_case, |path| self.worktree.composed(path))?;
+        self.worktree.check_root()?;
+        self.check_reachable(&patterns)?;
+        self.check_case(&patterns)?;
+
+        // New files are found first, as in git: a directory that a file replaced is one.
+        let mut walked = if untracked {
+            let ignored = (!self.add_ignored)
+                .then(|| walk::ignore_rules(self.repo, &self.entries))
+                .transpose()?;
+            Walk {
+                worktree: self.worktree,
+                entries: &self.entries,
+                folded: self.folded.as_ref(),
+                patterns: &patterns,
+                ignore_case: self.ignore_case,
+                ignored,
+                should_interrupt: self.should_interrupt,
+            }
+            .run()?
+        } else {
+            Walked {
+                found: Vec::new(),
+                ignored: Vec::new(),
+                seen: patterns.unseen(),
+            }
+        };
+        let paths = self.selected_entries(&patterns, &mut walked.seen);
+        self.check_matched(&patterns, &walked)?;
+
+        let mut ignored = walked.ignored;
+        ignored.retain(|path| {
+            patterns
+                .named()
+                .any(|(_, named)| named.names(path.as_bstr()) && !self.is_entry(named.entry()))
+        });
+        let actions = self.actions(paths, &patterns, &mut ignored)?;
+        if !ignored.is_empty() {
+            ignored.sort();
+            return Err(Error::Ignored(ignored));
+        }
+
+        // Removals come first, so that all files are converted with the attributes that remain.
+        for (path, _) in actions
+            .iter()
+            .filter(|(_, action)| matches!(action, Action::Remove))
+        {
+            self.note_attributes(path.as_bstr());
+            self.entries.remove(path.as_bstr());
+            done();
+        }
+        for (path, action) in actions {
+            self.check_interrupt()?;
+            match action {
+                Action::Remove => continue,
+                Action::Store(kind) => {
+                    // Filter drivers may have run for long since.
+                    let found = self.find_entry(path.as_bstr(), &mut HashMap::new())?;
+                    let Some(found) = found.filter(|found| found.kind == kind) else {
+                        return Err(at(path.as_bstr())(std::io::Error::other(
+                            "it was replaced during the update",
+                        )));
+                    };
+                    self.store(path.as_bstr(), &found)?;
+                }
+                Action::Link(id, stat) => self.link(path.as_bstr(), id, stat)?,
+            }
+            done();
+        }
+        let mut directories = HashMap::new();
+        for path in walked.found {
+            self.check_interrupt()?;
+            if self.runner.is_some() {
+                // A filter driver may have run for long since the directories were looked at.
+                directories.clear();
+            }
+            self.add_file(path.as_bstr(), Some(&mut directories))?;
+            done();
+        }
+        Ok(())
+    }
+
+    /// Refuse patterns that lead through a symbolic link or into a submodule.
+    fn check_reachable(&self, patterns: &Patterns) -> Result<(), Error> {
+        for (_, named) in patterns.named() {
+            for dir in parents(named.literal) {
+                let is_link = std::fs::symlink_metadata(self.worktree.path(dir)?)
+                    .is_ok_and(|metadata| metadata.is_symlink());
+                // `sub/` is the submodule itself.
+                let is_below = named.path.len() > dir.len() + 1;
+                if is_link || (is_below && self.entries.is_submodule(dir)) {
+                    return Err(Error::Beyond {
+                        path: named.given.to_owned(),
+                        parent: dir.to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// With `core.ignoreCase`, refuse patterns with a name that the index has in another case
+    /// only. They would match new files, and not the entries.
+    fn check_case(&self, patterns: &Patterns) -> Result<(), Error> {
+        let Some(folded) = self.folded.as_ref().filter(|_| self.ignore_case) else {
+            return Ok(());
+        };
+        let differs = |known: Result<Option<BString>, Error>, name: &BStr| match known {
+            Ok(known) => known.is_some_and(|known| self.worktree.composed(known.as_bstr()) != name),
+            // There are several.
+            Err(_) => true,
+        };
+        for (_, named) in patterns.named() {
+            let name = named.whole;
+            if !named.icase
+                && !name.is_empty()
+                && !self.entries.contains(name)
+                && !self.entries.has_below(name)
+                && (differs(folded.file(name, &self.entries), name)
+                    || differs(folded.directory(name, &self.entries), name))
+            {
+                return Err(Error::Unmatched(named.given.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The paths of the entries that `patterns` select. The patterns that match entries are noted
+    /// in `seen`.
+    fn selected_entries(&self, patterns: &Patterns, seen: &mut [bool]) -> Vec<BString> {
+        let mut paths: Vec<BString> = Vec::new();
+        for path in self.entries.paths() {
+            if paths.last().is_some_and(|last| last == path) {
+                continue;
+            }
+            let mut flags = Flags::empty();
+            let mut is_dir = false;
+            for item in self.entries.at(path) {
+                flags |= item.flags;
+                is_dir |= item.mode == Mode::COMMIT;
+            }
+            if flags.contains(Flags::SKIP_WORKTREE) {
+                continue;
+            }
+            let name = names::composed(path, self.worktree.precompose());
+            patterns.note(&name, is_dir, seen);
+            if !flags.contains(Flags::ASSUME_VALID) && patterns.select(&name, is_dir) {
+                paths.push(path.to_owned());
+            }
+        }
+        paths
+    }
+
+    /// Whether `path` is that of an entry.
+    fn is_entry(&self, path: &BStr) -> bool {
+        self.entries.contains(path)
+            || self.folded.as_ref().is_some_and(|folded| {
+                folded
+                    .file(path, &self.entries)
+                    .is_ok_and(|known| known.is_some())
+            })
+    }
+
+    /// Fail if a pattern matched nothing.
+    fn check_matched(&self, patterns: &Patterns, walked: &Walked) -> Result<(), Error> {
+        for (index, named) in patterns.named() {
+            if walked.seen[index] || named.path.is_empty() {
+                continue;
+            }
+            // It is ignored if it is there.
+            if named.is_plain
+                && !self.is_entry(named.entry())
+                && walked
+                    .ignored
+                    .iter()
+                    .any(|path| named.names(path.as_bstr()))
+                && self.worktree.lstat(named.path)?.is_some()
+            {
+                continue;
+            }
+            return Err(Error::Unmatched(named.given.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// What there is to do for the entries at `paths`. Submodules that are ignored though
+    /// `patterns` name them are added to `ignored`.
+    ///
+    /// What is not there is told by looking for each path, never by what a walk did not find.
+    fn actions(
+        &self,
+        paths: Vec<BString>,
+        patterns: &Patterns,
+        ignored: &mut Vec<BString>,
+    ) -> Result<Vec<(BString, Action)>, Error> {
+        let mut actions = Vec::new();
+        let mut directories = HashMap::new();
+        let mut modules = None;
+        for path in paths {
+            self.check_interrupt()?;
+            let Some(found) = self.find_entry(path.as_bstr(), &mut directories)? else {
+                actions.push((path, Action::Remove));
+                continue;
+            };
+            let name = path.as_bstr();
+            let action = match found.kind {
+                Kind::File | Kind::Symlink if self.is_current(name, &found)? => continue,
+                Kind::File | Kind::Symlink => Action::Store(found.kind),
+                Kind::Other => {
+                    return Err(Error::Unsupported(format!(
+                        "'{path}', which is no longer a file or a symbolic link"
+                    )));
+                }
+                Kind::Directory if !self.entries.is_submodule(name) => {
+                    if self.worktree.is_repository(name)? {
+                        Action::Link(self.commit_to_link(name, name)?, found.stat)
+                    } else {
+                        Action::Remove
+                    }
+                }
+                Kind::Directory => {
+                    let repository = self.repository(name)?;
+                    let merged = self.entries.get(name, 0);
+                    let id = match &repository {
+                        Repository::None | Repository::Unborn if merged.is_some() => continue,
+                        Repository::Commit(id) => Some(*id),
+                        _ => None,
+                    };
+                    if merged.is_some_and(|item| id == Some(item.id)) {
+                        continue;
+                    }
+                    if merged.is_some() {
+                        let modules = match &modules {
+                            Some(modules) => modules,
+                            None => modules.insert(self.gitmodules()?),
+                        };
+                        if modules.ignores_all(name) {
+                            if !patterns.name_exactly(self.worktree.composed(name).as_bstr()) {
+                                continue;
+                            }
+                            if !self.add_ignored {
+                                ignored.push(path);
+                                continue;
+                            }
+                        }
+                    }
+                    Action::Link(self.commit_to_link(name, name)?, found.stat)
+                }
+            };
+            actions.push((path, action));
+        }
+        Ok(actions)
+    }
+
+    /// What is in the worktree for the entry `path`. `known` is for [`Update::has_directory()`].
+    fn find_entry(
+        &self,
+        path: &BStr,
+        known: &mut HashMap<BString, bool>,
+    ) -> Result<Option<Found>, Error> {
+        if !self.has_directory(path, known)? {
+            return Ok(None);
+        }
+        self.worktree.lstat(path)
+    }
+
+    /// Whether metadata shows that the merged entry `path` is up to date.
+    fn is_current(&self, path: &BStr, found: &Found) -> Result<bool, Error> {
+        let Some(item) = self.entries.get(path, 0) else {
+            return Ok(false);
+        };
+        if !self.is_unchanged(item, &found.stat) || self.entries.has_below(path) {
+            return Ok(false);
+        }
+        if !cfg!(unix) {
+            // The mode cannot be told.
+            return Ok(
+                found.kind == Kind::File && matches!(item.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
+            );
+        }
+        Ok(self.mode_of(path, found, Some(item.mode))? == item.mode)
+    }
+
+    /// Whether the directories above `path` are directories. `known` are those looked at before.
+    fn has_directory(
+        &self,
+        path: &BStr,
+        known: &mut HashMap<BString, bool>,
+    ) -> Result<bool, Error> {
+        for dir in parents(path) {
+            let is_dir = match known.get(dir) {
+                Some(is_dir) => *is_dir,
+                None => {
+                    let is_dir = match std::fs::symlink_metadata(self.worktree.path(dir)?) {
+                        Ok(metadata) if is_reparse_point(&metadata) => {
+                            return Err(Error::Unsupported(format!(
+                                "'{path}' below '{dir}', which is a symbolic link or a junction"
+                            )));
+                        }
+                        Ok(metadata) => metadata.is_dir(),
+                        Err(err) if is_absent(&err) => false,
+                        Err(err) => return Err(at(path)(err)),
+                    };
+                    known.insert(dir.to_owned(), is_dir);
+                    is_dir
+                }
+            };
+            if !is_dir {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The submodules of the worktree's `.gitmodules`.
+    fn gitmodules(&self) -> Result<Gitmodules, Error> {
+        let index = self
+            .entries
+            .select(self.repo.object_hash(), |path, _| path == ".gitmodules");
+        submodule::worktree_gitmodules(self.repo, self.workdir, &index)
+            .map_err(|err| Error::Unsupported(format!("the .gitmodules of the worktree: {err}")))
+    }
+
+    /// Note that the entry `path` changes, for the attributes that are read from the index.
+    fn note_attributes(&mut self, path: &BStr) {
+        self.attributes_changed |= is_attribute_file(path);
+    }
+
     fn add_entry(&mut self, path: &BStr, kind: EntryKind, id: gix::ObjectId) -> Result<(), Error> {
         let mode = match kind {
             EntryKind::Blob => Mode::FILE,
@@ -300,7 +785,7 @@ impl<'a> Update<'a> {
                 )));
             }
         };
-        let path = self.composed(path);
+        let path = self.worktree.composed(path);
         let path = path.as_bstr();
         self.rules.check(path, kind == EntryKind::Link)?;
         let valid = id.kind() == self.repo.object_hash()
@@ -324,12 +809,17 @@ impl<'a> Update<'a> {
             mode,
         };
         let replaced = self.entries.replaced_by(path, false)?;
+        self.note_attributes(path);
         self.put(path, item, &replaced);
         Ok(())
     }
 
     fn put(&mut self, path: &BStr, item: Item, replaced: &[(BString, u32)]) {
         let is_submodule = item.mode == Mode::COMMIT;
+        // An attribute file that was added from the worktree is read from there.
+        for (gone, _) in replaced.iter().filter(|(gone, _)| gone != path) {
+            self.note_attributes(gone.as_bstr());
+        }
         self.entries.put(path, item, replaced);
         if let Some(folded) = &mut self.folded {
             folded.insert(path, is_submodule);
@@ -337,7 +827,7 @@ impl<'a> Update<'a> {
     }
 
     fn remove(&mut self, path: &BStr) -> Result<(), Error> {
-        let path = self.composed(path);
+        let path = self.worktree.composed(path);
         let path = path.as_bstr();
         if !self.entries.contains(path) {
             return Err(Error::NotInIndex(path.to_owned()));
@@ -348,6 +838,7 @@ impl<'a> Update<'a> {
         if !self.discard_staged && !self.is_kept_elsewhere(path)? {
             return Err(Error::StagedChanges(path.to_owned()));
         }
+        self.note_attributes(path);
         self.entries.remove(path);
         Ok(())
     }
@@ -371,7 +862,7 @@ impl<'a> Update<'a> {
             return Ok(true);
         }
         self.rules.check(path, item.mode == Mode::SYMLINK)?;
-        let Some(found) = self.lstat(path)? else {
+        let Some(found) = self.worktree.lstat(path)? else {
             return Ok(true);
         };
         if found.kind == Kind::Directory {
@@ -457,72 +948,12 @@ impl<'a> Update<'a> {
                 || is_reparse_point(&metadata)
                 || self.entries.is_submodule(name)
                 // Git takes files below as those of this repository if it tracks some of them.
-                || (is_repository(&absolute) && !self.entries.has_below(name))
+                || (!self.entries.has_below(name) && self.worktree.is_repository(dir)?)
             {
                 return Err(beyond());
             }
         }
         Ok(())
-    }
-
-    /// Refuse a file whose name differs in case only from the one in the index if both names are
-    /// there as separate files, which `core.ignoreCase` says cannot be.
-    fn check_same_file(&self, given: &BStr, path: &BStr) -> Result<(), Error> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let id = |path: &BStr| -> Result<_, Error> {
-                match std::fs::symlink_metadata(worktree_path(self.workdir, path)?) {
-                    Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
-                    Err(err) if is_absent(&err) => Ok(None),
-                    Err(err) => Err(at(path)(err)),
-                }
-            };
-            if let (Some(one), Some(other)) = (id(given)?, id(path)?)
-                && one != other
-            {
-                return Err(Error::Unsupported(format!(
-                    "'{given}' and '{path}', which are different files though core.ignoreCase is \
-                     set"
-                )));
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = (given, path);
-        Ok(())
-    }
-
-    fn lstat(&self, path: &BStr) -> Result<Option<Found>, Error> {
-        let file = worktree_path(self.workdir, path)?;
-        let metadata = match gix::index::fs::Metadata::from_path_no_follow(&file) {
-            Ok(metadata) => metadata,
-            Err(err) if is_absent(&err) => return Ok(None),
-            Err(err) => return Err(at(path)(err)),
-        };
-        let is_reparse_point = cfg!(windows)
-            && std::fs::symlink_metadata(&file)
-                .map(|metadata| is_reparse_point(&metadata))
-                .map_err(at(path))?;
-        let kind = if metadata.is_symlink() {
-            Kind::Symlink
-        } else if is_reparse_point {
-            Kind::Other
-        } else if metadata.is_dir() {
-            Kind::Directory
-        } else if metadata.is_file() {
-            Kind::File
-        } else {
-            Kind::Other
-        };
-        let mut stat =
-            Stat::from_fs(&metadata).map_err(|err| at(path)(std::io::Error::other(err)))?;
-        stat.size = index_size(metadata.len());
-        Ok(Some(Found {
-            executable: metadata.is_executable(),
-            file,
-            kind,
-            stat,
-        }))
     }
 
     /// The mode for the file or symbolic link `found`, as git's `ce_mode_from_stat()` tells it
@@ -602,8 +1033,9 @@ impl<'a> Update<'a> {
         // any other file, which would change the target.
         let data = std::fs::read(&found.file).map_err(at(path))?;
         self.check_attributes(path)?;
-        let (refusal, driver) = quiet_converter(&mut self.quiet_converter, self.quiet, self.index)?
-            .refusal_and_driver(path, &self.drivers, || Ok(false))?;
+        let (refusal, driver) =
+            quiet_converter(&mut self.quiet_converter, self.quiet, &self.attributes)?
+                .refusal_and_driver(path, &self.drivers, || Ok(false))?;
         if refusal.is_some()
             || driver.is_some()
             || self.convert_data(path, &data, Purpose::Compare)? != data
@@ -619,8 +1051,9 @@ impl<'a> Update<'a> {
     fn convert(&mut self, path: &BStr, file: &Path, purpose: Purpose) -> Result<Vec<u8>, Error> {
         self.check_attributes(path)?;
         // git replaces an expanded `$Id$` of a file in the same way as gix, so it is not refused.
-        let (refusal, driver) = quiet_converter(&mut self.quiet_converter, self.quiet, self.index)?
-            .refusal_and_driver(path, &self.drivers, || Ok(false))?;
+        let (refusal, driver) =
+            quiet_converter(&mut self.quiet_converter, self.quiet, &self.attributes)?
+                .refusal_and_driver(path, &self.drivers, || Ok(false))?;
         if let Some(refusal) = refusal {
             return Err(Error::Unsupported(refusal.describe(path)));
         }
@@ -642,12 +1075,14 @@ impl<'a> Update<'a> {
         purpose: Purpose,
     ) -> Result<Vec<u8>, Error> {
         let converter = match purpose {
-            Purpose::Compare => quiet_converter(&mut self.quiet_converter, self.quiet, self.index)?,
+            Purpose::Compare => {
+                quiet_converter(&mut self.quiet_converter, self.quiet, &self.attributes)?
+            }
             Purpose::Store => match &mut self.converter {
                 Some(converter) => converter,
                 None => self.converter.insert(Converter::new(
                     self.repo,
-                    self.index,
+                    &self.attributes,
                     Source::WorktreeThenIdMapping,
                 )?),
             },
@@ -713,7 +1148,15 @@ impl<'a> Update<'a> {
     }
 
     /// Refuse attribute files that apply to `path` and that git reads in another way than gix.
+    ///
+    /// This comes before attributes are looked up, so that they are those of the entries.
     fn check_attributes(&mut self, path: &BStr) -> Result<(), Error> {
+        if std::mem::take(&mut self.attributes_changed) {
+            self.attributes = attribute_entries(&self.entries, self.repo.object_hash());
+            self.converter = None;
+            self.quiet_converter = None;
+            self.checked_dirs.clear();
+        }
         let dirs: Vec<BString> = std::iter::once(BStr::new(""))
             .chain(parents(path))
             .filter(|dir| !self.checked_dirs.contains(*dir))
@@ -739,8 +1182,8 @@ impl<'a> Update<'a> {
         );
         for dir in &dirs {
             let name = engine::attributes_path(dir.as_bstr());
-            if let Some(range) = self.index.entry_range(name.as_bstr()) {
-                for entry in &self.index.entries()[range] {
+            if let Some(range) = self.attributes.entry_range(name.as_bstr()) {
+                for entry in &self.attributes.entries()[range] {
                     index.dangerously_push_entry(
                         entry.stat,
                         entry.id,
@@ -804,12 +1247,19 @@ impl<'a> Update<'a> {
     /// Whether git and gix find out about a change of the file at `path` by its metadata, or it
     /// has the content of `item`.
     fn is_proven(&mut self, path: &BStr, item: &Item) -> Result<bool, Error> {
-        let Some(found) = self.lstat(path)? else {
+        let Some(found) = self.worktree.lstat(path)? else {
             return Ok(true);
         };
-        if !self.has_stat(item, &found.stat) {
+        // The metadata of a symbolic link differs from what git records on Windows.
+        let is_comparable = cfg!(unix) || found.kind != Kind::Symlink;
+        if is_comparable && !self.has_stat(item, &found.stat) {
             return Ok(true);
         }
+        self.has_content(path, item, &found)
+    }
+
+    /// Whether `found` has the content of `item`, as it is or converted without a filter driver.
+    fn has_content(&mut self, path: &BStr, item: &Item, found: &Found) -> Result<bool, Error> {
         let data = match found.kind {
             Kind::Symlink => read_link(&found.file).map_err(at(path))?,
             Kind::File => std::fs::read(&found.file).map_err(at(path))?,
@@ -822,11 +1272,8 @@ impl<'a> Update<'a> {
             return Ok(false);
         }
         self.check_attributes(path)?;
-        let refusal = quiet_converter(&mut self.quiet_converter, self.quiet, self.index)?.refusal(
-            path,
-            &self.drivers,
-            || Ok(false),
-        )?;
+        let refusal = quiet_converter(&mut self.quiet_converter, self.quiet, &self.attributes)?
+            .refusal(path, &self.drivers, || Ok(false))?;
         if refusal.is_some() {
             return Ok(false);
         }
@@ -846,30 +1293,29 @@ fn quiet_converter<'c, 'a>(
     })
 }
 
-/// The error for a failure to read `path` in the worktree.
-fn at(path: &BStr) -> impl Fn(std::io::Error) -> Error {
-    move |source| Error::Worktree {
-        path: Some(path.to_owned()),
-        source,
-    }
+/// An index with the attribute files of `entries` only.
+fn attribute_entries(entries: &Entries, object_hash: gix::hash::Kind) -> gix::index::State {
+    entries.select(object_hash, |path, _| is_attribute_file(path))
 }
 
-/// Whether `dir` is the worktree of a repository. A `.git` file counts even if it leads nowhere,
-/// as it may be that of a submodule in the making.
-fn is_repository(dir: &Path) -> bool {
-    let git = dir.join(".git");
-    match std::fs::metadata(&git) {
-        Ok(metadata) if metadata.is_dir() => gix::discover::is_git(&git).is_ok(),
-        Ok(_) => true,
-        Err(_) => false,
-    }
+/// Whether `path` is that of a `.gitattributes`, in any case, as `core.ignoreCase` has it.
+fn is_attribute_file(path: &BStr) -> bool {
+    path.rsplit(|&byte| byte == b'/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(b".gitattributes"))
+}
+
+fn unreadable(path: &BStr, err: &(dyn std::error::Error + Send + Sync)) -> Error {
+    Error::Unsupported(format!("reading the repository '{path}': {err}"))
 }
 
 fn read_link(link: &Path) -> std::io::Result<Vec<u8>> {
     let target = std::fs::read_link(link)?;
-    gix::path::into_bstr(target)
-        .map(|target| target.into_owned().into())
-        .map_err(std::io::Error::other)
+    let target = gix::path::into_bstr(target).map_err(std::io::Error::other)?;
+    // git reads links with `/` on Windows.
+    Ok(gix::path::to_unix_separators_on_windows(target)
+        .into_owned()
+        .into())
 }
 
 #[cfg(test)]

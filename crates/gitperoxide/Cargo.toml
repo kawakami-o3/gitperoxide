@@ -8,7 +8,8 @@ license.workspace = true
 
 [dependencies]
 # `index`, `attributes` and `status` are for checkout: building and writing the index, reading
-# attributes from the target tree, and comparing the index with the worktree.
+# attributes from the target tree, and comparing the index with the worktree. `excludes` is for
+# adding files to the index without the ignored ones.
 gix = { workspace = true, features = [
     "blocking-http-transport-reqwest",
     "credentials",
@@ -16,6 +17,7 @@ gix = { workspace = true, features = [
     "index",
     "attributes",
     "status",
+    "excludes",
 ] }
 gix-pack.workspace = true
 reqwest.workspace = true
