@@ -46,6 +46,15 @@ fn delete(repo: &Path, path: &str) {
     std::fs::remove_file(repo.join(path)).expect("remove a file");
 }
 
+/// Give the file another modification time, so that metadata proves nothing about it.
+fn outdate(repo: &Path, path: &str) {
+    std::fs::File::options()
+        .write(true)
+        .open(repo.join(path))
+        .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(1000)))
+        .expect("set the modification time");
+}
+
 /// Put a blob of each content into the index at `path`, with its stage.
 fn stage(repo: &Path, path: &str, stages: &[(u32, &str)]) {
     let mut info = String::new();
@@ -193,11 +202,7 @@ fn files_whose_metadata_proves_nothing_are_compared() {
         write(repo, "b", "1\n");
         commit_all(repo);
         for path in ["a.txt", "b"] {
-            std::fs::File::options()
-                .write(true)
-                .open(repo.join(path))
-                .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(1000)))
-                .expect("set the modification time");
+            outdate(repo, path);
         }
     };
     same(NONE, setup, &["a.txt", "b"], false);
@@ -527,7 +532,7 @@ fn a_filter_driver_runs_only_if_allowed() {
         write(repo, "a.x", "1\n");
         write(repo, "plain", "1\n");
         commit_all(repo);
-        write(repo, "a.x", "1\n");
+        outdate(repo, "a.x");
     };
     let config = &[("filter.x.clean", "cat")];
     refused(config, setup, "a.x", unsupported);
@@ -559,7 +564,7 @@ fn an_interruption_deletes_nothing() {
     write(&repo, ".gitattributes", "*.x filter=x\n");
     write(&repo, "a.x", "1\n");
     committed(&repo);
-    write(&repo, "a.x", "1\n");
+    outdate(&repo, "a.x");
     let index = std::fs::read(repo.join(".git/index")).expect("an index");
     // The driver tells that it runs, which it does after the first file was compared.
     let running = dir.path().join("running");
