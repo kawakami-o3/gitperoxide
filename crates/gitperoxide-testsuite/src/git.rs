@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
+use crate::objects::{self, Key, Made, Store};
+
 /// The object format of a repository.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {
     Sha1,
     Sha256,
@@ -363,7 +365,7 @@ pub fn run_with(dir: &Path, args: &[&str], input: &[u8], env: &[(&str, &Path)]) 
 }
 
 /// The kind of a tree entry made by [`tree`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
     /// A regular file (`100644`).
     File,
@@ -377,10 +379,39 @@ pub enum EntryKind {
 
 /// Write a tree with `entries` (kind, path, content) to the object database of the repository at
 /// `dir` and return its id. The index of the repository is not used.
+///
+/// git runs once for the same entries in a process; other repositories get the objects it made.
 pub fn tree(dir: &Path, entries: &[(EntryKind, &str, &str)]) -> String {
-    let scratch = tempfile::tempdir().expect("create temporary directory");
-    let index = scratch.path().join("index");
-    let ids = blobs(dir, scratch.path(), entries);
+    let scratch = || tempfile::tempdir().expect("create temporary directory");
+    let Some(store) = Store::of(dir) else {
+        return make_tree(dir, scratch().path(), entries, None);
+    };
+    let key = Key::tree(store.format, entries);
+    if let Some(made) = objects::find(&key) {
+        made.write(&store.dir);
+        return made.id.clone();
+    }
+    // In an object directory of its own, git writes every object, and no other is there.
+    let scratch = scratch();
+    let new = scratch.path().join("objects");
+    std::fs::create_dir(&new).expect("create an object directory");
+    let id = make_tree(dir, scratch.path(), entries, Some(&new));
+    let made = Made::read_all(id.clone(), &new);
+    made.write(&store.dir);
+    objects::remember(key, made);
+    id
+}
+
+/// Run git for [`tree`], with temporary files in `scratch`. The objects go to the object directory
+/// `objects`, or to that of the repository.
+fn make_tree(
+    dir: &Path,
+    scratch: &Path,
+    entries: &[(EntryKind, &str, &str)],
+    objects: Option<&Path>,
+) -> String {
+    let index = scratch.join("index");
+    let ids = blobs(dir, scratch, entries, objects);
     let mut ids = ids.lines();
     let mut info = String::new();
     for (kind, path, content) in entries {
@@ -396,7 +427,8 @@ pub fn tree(dir: &Path, entries: &[(EntryKind, &str, &str)]) -> String {
         };
         info.push_str(&format!("{mode} {id}\t{path}\n"));
     }
-    let env = [("GIT_INDEX_FILE", index.as_path())];
+    let mut env = vec![("GIT_INDEX_FILE", index.as_path())];
+    env.extend(objects.map(|objects| ("GIT_OBJECT_DIRECTORY", objects)));
     run_with(
         dir,
         &["update-index", "--index-info"],
@@ -406,13 +438,19 @@ pub fn tree(dir: &Path, entries: &[(EntryKind, &str, &str)]) -> String {
     run_with(dir, &["write-tree", "--missing-ok"], b"", &env)
 }
 
-/// Write the content of each entry of `entries` but submodules as a blob to the object database
-/// of the repository at `dir`, with one git process, and return the ids, one per line in order.
+/// Write the content of each entry of `entries` but submodules as a blob to the object directory
+/// `objects`, or to that of the repository at `dir`, with one git process, and return the ids, one
+/// per line in order.
 ///
 /// The contents go to files in `scratch`, as is, and git reads their paths from a file: with the
 /// paths written to a pipe before the ids are read, git would stop once the pipe for the ids is
 /// full, which a tree of some thousand entries does.
-fn blobs(dir: &Path, scratch: &Path, entries: &[(EntryKind, &str, &str)]) -> String {
+fn blobs(
+    dir: &Path,
+    scratch: &Path,
+    entries: &[(EntryKind, &str, &str)],
+    objects: Option<&Path>,
+) -> String {
     let mut paths = String::new();
     for (number, (kind, _, content)) in entries.iter().enumerate() {
         if *kind == EntryKind::Submodule {
@@ -431,6 +469,9 @@ fn blobs(dir: &Path, scratch: &Path, entries: &[(EntryKind, &str, &str)]) -> Str
     let args = ["hash-object", "-w", "--no-filters", "--stdin-paths"];
     let mut cmd = Command::new("git");
     isolate(&mut cmd);
+    if let Some(objects) = objects {
+        cmd.env("GIT_OBJECT_DIRECTORY", objects);
+    }
     let out = cmd
         .current_dir(dir)
         .args(args)
@@ -448,12 +489,30 @@ fn blobs(dir: &Path, scratch: &Path, entries: &[(EntryKind, &str, &str)]) -> Str
 
 /// Create a commit of `tree` with `parents` and `message`, without changing any ref, and return
 /// its id.
+///
+/// As with [`tree`], git runs once for the same arguments in a process, if they are full ids:
+/// others, such as `HEAD` or `main^{tree}`, mean something else in each repository.
 pub fn commit_tree(dir: &Path, tree: &str, parents: &[&str], message: &str) -> String {
     let mut args = vec!["commit-tree", tree, "-m", message];
     for parent in parents {
         args.extend(["-p", parent]);
     }
-    run(dir, &args)
+    let is_full_id =
+        |id: &str| matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let full_ids = is_full_id(tree) && parents.iter().all(|parent| is_full_id(parent));
+    let Some(store) = Store::of(dir).filter(|_| full_ids) else {
+        return run(dir, &args);
+    };
+    let key = Key::Commit(args.iter().map(|arg| (*arg).to_owned()).collect());
+    if let Some(made) = objects::find(&key) {
+        made.write(&store.dir);
+        return made.id.clone();
+    }
+    let id = run(dir, &args);
+    if let Some(made) = Made::read_one(&id, &store.dir) {
+        objects::remember(key, made);
+    }
+    id
 }
 
 /// The id of the empty tree in the object format of the repository at `dir`.
@@ -534,6 +593,114 @@ mod tests {
                 assert_eq!(config(&ours), config(&theirs), "{format:?} bare={bare}");
                 assert!(!config(&ours).is_empty());
             }
+        }
+    }
+
+    /// Trees and commits are the same whether git makes them, for the first repository, or they
+    /// are written from memory, for the second: the objects that git's own commands write to the
+    /// third, with their paths, content and permissions.
+    #[test]
+    fn objects_are_written_again_as_git_makes_them() {
+        for format in Format::ALL {
+            let scratch = tempfile::tempdir().expect("create temporary directory");
+            let submodule = "1".repeat(id_length(format));
+            // Content of this test only, so that no other test has made these objects before.
+            let entries = [
+                (EntryKind::File, "file", "written again\n"),
+                (
+                    EntryKind::Executable,
+                    "dir/run",
+                    "written again, executable\n",
+                ),
+                (EntryKind::Symlink, "dir/sub/link", "written-again"),
+                (EntryKind::File, "nul", "written\0again"),
+                (EntryKind::Submodule, "module", submodule.as_str()),
+            ];
+            // The last two differ in the kind only.
+            let contents = [
+                &entries[..],
+                &[],
+                &[(EntryKind::File, "file", "written again, kind\n")],
+                &[(EntryKind::Executable, "file", "written again, kind\n")],
+            ];
+            let made = ["first", "second"].map(|name| {
+                let repo = scratch.path().join(name);
+                init(&repo, format, false);
+                let trees = contents.map(|entries| tree(&repo, entries));
+                for entries in contents {
+                    assert!(objects::find(&Key::tree(format, entries)).is_some());
+                }
+                let parent = commit_tree(&repo, &trees[1], &[], "written again: parent");
+                let commit = commit_tree(&repo, &trees[0], &[&parent], "written again");
+                run(&repo, &["update-ref", "refs/heads/main", &commit]);
+                fsck(&repo);
+                (trees, parent, commit, listing(&repo.join(".git/objects")))
+            });
+            let repo = scratch.path().join("third");
+            init(&repo, format, false);
+            let trees = contents.map(|entries| {
+                let index = tempfile::tempdir().expect("create temporary directory");
+                let index = index.path().join("index");
+                let env = [("GIT_INDEX_FILE", index.as_path())];
+                let mut info = String::new();
+                for (kind, path, content) in entries {
+                    let args = ["hash-object", "-w", "--no-filters", "--stdin"];
+                    let blob = || run_with(&repo, &args, content.as_bytes(), &[]);
+                    let (mode, id) = match kind {
+                        EntryKind::File => ("100644", blob()),
+                        EntryKind::Executable => ("100755", blob()),
+                        EntryKind::Symlink => ("120000", blob()),
+                        EntryKind::Submodule => ("160000", (*content).to_owned()),
+                    };
+                    info.push_str(&format!("{mode} {id}\t{path}\n"));
+                }
+                let args = ["update-index", "--index-info"];
+                run_with(&repo, &args, info.as_bytes(), &env);
+                run_with(&repo, &["write-tree", "--missing-ok"], b"", &env)
+            });
+            let args = ["commit-tree", &trees[1], "-m", "written again: parent"];
+            let parent = run(&repo, &args);
+            let args = [
+                "commit-tree",
+                &trees[0],
+                "-m",
+                "written again",
+                "-p",
+                &parent,
+            ];
+            let commit = run(&repo, &args);
+            let expected = (trees, parent, commit, listing(&repo.join(".git/objects")));
+            assert_eq!(made[0], expected, "{format:?}: made by git");
+            assert_eq!(made[1], expected, "{format:?}: written from memory");
+        }
+    }
+
+    fn id_length(format: Format) -> usize {
+        match format {
+            Format::Sha1 => 40,
+            Format::Sha256 => 64,
+        }
+    }
+
+    /// A commit whose tree or parent is named by a ref is made in each repository, as the name
+    /// stands for another object there.
+    #[test]
+    fn commits_of_named_objects_are_made_in_each_repository() {
+        for content in ["one\n", "two\n"] {
+            let scratch = tempfile::tempdir().expect("create temporary directory");
+            let repo = scratch.path();
+            init(repo, Format::Sha1, false);
+            let named = tree(repo, &[(EntryKind::File, "file", content)]);
+            let empty = tree(repo, &[]);
+            let parent = commit_tree(repo, &named, &[], "parent");
+            run(repo, &["update-ref", "refs/heads/main", &parent]);
+            let made = |tree: &str, parents: &[&str]| {
+                let commit = commit_tree(repo, tree, parents, "child");
+                run(repo, &["show", "--no-patch", "--format=%T %P", &commit])
+            };
+            assert_eq!(made("main^{tree}", &[]), named, "{content:?}");
+            let expected = format!("{empty} {parent}");
+            assert_eq!(made(&empty, &["main"]), expected, "{content:?}");
         }
     }
 }
