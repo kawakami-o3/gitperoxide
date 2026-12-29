@@ -1143,7 +1143,7 @@ fn classify_fresh(fresh: &Fresh, mode: Mode, same_as_target: bool) -> (Worktree,
 /// see the change once the mark is cleared.
 ///
 /// A file that is unchanged only once converted, such as one whose line endings were changed,
-/// keeps its outdated metadata: whether it is unchanged is not looked at for a kept file. `git
+/// keeps its outdated metadata; one of another size is not even compared where it is kept. `git
 /// status` then compares its content and does not show it. `git switch` records the new metadata.
 /// A racy file that cannot be made again from its blob, such as one to which a filter driver
 /// applies, is smudged: gix-status compared it without the conversion that makes it so, which git

@@ -1203,6 +1203,9 @@ fn hooks_that_cannot_be_read_are_refused_unless_skipped() {
         "[hook \"x\"]\nevent\n",
         "[hook \"x\"]\nevent = post-commit\n",
         "[core]\nhooksPath\n",
+        // Where the hooks for all events of a push are turned off, too.
+        "[hook \"pre-push\"]\nenabled = false\n[hook \"reference-transaction\"]\n\
+         enabled = false\n[core]\nhooksPath\n",
     ] {
         let (_, pushed, refused) = hook_case(&|f| f.configure(&format!("{ORIGIN}{config}")));
         assert!(!pushed, "git fails: {config}");
