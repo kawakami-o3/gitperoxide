@@ -3,7 +3,8 @@ name: CI
 # Runs the tests on Windows for pull requests, as they cannot run on the author's machine, where
 # scripts/check.sh runs everything else (see CONTRIBUTING.md). Started by hand (Actions, CI, Run
 # workflow), it runs them on Windows, or on Linux on x86_64, where timing differs from a local
-# Docker.
+# Docker. On Windows, where starting git is slow, the tests are split into shards that run at the
+# same time.
 on:
   pull_request:
     branches: [main]
@@ -18,7 +19,8 @@ on:
       test_args:
         description: >-
           Arguments for cargo test instead of --workspace, such as
-          "-p gitperoxide-testsuite --test clone", which builds and runs that test binary only
+          "-p gitperoxide-testsuite --test clone", which builds and runs that test binary only.
+          On Windows, they also replace the shards with a single job
         type: string
         default: ""
 
@@ -47,10 +49,10 @@ jobs:
         env:
           TEST_ARGS: ${{ inputs.test_args }}
 
-  test-windows:
+  clippy-windows:
     if: github.event_name == 'pull_request' || inputs.os == 'windows'
     runs-on: windows-2025
-    timeout-minutes: 240
+    timeout-minutes: 30
     steps:
       # Keep line endings as committed, for the sources and the test inputs.
       - run: git config --global core.autocrlf false
@@ -59,11 +61,40 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: ./.github/actions/install-git
       # The whole workspace with the Windows toolchain, the test suite's C dependencies included.
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test-windows:
+    if: github.event_name == 'pull_request' || inputs.os == 'windows'
+    name: test-windows (${{ matrix.shard }})
+    strategy:
+      # Show the failures of every shard, not only the first.
+      fail-fast: false
+      matrix:
+        # The shards of .github/scripts/windows-tests.py, or one job for the given arguments.
+        shard: >-
+          ${{ fromJSON(inputs.test_args && '["test_args"]'
+          || '["checkout", "fetch", "push", "rest"]') }}
+    runs-on: windows-2025
+    # Enough for all the tests in one job, which `test_args` can ask for.
+    timeout-minutes: 120
+    steps:
+      # Keep line endings as committed, for the sources and the test inputs.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The shards share one cache key. `fetch` builds every dependency, libgit2 included.
+          save-if: ${{ matrix.shard == 'fetch' }}
+      - uses: ./.github/actions/install-git
+      - if: ${{ !inputs.test_args }}
+        run: python .github/scripts/windows-tests.py ${{ matrix.shard }}
+        env:
+          SHARD_COUNT: ${{ strategy.job-total }}
       # pwsh splits the arguments into words; `$args` would be PowerShell's own variable.
-      - run: |
+      - if: ${{ inputs.test_args }}
+        run: |
           $testArgs = @(-split $env:TEST_ARGS | Where-Object { $_ })
           if ($testArgs.Count -eq 0) { $testArgs = @('--workspace') }
           cargo test --locked --no-fail-fast @testArgs
