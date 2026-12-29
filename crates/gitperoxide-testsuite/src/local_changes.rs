@@ -192,7 +192,7 @@ impl Item {
         if token == "-" {
             return None;
         }
-        if let Some(n @ (b'1' | b'2' | b'3')) = token.strip_prefix('G').and_then(single_byte) {
+        if let Some(n @ (b'1'..=b'3')) = token.strip_prefix('G').and_then(single_byte) {
             return Some(Item {
                 content: Content::Commit(n - b'0'),
                 kind: Kind::Gitlink,
@@ -301,7 +301,7 @@ impl PathSpec {
                 "EMPTY" => Present::EmptyDirectory,
                 "GF1" => Present::GitFile,
                 other => match other.strip_prefix("SUB").and_then(single_byte) {
-                    Some(n @ (b'1' | b'2' | b'3')) => Present::Clone(n - b'0'),
+                    Some(n @ (b'1'..=b'3')) => Present::Clone(n - b'0'),
                     _ => Item::parse(other).map_or(Present::Absent, Present::Item),
                 },
             },
