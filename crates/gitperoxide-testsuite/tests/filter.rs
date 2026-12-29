@@ -974,9 +974,48 @@ fn converted_files_are_unchanged_once_cleaned() {
     }
 }
 
+/// A file that `clean` makes the blob of is unchanged, as with git, even if it has another size
+/// than the index records. git compares one marked assume-unchanged by its metadata alone, and
+/// refuses it with Force too.
+#[test]
+fn files_of_another_size_are_unchanged_once_cleaned() {
+    let head = target(&[(File, "one.bin", "one\n")]);
+    let changed = target(&[(File, "one.bin", "one changed\n")]);
+    for config in [&BOTH[..], &PROCESS] {
+        let edited = |format| {
+            let repo = Repo::new(format, config, &head, &changed);
+            repo.write("one.bin", "one\n");
+            repo
+        };
+        for how in [How::Switch, How::Detach] {
+            compare(how, edited, &[]);
+        }
+        for how in [
+            How::Tree(checkout::Mode::Safe),
+            How::Tree(checkout::Mode::Force),
+            How::Switch,
+        ] {
+            let assumed = || {
+                let repo = edited(Format::Sha1);
+                git::run(
+                    &repo.path,
+                    &["update-index", "--assume-unchanged", "one.bin"],
+                );
+                repo
+            };
+            let out = with_git(&assumed(), how);
+            assert!(!out.status.success(), "{how:?}: git succeeded");
+            let result = with_gitperoxide(&assumed(), how);
+            assert!(
+                matches!(result, Err(checkout::Error::LocalChanges(_))),
+                "{how:?}: {result:?}"
+            );
+        }
+    }
+}
+
 /// A converted file that was changed is a local change, as with git: in its content, at the
-/// same size or not, or only in its executable bit. A file whose size is not what the index
-/// records is changed without running `clean`, even where `clean` would make the blob of it.
+/// same size or not, or only in its executable bit.
 #[test]
 fn changed_converted_files_are_local_changes() {
     let head = target(&[(File, "one.bin", "one\n")]);
@@ -990,10 +1029,6 @@ fn changed_converted_files_are_local_changes() {
         (
             "other size",
             Box::new(|repo: &Repo| repo.write("one.bin", "smudged\nother\n")),
-        ),
-        (
-            "cleaned the same",
-            Box::new(|repo: &Repo| repo.write("one.bin", "one\n")),
         ),
     ];
     if cfg!(unix) {
@@ -1028,6 +1063,37 @@ fn changed_converted_files_are_local_changes() {
     }
 }
 
+/// git opens a file before it runs `clean`, and takes one that it cannot open for changed.
+#[cfg(unix)]
+#[test]
+fn converted_files_that_cannot_be_read_are_local_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let head = target(&[(File, "one.bin", "one\n")]);
+    let changed = target(&[(File, "one.bin", "one changed\n")]);
+    for config in [&BOTH[..], &PROCESS] {
+        let setup = || {
+            let repo = Repo::new(Format::Sha1, config, &head, &changed);
+            repo.write("one.bin", "one\n");
+            let path = repo.path.join("one.bin");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+            repo
+        };
+        let git_repo = setup();
+        if std::fs::read(git_repo.path.join("one.bin")).is_ok() {
+            // This user may read every file.
+            return;
+        }
+        let out = with_git(&git_repo, How::Switch);
+        assert_eq!(out.status.code(), Some(1), "git refuses");
+        let result = with_gitperoxide(&setup(), How::Switch);
+        assert!(
+            matches!(result, Err(checkout::Error::LocalChanges(_))),
+            "{result:?}"
+        );
+    }
+}
+
 /// A required `clean` that fails stops the checkout where its result counts, and only there:
 /// `git switch` also stops for a file it keeps.
 #[test]
@@ -1050,11 +1116,13 @@ fn failures_of_required_clean_stop_only_where_they_count() {
         ] {
             let repo = Repo::new(Format::Sha1, config, &head, &target(target_files));
             if stops {
-                refused(
-                    &repo,
-                    How::Switch,
-                    |err| matches!(err, checkout::Error::Filter { path, .. } if path == "one.bin"),
-                );
+                let failed = |err: &checkout::Error| match err {
+                    checkout::Error::Filter { path, .. } => path == "one.bin",
+                    _ => false,
+                };
+                refused(&repo, How::Switch, failed);
+                repo.write("one.bin", "of another size\n");
+                refused(&repo, How::Switch, failed);
             } else {
                 with_gitperoxide(&repo, How::Switch).expect("the file is kept");
                 assert_eq!(repo.read("one.bin"), "smudged\none\n");

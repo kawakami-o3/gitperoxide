@@ -8,7 +8,7 @@ had.
 
 The list comes from the test in `tests/local_changes.rs`, which runs every checkout scenario with
 local changes of `gitperoxide-testsuite` (`src/local_changes.rs`) in a SHA-1 repository, once with
-git 2.56 and once with git2 0.20.4 (libgit2 1.9.7, `Repository::checkout_tree` with the target
+git 2.98 and once with git2 0.20.4 (libgit2 1.9.7, `Repository::checkout_tree` with the target
 commit, which writes the index and leaves `HEAD` alone). It compares whether the checkout
 succeeded, `git ls-files -s` afterwards, and the files in the worktree, where the `.git` of a
 nested repository (a submodule's) is compared by whether it is a file or a directory only. The
@@ -173,9 +173,9 @@ attribute files that git reads in another way than gix).
 | `co6_change_attributes`, `co6_attributes_change_unchanged_file`, `co6_touched_conversion_changes` (both modes, except the last with `safe()`, where only the `.gitattributes` differs) | The target changes `* -text` to `* text eol=crlf`, and changes or (with `force()`, a touched file) writes again a file. | Writes the `.gitattributes` and the files with CRLF. gitperoxide refuses the touched file of `co6_touched_conversion_changes` with `force()` as unsupported. | Writes them with LF, by the attributes from before the checkout. |
 | `co6_worktree_attributes` (`safe()`) | The `.gitattributes` of the index has `* -text`, the worktree's `* text eol=crlf`; the target changes a file. | Writes the file with LF, by the index's `.gitattributes`. | Writes it with CRLF, by the worktree's. |
 | `co6_long_line_2048`, `co6_long_line_2048_crlf` (both modes) | The target adds a `.gitattributes` with `* text eol=crlf` and a comment line of 2048 bytes. | Writes the `.gitattributes` with CRLF. gitperoxide refuses it as unsupported. | Writes it with LF. |
-| `co6_written_as_lf` (`safe()`) | A file that git wrote with CRLF was changed to LF; the target changes it. | Refuses: the file is not up to date, as its size differs. | Succeeds and writes the target's file. |
+| `co6_written_as_lf` (`safe()`) | A file that git wrote with CRLF was changed to LF; the target changes it. | git refuses: the file is not up to date. gitperoxide succeeds, as git2 does. | Succeeds and writes the target's file. |
 | `co6_written_as_lf_unchanged` (`force()`) | As `co6_written_as_lf`, the target keeps the file. | Writes the file again with CRLF, as its size differs. | Leaves it with LF. |
-| `co6_ident_rewritten` (`safe()`) | A file that git wrote with `ident` has another id of the same length in its `$Id: <id> $`; the target changes it. | Refuses: the file is not up to date. | Succeeds and writes the target's file. |
+| `co6_ident_rewritten` (`safe()`) | A file that git wrote with `ident` has another id of the same length in its `$Id: <id> $`; the target changes it. | git refuses: the file is not up to date. gitperoxide succeeds, as git2 does. | Succeeds and writes the target's file. |
 | `co6_ident_rewritten_kept` (`force()`) | As `co6_ident_rewritten`, the target keeps the file. | Writes the file again with its id. gitperoxide refuses it as unsupported. | Leaves it as it is. |
 | `co6_touched_crlf` (`safe()`) | A file that git wrote with CRLF was only touched; the target changes it. | git refuses: the file is not up to date. gitperoxide succeeds, as git2 does. | Succeeds and writes the target's file. |
 | `co6_encoding` (both modes) | The target applies `working-tree-encoding=UTF-16`. | Writes the files in UTF-16 with a byte order mark, the `.gitattributes` too. gitperoxide refuses it as unsupported. | Writes them as they are in the blobs. |

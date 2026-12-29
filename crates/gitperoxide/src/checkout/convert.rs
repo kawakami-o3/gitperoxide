@@ -2,7 +2,7 @@
 //! `ident`, done by gix's filter pipeline without filter drivers, and the checks that keep them
 //! the same as git's.
 //!
-//! git 2.56 and gix 0.91 convert the same way for `text`, `eol`, `crlf`, `core.autocrlf`,
+//! git 2.98 and gix 0.91 convert the same way for `text`, `eol`, `crlf`, `core.autocrlf`,
 //! `core.eol` and `ident`, except for the cases these checks refuse: filter drivers, which are
 //! never run, `working-tree-encoding`, an `ident` blob that has `$Id:` in it, and settings and
 //! attribute files that git reads in another way than gix.
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use gix::bstr::{BStr, BString, ByteSlice};
 
 use super::Error;
+use crate::git_config::boolean;
 
 /// git ignores attribute files and blobs of this size or more (`attr.c`, `MAX_ATTR_FILE_SIZE`).
 const MAX_ATTRIBUTE_FILE_SIZE: u64 = 100 * 1024 * 1024;
@@ -286,16 +287,29 @@ fn global_attribute_file_problem(path: &Path) -> Result<Option<String>, Error> {
 }
 
 /// Remove the filter drivers from the configuration of `repo`, and set `core.safecrlf` to false,
-/// in memory only.
+/// in memory only. `core.useNanosec`, which gix knows by another name, is passed on.
 ///
-/// gix-status runs the `clean` driver of a file whose metadata changed, where git compares the
-/// metadata only and runs nothing; without the drivers, nothing is run, and such a file is
-/// compared without its driver. gix-status also fails on a file whose line endings do not
-/// survive a round trip with `core.safecrlf=true`, which git only checks when it writes objects.
+/// gix-status would run the `clean` driver of every file whose metadata, but not its size,
+/// changed. Without the drivers, it runs nothing and compares such a file without its driver, and
+/// the caller decides for which files `clean` runs. gix-status also fails on a file whose line
+/// endings do not survive a round trip with `core.safecrlf=true`, which git only checks when it
+/// writes objects.
 pub(crate) fn without_drivers(repo: &gix::Repository) -> Result<gix::Repository, Error> {
+    let use_nanosec = boolean(
+        repo.config_snapshot().plumbing(),
+        "core",
+        None,
+        "usenanosec",
+    )
+    .map_err(Error::Unsupported)?;
     let mut repo = repo.clone();
     {
         let mut config = repo.config_snapshot_mut();
+        if let Some(on) = use_nanosec {
+            config
+                .set_raw_value("gitoxide.core.useNsec", if on { "true" } else { "false" })
+                .map_err(Error::boxed(Error::Status))?;
+        }
         config
             .set_raw_value("core.safecrlf", "false")
             .map_err(Error::boxed(Error::Status))?;

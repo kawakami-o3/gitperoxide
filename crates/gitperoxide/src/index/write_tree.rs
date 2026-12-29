@@ -25,6 +25,7 @@ pub(super) fn run(
             "repositories with extensions.compatObjectFormat".into(),
         ));
     }
+    crate::git_config::check_storage(config.plumbing()).map_err(Error::Unsupported)?;
     crate::git_config::check_shared_repository(&config).map_err(Error::Unsupported)?;
     if index.object_hash() != repo.object_hash() {
         return Err(Error::Unsupported(format!(

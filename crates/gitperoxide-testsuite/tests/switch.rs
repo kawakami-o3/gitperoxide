@@ -11,9 +11,14 @@
 //! outcomes.
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, SystemTime};
 
 #[cfg(unix)]
 use gitperoxide::gix::bstr::ByteSlice;
+#[cfg(unix)]
+use gitperoxide::{checkout, gix};
 
 use gitperoxide_testsuite::driver::{CheckoutResult, Mode, Refusal};
 use gitperoxide_testsuite::git::{self, Format};
@@ -1059,7 +1064,13 @@ fn bisecting_is_no_operation_in_progress() {
 fn the_state_of_a_branch_is_removed() {
     let setup = |format| {
         let repo = basic(format);
-        for file in ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG"] {
+        for file in [
+            "MERGE_LABELS",
+            "MERGE_MSG",
+            "MERGE_MODE",
+            "MERGE_RR",
+            "SQUASH_MSG",
+        ] {
             repo.write_git_file(file, "state\n");
         }
         repo
@@ -1565,6 +1576,170 @@ fn local_changes_are_kept_refused_or_discarded() {
 fn touched_files_pass() {
     check_scenario("6s1", both_ok(), both_ok());
     check_scenario("6s3", both_ok(), both_ok());
+}
+
+/// `main` and `target` have the file `f` with other content, or `target` has none if `removed`.
+/// `f` is `content` in `main`, converted as `attributes` say, and is then changed to `edit` with
+/// other metadata. The index is not refreshed: git 2.98 would record the metadata of the changed
+/// file, and nothing would be left to compare.
+fn edited(
+    attributes: &'static str,
+    [content, edit]: [&'static str; 2],
+    removed: bool,
+) -> impl Fn(Format) -> Repo {
+    move |format| {
+        let repo = basic(format);
+        repo.git(&["config", "core.autocrlf", "false"]);
+        // Added without conversion, so that the blob is `content` whatever the attributes.
+        repo.write("f", content);
+        repo.git(&["add", "f"]);
+        repo.write(".gitattributes", attributes);
+        repo.git(&["add", ".gitattributes"]);
+        repo.git(&["commit", "--quiet", "-m", "main"]);
+        repo.git(&["branch", "target"]);
+        repo.git(&["switch", "--quiet", "target"]);
+        if removed {
+            repo.git(&["rm", "--quiet", "--force", "f"]);
+        } else {
+            repo.write("f", "other\n");
+            repo.git(&["add", "f"]);
+        }
+        repo.git(&["commit", "--quiet", "-m", "target"]);
+        repo.git(&["switch", "--quiet", "--force", "main"]);
+        std::fs::remove_file(repo.path.join("f")).expect("remove the file");
+        repo.git(&["checkout", "--quiet", "--", "f"]);
+        repo.write("f", edit);
+        set_modified(&repo, "f", LONG_AGO);
+        repo
+    }
+}
+
+/// A time long before any test.
+const LONG_AGO: Duration = Duration::from_secs(1_600_000_000);
+
+fn set_modified(repo: &Repo, path: &str, since_epoch: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(repo.path.join(path))
+        .and_then(|file| file.set_modified(SystemTime::UNIX_EPOCH + since_epoch))
+        .expect("set the modification time");
+}
+
+/// Files whose bytes are not those that git writes for their blobs, but that convert to them.
+const CONVERTING_TO_THE_BLOB: [(&str, &str, [&str; 2]); 6] = [
+    ("CRLF to LF", "f text eol=crlf\n", ["a\nb\n", "a\nb\n"]),
+    ("LF to CRLF", "f text eol=lf\n", ["a\nb\n", "a\r\nb\r\n"]),
+    ("LF to mixed", "f text eol=lf\n", ["a\nb\n", "a\r\nb\n"]),
+    ("CRLF to mixed", "f text eol=crlf\n", ["a\nb\n", "a\nb\r\n"]),
+    (
+        "LF to CRLF, detected",
+        "f text=auto eol=lf\n",
+        ["a\nb\n", "a\r\nb\r\n"],
+    ),
+    ("another id", "f ident\n", ["$Id$\n", "$Id: another $\n"]),
+];
+
+/// Such files are not changed for `git status`, and a switch writes over them or removes them.
+#[test]
+fn files_that_convert_to_their_blobs_are_unchanged() {
+    for (name, attributes, contents) in CONVERTING_TO_THE_BLOB {
+        for removed in [false, true] {
+            println!("{name}, removed: {removed}");
+            let setup = edited(attributes, contents, removed);
+            check(&setup, switch("target"), &[], both_ok(), both_ok());
+        }
+    }
+}
+
+/// git compares files marked assume-unchanged by their metadata alone, with Force too.
+#[test]
+fn assumed_unchanged_files_that_convert_to_their_blobs_are_refused() {
+    for (name, attributes, contents) in CONVERTING_TO_THE_BLOB {
+        println!("{name}");
+        let setup = |format| {
+            let repo = edited(attributes, contents, false)(format);
+            repo.git(&["update-index", "--assume-unchanged", "f"]);
+            repo
+        };
+        let refused = || refused(Refusal::NotUpToDate, "f");
+        // git reports it in another way with Force.
+        let force = Differ(CheckoutResult::Error(String::new()), refused());
+        check(setup, switch("target"), &[], Both(refused()), force);
+    }
+}
+
+#[test]
+fn files_that_do_not_convert_to_their_blobs_are_local_changes() {
+    for (name, attributes, contents) in [
+        ("other text", "f text eol=lf\n", ["a\nb\n", "a\r\nc\r\n"]),
+        ("no conversion", "f -text\n", ["a\nb\n", "a\r\nb\r\n"]),
+        // A blob with CRLF is not converted.
+        (
+            "detected, CRLF",
+            "f text=auto\n",
+            ["a\r\nb\n", "a\r\nb\r\n"],
+        ),
+    ] {
+        println!("{name}");
+        let setup = edited(attributes, contents, false);
+        let refused = Both(refused(Refusal::NotUpToDate, "f"));
+        check(&setup, switch("target"), &[], refused, both_ok());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn files_that_cannot_be_read_are_local_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let edit = ["a\nb\n", "a\r\nb\r\n"];
+    let setup = |format| {
+        let repo = edited("f text eol=lf\n", edit, false)(format);
+        let path = repo.path.join("f");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        repo
+    };
+    for format in Format::ALL {
+        let git = setup(format);
+        if std::fs::read(git.path.join("f")).is_ok() {
+            // This user may read every file.
+            return;
+        }
+        let out = git::output(&git.path, &["switch", "--quiet", "target"]);
+        assert_eq!(out.status.code(), Some(1), "git refuses");
+
+        let repo = setup(format);
+        let opened = gix::open_opts(&repo.path, gix::open::Options::isolated()).expect("open");
+        let name = "refs/heads/target".try_into().expect("a ref name");
+        let result = checkout::switch(&opened, name, checkout::Mode::Safe)
+            .execute(&mut gix::progress::Discard, &AtomicBool::new(false));
+        assert!(
+            matches!(result, Err(checkout::Error::LocalChanges(_))),
+            "{result:?}"
+        );
+    }
+}
+
+/// An edit within the second that the index records, of the same size, shows only with
+/// `core.useNanosec`.
+#[test]
+fn modification_times_are_compared_as_configured() {
+    for (nanoseconds, safe) in [
+        ("false", both_ok()),
+        ("true", Both(refused(Refusal::NotUpToDate, "f"))),
+    ] {
+        let setup = |format| {
+            let repo = edited("f -text\n", ["one\n", "one\n"], false)(format);
+            // Any edit changes this time.
+            repo.git(&["config", "core.trustCTime", "false"]);
+            repo.git(&["config", "core.useNanosec", nanoseconds]);
+            repo.git(&["update-index", "--refresh"]);
+            repo.write("f", "two\n");
+            set_modified(&repo, "f", LONG_AGO + Duration::from_millis(500));
+            repo
+        };
+        check(setup, switch("target"), &[], safe, both_ok());
+    }
 }
 
 #[test]

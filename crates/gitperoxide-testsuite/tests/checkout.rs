@@ -1218,8 +1218,8 @@ fn sparse_checkouts_are_not_supported() {
     });
 }
 
-/// git 2.56 as built for macOS refuses to work in such a repository ("compatibility hash
-/// algorithm support requires Rust"), so the state is compared without it.
+/// git built without Rust refuses to work in such a repository ("compatibility hash algorithm
+/// support requires Rust"), so the state is compared without it.
 #[test]
 fn compat_object_formats_are_not_supported() {
     for format in Format::ALL {
@@ -2257,7 +2257,9 @@ scenarios! {
     // Conversions: files as git wrote them, and local changes of them.
     co6_written_target_changes: "co6_written_target_changes" => ok(), ok();
     co6_written_racy_target_changes: "co6_written_racy_target_changes" => ok(), ok();
-    co6_written_as_lf: "co6_written_as_lf" => both_refuse(NotUpToDate, "a"), ok();
+    // Intended difference: `git read-tree` refuses a file with other metadata than the index
+    // records. `git switch` compares its content first, as gitperoxide does.
+    co6_written_as_lf: "co6_written_as_lf" => Differ(refusal(NotUpToDate, "a"), Seen::Ok), ok();
     co6_written_as_lf_unchanged: "co6_written_as_lf_unchanged" => ok(), ok();
     co6_mixed_rewritten: "co6_mixed_rewritten" => both_refuse(NotUpToDate, "a"), ok();
     co6_safecrlf_not_round_trip: "co6_safecrlf_not_round_trip" => ok(), ok();
@@ -2268,10 +2270,10 @@ scenarios! {
     co6_kept_racy_round_trip: "co6_kept_racy_round_trip" => ok(), ok();
     co6_racy_same: "co6_racy_same" => ok(), ok();
     co6_racy_edited: "co6_racy_edited" => ok(), ok();
-    // A touched file that converts to its blob but has other bytes than git writes for it: Safe
-    // refuses it where the target changes it, and Force where the target keeps it, as it would
-    // be written again (an intended difference).
-    co6_ident_rewritten: "co6_ident_rewritten" => both_refuse(NotUpToDate, "a"), ok();
+    // Intended differences: a touched file that converts to its blob but has other bytes than git
+    // writes for it. Safe writes the target's file over it, as `git switch` does, and Force
+    // refuses it where the target keeps it, as it would be written again.
+    co6_ident_rewritten: "co6_ident_rewritten" => Differ(refusal(NotUpToDate, "a"), Seen::Ok), ok();
     co6_ident_rewritten_kept: "co6_ident_rewritten_kept" => ok(), ours_unsupported();
     // Intended difference: a touched file that git wrote with CRLF can be written again as it
     // is, so gitperoxide keeps it with Safe, as for other touched files.

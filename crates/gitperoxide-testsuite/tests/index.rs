@@ -1262,6 +1262,53 @@ fn state(
     state
 }
 
+/// gix opens such a repository, and would write where git does not look.
+#[test]
+fn nothing_is_written_where_objects_are_stored_elsewhere() {
+    let dir = tempfile::tempdir().expect("create temporary directory");
+    let repo = repository(dir.path(), "repo", Format::Sha1, NONE);
+    std::fs::write(repo.join("new"), "new\n").expect("write file");
+    git::run(&repo, &["config", "core.repositoryFormatVersion", "1"]);
+    git::run(
+        &repo,
+        &["config", "extensions.objectStorage", "files://elsewhere"],
+    );
+    let result = run_ours(&repo, &[Add("new")]);
+    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+    let result = write_tree(&repo);
+    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+    assert!(!repo.join(".git/index").exists());
+    let objects = std::fs::read_dir(repo.join(".git/objects")).expect("list the objects");
+    let mut names: Vec<_> = objects
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["info", "pack"]);
+}
+
+/// An edit within the second that the index records, of the same size, shows only with
+/// `core.useNanosec`.
+#[test]
+fn modification_times_are_compared_as_configured() {
+    for nanoseconds in ["false", "true"] {
+        let config = &[
+            ("core.trustCTime", "false"),
+            ("core.useNanosec", nanoseconds),
+        ];
+        same(
+            config,
+            |repo| {
+                write(repo, "file", "one\n");
+                set_mtime(&repo.join("file"), past());
+                commit_all(repo);
+                write(repo, "file", "two\n");
+                set_mtime(&repo.join("file"), past() + Duration::from_millis(500));
+            },
+            &[Add("file")],
+        );
+    }
+}
+
 #[test]
 fn trees_are_written_from_any_index() {
     for format in Format::ALL {

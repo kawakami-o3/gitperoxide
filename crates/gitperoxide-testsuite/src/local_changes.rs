@@ -1,4 +1,4 @@
-//! Checkout scenarios with local changes: the rows of the table of git 2.56's behaviour
+//! Checkout scenarios with local changes: the rows of the table of git 2.98's behaviour
 //! (`tasks/2026-12-06-design/twoway-table.md`, ids like `1a` or `6s2`) and further scenarios of
 //! blocked paths, unmerged paths, intent-to-add entries, assume-unchanged entries, executable
 //! files and symbolic links.
@@ -2090,12 +2090,17 @@ pub fn all() -> Vec<Scenario> {
         s("co6_written_target_changes", &[crlf, "a L B L L"]),
         s("co6_written_racy_target_changes", &[crlf, "a L B L L"])
             .then(|repo| make_racy(repo, "a")),
-        s("co6_written_as_lf", &[crlf, "a L B L L"]).then(|repo| repo.write("a", "l1\nl2\n")),
+        // Without a refresh, with which git records the metadata of the changed file, as it
+        // converts to the blob.
+        s("co6_written_as_lf", &[crlf, "a L B L L"])
+            .then(|repo| repo.write("a", "l1\nl2\n"))
+            .without_refresh(),
         s(
             "co6_written_as_lf_unchanged",
             &[crlf, "a L L L L", "b A B A A"],
         )
-        .then(|repo| repo.write("a", "l1\nl2\n")),
+        .then(|repo| repo.write("a", "l1\nl2\n"))
+        .without_refresh(),
         s(
             "co6_mixed_rewritten",
             &[

@@ -146,28 +146,27 @@ pub(crate) fn update(
     // `process` starts once, as with git.
     let mut runner: Option<filter::Runner<'_>> = None;
     let mut read_drivers: HashMap<BString, Driver> = HashMap::new();
-    if run_drivers {
-        let compared = Compared {
-            repo,
-            quiet: &quiet,
-            workdir,
-            index: &index,
-            head,
-            target: &target,
-            mode,
-            drivers: &drivers,
-        };
-        let launch = Launcher {
-            metadata: &filters.metadata,
-            should_interrupt,
-        };
-        compare_cleaned(
-            compared,
-            &mut status,
-            (&mut runner, launch),
-            &mut read_drivers,
-        )?;
-    }
+    let compared = Compared {
+        repo,
+        quiet: &quiet,
+        workdir,
+        index: &index,
+        head,
+        target: &target,
+        mode,
+        drivers: &drivers,
+        run_drivers,
+    };
+    let launch = Launcher {
+        metadata: &filters.metadata,
+        should_interrupt,
+    };
+    compare_converted(
+        compared,
+        &mut status,
+        (&mut runner, launch),
+        &mut read_drivers,
+    )?;
     let mut plan = Plan::new(
         &Paths::new(head, &index, &target),
         mode,
@@ -1124,7 +1123,8 @@ impl<'a> RefusalOrder<'a> {
 /// - With [`Mode::Force`] and the path the same in the target tree: unchanged, as git compares
 ///   the content of a racy file and keeps it, and writes a file whose metadata changed again;
 ///   gitperoxide keeps such a touched file only if git would write the same bytes.
-/// - Otherwise: unchanged if the file can be made again from its blob, changed if not.
+/// - Otherwise: unchanged if the file can be made again from its blob or converts to it, changed
+///   if not ([`Fresh::reproducible`]).
 fn classify_fresh(fresh: &Fresh, mode: Mode, same_as_target: bool) -> (Worktree, bool) {
     if mode == Mode::Force && same_as_target {
         (Worktree::Unchanged, !fresh.racy)
@@ -1143,11 +1143,12 @@ fn classify_fresh(fresh: &Fresh, mode: Mode, same_as_target: bool) -> (Worktree,
 /// see the change once the mark is cleared.
 ///
 /// A file that is unchanged only once converted, such as one whose line endings were changed,
-/// keeps its outdated metadata, so that `git status`, which compares the metadata first, keeps
-/// showing it as git does. A racy file that cannot be made again from its blob, such as one to
-/// which a filter driver applies, is smudged: gix-status compared it without the conversion that
-/// makes it so, which git applies. Where the checkout changes `.gitattributes`, kept entries may
-/// be smudged on top of this ([`smudge_kept_entries`]).
+/// keeps its outdated metadata; one of another size is not even compared where it is kept. `git
+/// status` then compares its content and does not show it. `git switch` records the new metadata.
+/// A racy file that cannot be made again from its blob, such as one to which a filter driver
+/// applies, is smudged: gix-status compared it without the conversion that makes it so, which git
+/// applies. Where the checkout changes `.gitattributes`, kept entries may be smudged on top of
+/// this ([`smudge_kept_entries`]).
 fn kept_stat(entry: &gix::index::Entry, seen: Option<&Seen>) -> Stat {
     match seen {
         Some(Seen::Modified { smudge: true, .. }) => Stat {
@@ -1891,7 +1892,7 @@ pub(crate) fn index_size(len: u64) -> u32 {
     }
 }
 
-/// What [`compare_cleaned`] looks at.
+/// What [`compare_converted`] looks at.
 struct Compared<'a, 'repo> {
     repo: &'repo gix::Repository,
     /// `repo` without drivers.
@@ -1902,24 +1903,30 @@ struct Compared<'a, 'repo> {
     target: &'a gix::index::State,
     mode: Mode,
     drivers: &'a HashSet<BString>,
+    /// Whether drivers may run. Files to which one applies are left as they are otherwise.
+    run_drivers: bool,
 }
 
-/// Compare files that a filter driver converts with their blobs once `clean` converted them, as
-/// git compares them, where gix-status, which runs no driver, found them changed or found their
-/// bytes the same as the blob's. A file found the same becomes unchanged.
+/// Compare files with their blobs once converted as git stores them, where gix-status found them
+/// changed or cannot tell: it runs no driver, and takes a file of another size than the index
+/// records for changed. A file found the same becomes unchanged, even if its bytes are not those
+/// that git writes for its blob, such as one with other line endings: `git status` does not show
+/// it, and `git switch` writes over it.
 ///
-/// `clean` runs only where its result changes what the checkout does: with [`Mode::Safe`], for
-/// a file whose index entry is the same as in `HEAD` and that the target changes or removes;
+/// A file is compared only where the result changes what the checkout does: with [`Mode::Safe`],
+/// for a file whose index entry is the same as in `HEAD` and that the target changes or removes;
 /// with [`Mode::Force`], for a file marked assume-unchanged that the target has otherwise.
 /// `git switch` runs `clean` for every file whose metadata changed, and stops if a required one
 /// fails, even for a file it does not write; nothing in git asks for that stop.
 ///
-/// As git does, a file is changed without running `clean` if its executable bit or its kind
-/// changed, or if its size is not what the index records (unless that is zero). The drivers and
-/// line endings are those of the worktree's `.gitattributes`, as git uses them to compare; the
-/// line endings are converted with the index entry's blob, which `text=auto` needs. A driver
-/// that is not required and fails leaves the file to be compared as it is.
-fn compare_cleaned<'a>(
+/// As git does, a file is changed without a comparison if its executable bit or its kind changed.
+/// git compares the metadata only of files marked assume-unchanged. Such a file is changed here
+/// if no driver applies to it, or if its size is not what the index records (unless that is
+/// zero). The drivers and line endings are those of the worktree's `.gitattributes`, as git uses
+/// them to compare; the line endings are converted with the index entry's blob, which `text=auto`
+/// needs. A driver that is not required and fails leaves the file to be compared as it is. A file
+/// that cannot be read stays changed.
+fn compare_converted<'a>(
     compared: Compared<'_, '_>,
     status: &mut HashMap<BString, Seen>,
     (runner, launch): (&mut Option<filter::Runner<'a>>, Launcher<'a>),
@@ -1934,6 +1941,7 @@ fn compare_cleaned<'a>(
         target,
         mode,
         drivers,
+        run_drivers,
     } = compared;
     let stage0 = |state: &gix::index::State, path: &BStr| {
         state
@@ -1952,9 +1960,12 @@ fn compare_cleaned<'a>(
     candidates.sort();
     let mut converter: Option<Converter<'_>> = None;
     let mut temporary: Option<filter::Temporary> = None;
-    let stat_options = repo.stat_options().map_err(Error::boxed(Error::Status))?;
+    let stat_options = quiet.stat_options().map_err(Error::boxed(Error::Status))?;
     let mut unchanged = Vec::new();
     for path in candidates {
+        if launch.should_interrupt.load(Ordering::Relaxed) {
+            return Err(Error::Interrupted);
+        }
         let path = path.as_bstr();
         let Some(entry) =
             index.entry_by_path_and_stage(path, gix::index::entry::Stage::Unconflicted)
@@ -1963,10 +1974,11 @@ fn compare_cleaned<'a>(
         };
         let in_index = Some((entry.id, entry.mode));
         let in_target = stage0(target, path);
+        let assumed = entry.flags.contains(Flags::ASSUME_VALID);
         let matters = in_target != in_index
             && match mode {
                 Mode::Safe => stage0(head, path) == in_index,
-                Mode::Force => entry.flags.contains(Flags::ASSUME_VALID),
+                Mode::Force => assumed,
             };
         if !matters || entry.mode == EntryMode::SYMLINK || entry.mode.is_submodule() {
             continue;
@@ -1979,40 +1991,56 @@ fn compare_cleaned<'a>(
                 gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
             )?),
         };
-        let blob = repo
-            .find_blob(entry.id)
-            .map_err(Error::boxed(Error::Objects))?;
-        let has_id = || Ok(blob.data.find(b"$Id:").is_some());
-        let (refusal, Some(name)) = converter.refusal_and_driver(path, drivers, has_id)? else {
+        // Without the blob, nothing tells that the file is the same.
+        let Ok(blob) = repo.find_blob(entry.id) else {
             continue;
         };
+        let has_id = || Ok(blob.data.find(b"$Id:").is_some());
+        let (refusal, driver) = converter.refusal_and_driver(path, drivers, has_id)?;
         if refusal.is_some() {
             continue;
         }
         let file = worktree_path(workdir, path)?;
-        let metadata = std::fs::symlink_metadata(&file).map_err(Error::Worktree)?;
-        if !metadata.is_file()
-            || (entry.stat.size != 0 && entry.stat.size != index_size(metadata.len()))
-        {
-            continue;
-        }
-        read_driver(repo, read_drivers, name.as_bstr())?;
-        let temporary = match &mut temporary {
-            Some(temporary) => temporary,
-            None => temporary.insert(filter::Temporary::create(repo.git_dir())?),
+        // One that cannot be read is a local change, as with git, whatever converts it.
+        let metadata = match std::fs::symlink_metadata(&file) {
+            Ok(metadata) if metadata.is_file() && std::fs::File::open(&file).is_ok() => metadata,
+            _ => continue,
         };
-        // One file at a time, removed once read.
-        let output = temporary.file(0);
-        let cleaned =
-            launch
-                .runner(repo, runner)?
-                .clean(&read_drivers[&name], path, &file, &output)?;
-        let data = if matches!(cleaned, filter::Cleaned::Converted) {
-            std::fs::read(&output).map_err(Error::Worktree)?
+        let data = if let Some(name) = driver {
+            if !run_drivers {
+                continue;
+            }
+            let other_size = entry.stat.size != 0 && entry.stat.size != index_size(metadata.len());
+            if assumed && other_size {
+                continue;
+            }
+            read_driver(repo, read_drivers, name.as_bstr())?;
+            let temporary = match &mut temporary {
+                Some(temporary) => temporary,
+                None => temporary.insert(filter::Temporary::create(repo.git_dir())?),
+            };
+            // One file at a time, removed once read.
+            let output = temporary.file(0);
+            let cleaned =
+                launch
+                    .runner(repo, runner)?
+                    .clean(&read_drivers[&name], path, &file, &output)?;
+            let data = if matches!(cleaned, filter::Cleaned::Converted) {
+                std::fs::read(&output).map_err(Error::Worktree)?
+            } else {
+                std::fs::read(&file).map_err(Error::Worktree)?
+            };
+            std::fs::remove_file(&output).ok();
+            data
         } else {
-            std::fs::read(&file).map_err(Error::Worktree)?
+            if assumed {
+                continue;
+            }
+            let Ok(data) = std::fs::read(&file) else {
+                continue;
+            };
+            data
         };
-        std::fs::remove_file(&output).ok();
         let converted = converter.convert_to_git(&data, path, &mut |buf| {
             buf.extend_from_slice(&blob.data);
             Ok(Some(()))
@@ -2063,13 +2091,15 @@ struct Fresh {
     /// The metadata matches what the index records, as gix compares it: the entry is racy, which
     /// is why its content was compared.
     racy: bool,
-    /// The file has the bytes of the blob, or of the blob converted for the worktree with the
-    /// attributes gix-status used, so that the blob can make it again. Converting both to what
-    /// git stores is not enough: a file whose line endings were swapped at the same size is
-    /// unchanged that way, and could not be made again. Files to which a filter driver,
-    /// `working-tree-encoding` or `ident` for a blob with `$Id:` applies are never reproducible,
-    /// as gitperoxide does not convert them as git does. Symbolic links that `core.symlinks`
-    /// keeps links are.
+    /// From gix-status: the file has the bytes of the blob, or of the blob converted for the
+    /// worktree with the attributes gix-status used, so that the blob can make it again. This is
+    /// false for a file that only converts to the blob, such as one whose line endings were
+    /// swapped at the same size, and for files to which a filter driver, `working-tree-encoding`
+    /// or `ident` for a blob with `$Id:` applies. Symbolic links that `core.symlinks` keeps links
+    /// are reproducible.
+    ///
+    /// [`compare_converted`] sets it for files that convert to their blobs, which it looks at only
+    /// where the checkout writes over them or removes them.
     reproducible: bool,
 }
 

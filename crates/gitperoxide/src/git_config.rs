@@ -1,5 +1,7 @@
 //! Reading configuration values as git reads them, where gix reads them in another way.
 
+use std::ffi::OsString;
+
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::config::file::SectionRef;
 
@@ -157,16 +159,41 @@ pub(crate) fn boolean(
         .ok_or_else(|| format!("a value of {name}.{key} that git does not read"))
 }
 
-/// Refuse a repository whose refs are not stored in files. gix opens it, but reads no refs and
-/// writes files that git does not read.
-pub(crate) fn check_ref_storage(config: &gix::config::File) -> Result<(), String> {
+/// Refuse a repository whose refs or objects are stored in another way than git's usual files. gix
+/// opens it, but reads none of them and writes files that git does not read.
+pub(crate) fn check_storage(config: &gix::config::File) -> Result<(), String> {
+    check_storage_with(config, |name| std::env::var_os(name))
+}
+
+fn check_storage_with(
+    config: &gix::config::File,
+    variable: impl Fn(&str) -> Option<OsString>,
+) -> Result<(), String> {
     if let Some(entry) = last_entry(config, "extensions", None, "refstorage")?
         && entry.value.is_none_or(|value| value != "files")
     {
         return Err("refs stored in another format than files (extensions.refStorage)".into());
     }
-    if std::env::var_os("GIT_REFERENCE_BACKEND").is_some_and(|value| value != "files") {
-        return Err("refs stored in another format than files (GIT_REFERENCE_BACKEND)".into());
+    // The second is the older name, which git reads without the first.
+    for name in ["GIT_REF_STORAGE_FORMAT", "GIT_REFERENCE_BACKEND"] {
+        if let Some(value) = variable(name) {
+            if value != "files" {
+                return Err(format!("refs stored in another format than files ({name})"));
+            }
+            break;
+        }
+    }
+    if let Some(entry) = last_entry(config, "extensions", None, "objectstorage")?
+        && entry.value.is_none_or(|value| value != "files")
+    {
+        return Err(
+            "objects stored in another format than files (extensions.objectStorage)".into(),
+        );
+    }
+    if variable("GIT_OBJECT_STORAGE_FORMAT").is_some_and(|value| value != "files") {
+        return Err(
+            "objects stored in another format than files (GIT_OBJECT_STORAGE_FORMAT)".into(),
+        );
     }
     Ok(())
 }
@@ -227,6 +254,51 @@ mod tests {
 
     fn parse(text: &str) -> gix::config::File {
         gix::config::File::try_from(text).expect("valid configuration")
+    }
+
+    #[test]
+    fn only_refs_and_objects_in_files_are_read() {
+        type Variables = &'static [(&'static str, &'static str)];
+        let check = |text: &str, variables: Variables| {
+            check_storage_with(&parse(text), |name| {
+                variables
+                    .iter()
+                    .find(|(other, _)| *other == name)
+                    .map(|(_, value)| value.into())
+            })
+        };
+        let cases: [(&str, Variables); 5] = [
+            ("", &[]),
+            (
+                "[extensions]\nrefStorage = files\nobjectStorage = files",
+                &[],
+            ),
+            ("", &[("GIT_REF_STORAGE_FORMAT", "files")]),
+            // The older name does not count next to the newer one.
+            (
+                "",
+                &[
+                    ("GIT_REF_STORAGE_FORMAT", "files"),
+                    ("GIT_REFERENCE_BACKEND", "reftable"),
+                ],
+            ),
+            ("", &[("GIT_OBJECT_STORAGE_FORMAT", "files")]),
+        ];
+        for (text, variables) in cases {
+            assert_eq!(check(text, variables), Ok(()), "{text} {variables:?}");
+        }
+        let cases: [(&str, Variables); 7] = [
+            ("[extensions]\nrefStorage = reftable", &[]),
+            ("[extensions]\nobjectStorage = other", &[]),
+            ("[extensions]\nobjectStorage = files://elsewhere", &[]),
+            ("[extensions]\nobjectStorage", &[]),
+            ("", &[("GIT_REF_STORAGE_FORMAT", "reftable")]),
+            ("", &[("GIT_REFERENCE_BACKEND", "reftable")]),
+            ("", &[("GIT_OBJECT_STORAGE_FORMAT", "other")]),
+        ];
+        for (text, variables) in cases {
+            assert!(check(text, variables).is_err(), "{text} {variables:?}");
+        }
     }
 
     #[test]

@@ -161,7 +161,9 @@ fn directories_above_are_created() {
     git::fsck(&path);
 }
 
-/// File systems may keep the name as it is or compose it, and gix composes it on macOS.
+/// File systems may keep the name as it is or compose it, and gix composes it on macOS. There, `git
+/// fsck` of git 2.98 fails in a directory with such a name, also for a repository that git made, so
+/// the directory is renamed first.
 #[test]
 fn directories_with_decomposed_names_are_used() {
     let f = Fixture::new(Format::Sha1);
@@ -169,7 +171,11 @@ fn directories_with_decomposed_names_are_used() {
     let path = f.dir.path().join("\u{30ab}\u{3099}");
     let outcome = clone(&f.url(), &path, &[], |prepare| prepare).expect("cloned");
     assert!(outcome.checkout.is_some());
-    git::fsck(&path);
+    // Windows renames no directory with open files.
+    drop(outcome);
+    let renamed = f.dir.path().join("renamed");
+    std::fs::rename(&path, &renamed).expect("rename the clone");
+    git::fsck(&renamed);
 }
 
 /// The names of refs are not changed either.

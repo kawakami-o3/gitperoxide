@@ -42,15 +42,16 @@
 //!   lost.
 //! - The branch (or a detached `HEAD`) is moved, with the reflog line `pull --ff-only:
 //!   Fast-forward` for it and for `HEAD`, or `initial pull` for an unborn branch.
-//! - `MERGE_MSG`, `MERGE_MODE` and `MERGE_RR` are removed, except for an unborn branch.
+//! - `MERGE_LABELS`, `MERGE_MSG`, `MERGE_MODE` and `MERGE_RR` are removed, except for an
+//!   unborn branch.
 //!
 //! With [`Mode::Force`], the tree of the commit is checked out over that of `HEAD` with
 //! [`Mode::Force`], also where there is nothing to merge, which then resets the index and the
 //! worktree to `HEAD`. Then `ORIG_HEAD` is set to `HEAD`'s commit (or removed if `HEAD` is
 //! unborn), the branch is moved with the reflog line `reset: moving to <id>`, and
-//! `MERGE_MSG`, `MERGE_MODE`, `MERGE_RR` and `SQUASH_MSG` are removed, as `git reset --hard <id>`
-//! does. Where the commit is `HEAD`'s already, the branch is not written, and the line is added to
-//! the reflog of `HEAD` alone, also as with git.
+//! `MERGE_LABELS`, `MERGE_MSG`, `MERGE_MODE`, `MERGE_RR` and `SQUASH_MSG` are removed, as
+//! `git reset --hard <id>` does. Where the commit is `HEAD`'s already, the branch
+//! is not written, and the line is added to the reflog of `HEAD` alone, also as with git.
 //!
 //! The ref to move is locked before the checkout and set after it, if it still has the value it
 //! had. A reflog line of `ORIG_HEAD` is written where `core.logAllRefUpdates=always` says so or
@@ -152,6 +153,9 @@ use crate::remote_config::{Remote, Remotes};
 
 /// The reflog action of a pull with fast-forwards only, as git names it.
 const ACTION: &str = "pull --ff-only";
+
+/// The files that git removes from the git directory after a merge (`remove_merge_branch_state`).
+const MERGE_STATE: [&str; 4] = ["MERGE_LABELS", "MERGE_MSG", "MERGE_MODE", "MERGE_RR"];
 
 /// What was merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,7 +379,7 @@ impl Before<'_> {
 fn check(repo: &gix::Repository, mode: Mode, skip_hooks: bool) -> Result<Before<'_>, Error> {
     let snapshot = repo.config_snapshot();
     let config = snapshot.plumbing();
-    crate::git_config::check_ref_storage(config).map_err(Error::Unsupported)?;
+    crate::git_config::check_storage(config).map_err(Error::Unsupported)?;
     if repo.workdir().is_none() {
         return Err(Error::Checkout(checkout::Error::NoWorktree));
     }
@@ -588,7 +592,7 @@ impl Merger<'_> {
         match self.mode {
             Mode::Safe => {
                 self.write_orig_head(head).map_err(Error::OrigHead)?;
-                self.remove_state(&["MERGE_MSG", "MERGE_MODE", "MERGE_RR"]);
+                self.remove_state(&MERGE_STATE);
                 Ok((merge, None))
             }
             Mode::Force => {
@@ -672,7 +676,7 @@ impl Merger<'_> {
             });
         }
         self.remove_state(match self.mode {
-            Mode::Safe => &["MERGE_MSG", "MERGE_MODE", "MERGE_RR"][..],
+            Mode::Safe => &MERGE_STATE[..],
             Mode::Force => &checkout::BRANCH_STATE[..],
         });
         Ok((

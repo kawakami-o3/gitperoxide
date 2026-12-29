@@ -63,7 +63,7 @@ pub(super) fn run(
         ));
     }
     let workdir = repo.workdir().ok_or(Error::NoWorktree)?;
-    crate::git_config::check_ref_storage(repo.config_snapshot().plumbing())
+    crate::git_config::check_storage(repo.config_snapshot().plumbing())
         .map_err(Error::Unsupported)?;
     engine::check_repository(repo)?;
     if !skip_hooks && crate::hooks::exists(repo, "post-index-change").map_err(Error::Unsupported)? {
@@ -107,7 +107,7 @@ pub(super) fn run(
         symlinks: fs.symlink,
         ignore_case: fs.ignore_case,
         symlinks_setting: config.boolean("core.symlinks"),
-        stat_options: repo.stat_options().map_err(Error::boxed(Error::Index))?,
+        stat_options: quiet.stat_options().map_err(Error::boxed(Error::Index))?,
         drivers: convert::defined_drivers(&config),
         read_drivers: HashMap::new(),
         converter: None,

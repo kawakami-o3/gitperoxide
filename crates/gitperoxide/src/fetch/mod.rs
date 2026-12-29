@@ -26,8 +26,9 @@
 //!
 //! - gix does not fully trust the repository, such as one owned by another user that
 //!   `safe.directory` does not list, where git refuses to work,
-//! - the refs are stored in another format than files (`extensions.refStorage`, or
-//!   `GIT_REFERENCE_BACKEND`), which gix does not read,
+//! - the refs or objects are stored in another format than files (`extensions.refStorage` and
+//!   `extensions.objectStorage`, or `GIT_REF_STORAGE_FORMAT`, `GIT_REFERENCE_BACKEND` and
+//!   `GIT_OBJECT_STORAGE_FORMAT`), which gix does not read,
 //! - an administration file of a worktree cannot be read, or its `HEAD` is a symbolic link or
 //!   leads to a ref that only that worktree has,
 //! - a setting has a value, or lacks one, on which git fails when it reads it,
@@ -50,7 +51,7 @@
 //!
 //! # Differences from git
 //!
-//! Besides the refusals above, these cases have another result than in git 2.56:
+//! Besides the refusals above, these cases have another result than in git 2.98:
 //!
 //! - Refs are pruned after objects were received, not before, so that a failed fetch removes
 //!   nothing. The branch that `HEAD` of a bare repository points to, and those that worktrees use,

@@ -90,11 +90,12 @@ impl FollowHead {
 
 /// `fetch.prune`, `fetch.pruneTags` and `fetch.followRemoteHEAD`, which count for remotes without
 /// their own settings.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FetchDefaults {
     pub(crate) prune: Option<bool>,
     pub(crate) prune_tags: Option<bool>,
-    pub(crate) follow_head: Option<FollowHead>,
+    /// `Err` without a value, on which git fails once it needs it.
+    pub(crate) follow_head: Result<Option<FollowHead>, String>,
 }
 
 impl FetchDefaults {
@@ -102,11 +103,9 @@ impl FetchDefaults {
         let follow_head = match last_entry(config, "fetch", None, "followremotehead")? {
             Some(Entry {
                 value: Some(value), ..
-            }) => FollowHead::parse(value.as_bstr()),
-            Some(_) => {
-                return Err("fetch.followRemoteHEAD without a value, on which git fails".into());
-            }
-            None => None,
+            }) => Ok(FollowHead::parse(value.as_bstr())),
+            Some(_) => Err("fetch.followRemoteHEAD without a value, on which git fails".into()),
+            None => Ok(None),
         };
         Ok(FetchDefaults {
             prune: boolean(config, "fetch", None, "prune")?,
@@ -200,7 +199,7 @@ impl Remotes {
                 _ => {}
             }
         }
-        // git 2.56 reads `[remote ""]` as remotes called `.url`, `.fetch` and so on, one for each
+        // git 2.98 reads `[remote ""]` as remotes called `.url`, `.fetch` and so on, one for each
         // key, which look like a side effect of how it handles names. They are left out here, after
         // refusing the settings on which git fails.
         out.remotes.retain(|remote| !remote.name.is_empty());
@@ -334,13 +333,18 @@ impl Remote {
                     git_bool(value.as_ref().map(|value| value.as_bstr())) != Some(false);
             }
             "partialclonefilter" => self.partial = true,
+            // git warns about a missing value and ignores an unknown one: the option before stays.
+            "tagopt" => match value.as_ref().map(|value| value.as_bytes()) {
+                Some(b"--no-tags") => self.tags = Tags::None,
+                Some(b"--tags") => self.tags = Tags::All,
+                _ => {}
+            },
             "url"
             | "pushurl"
             | "push"
             | "fetch"
             | "receivepack"
             | "uploadpack"
-            | "tagopt"
             | "followremotehead"
             | "proxy"
             | "proxyauthmethod"
@@ -353,11 +357,6 @@ impl Remote {
                     "url" => add_url(&mut self.urls, value),
                     "pushurl" => add_url(&mut self.push_urls, value),
                     "vcs" => self.vcs = true,
-                    "tagopt" => match value.as_bytes() {
-                        b"--no-tags" => self.tags = Tags::None,
-                        b"--tags" => self.tags = Tags::All,
-                        _ => {}
-                    },
                     "followremotehead" => {
                         if let Some(follow) = FollowHead::parse(value.as_bstr()) {
                             self.follow_head = Some(follow);
@@ -393,7 +392,7 @@ impl Remote {
     /// The remote-tracking ref of the ref `name` of the remote: what the first fetch refspec that
     /// names it and stores it maps it to, unless a negative refspec excludes it.
     ///
-    /// git 2.56 does not follow a negative refspec here next to a refspec with a pattern, though
+    /// git 2.98 does not follow a negative refspec here next to a refspec with a pattern, though
     /// it documents that a ref that matches one is excluded.
     pub(crate) fn tracking_ref(&self, name: &BStr) -> Option<BString> {
         if self
@@ -553,7 +552,7 @@ impl Refspec {
 
     /// The name the refspec stores `name` as, if it matches and stores it.
     ///
-    /// An empty destination stores nothing, like a missing one. git 2.56 does not go on to the next
+    /// An empty destination stores nothing, like a missing one. git 2.98 does not go on to the next
     /// refspec after it.
     pub(crate) fn map(&self, name: &BStr) -> Option<BString> {
         let destination = self.destination.as_ref().filter(|name| !name.is_empty())?;
@@ -844,7 +843,6 @@ mod tests {
             "fetch",
             "receivepack",
             "uploadpack",
-            "tagOpt",
             "followRemoteHEAD",
             "proxy",
             "proxyAuthMethod",
@@ -896,12 +894,24 @@ mod tests {
         }
     }
 
+    /// git goes on as if such a `tagOpt` were not there, with a warning if it has no value.
+    #[test]
+    fn a_missing_or_unknown_tag_option_leaves_the_one_before() {
+        for text in ["tagOpt = --tags\ntagOpt", "tagOpt = --tags\ntagOpt = bogus"] {
+            let config = parse(&format!("[remote \"o\"]\n{text}"));
+            let remotes = Remotes::from_config(&config, SHA1).expect("read");
+            let remote = remotes.find("o".into()).expect("the remote");
+            assert_eq!(remote.tags, Tags::All, "{text}");
+        }
+    }
+
     #[test]
     fn settings_that_git_reads_are_accepted() {
         let id = "ABCDEF7890123456789012345678901234567890";
         let mut accepted: Vec<String> = [
             "[remote \"/x\"]\nurl\nfetch = a..b",
             "[remote \"o\"]\nurl =\ntagOpt = bogus\nmirror\nprune =\nunknown",
+            "[remote \"o\"]\ntagOpt",
             "[branch \"b\"]\ndescription",
             "[url \"a\"]\nunknown",
             "[url]\ninsteadOf",
