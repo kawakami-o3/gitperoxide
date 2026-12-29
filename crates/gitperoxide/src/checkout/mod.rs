@@ -85,7 +85,7 @@
 //!
 //! # Conversions
 //!
-//! Regular and executable files are written converted as git 2.56 converts them: line endings by
+//! Regular and executable files are written converted as git 2.98 converts them: line endings by
 //! the `text`, `eol` and `crlf` attributes, `core.autocrlf` and `core.eol`, and `$Id$` by the
 //! `ident` attribute. gix's filter pipeline makes the conversions, which give the bytes that git
 //! writes. As with git, the attributes of a file to write come from the `.gitattributes` files of
@@ -97,12 +97,12 @@
 //! git, so the pointer files of Git LFS are written as they are where git-lfs is not configured.
 //!
 //! Local changes are found as git finds them, with the attributes of the index and of the
-//! worktree, the worktree first: a file is unchanged if it converts to its blob. A file whose
-//! size differs from the one its entry records is changed, as with git, even if it converts to
-//! the blob, such as a file written with CRLF whose line endings were changed back to LF. A
-//! touched file counts as unchanged only if it has the bytes that git writes for its blob, raw or
-//! converted; one that is unchanged only once converted, such as one whose line endings were
-//! swapped at the same size, counts as changed. With [`Mode::Force`], a touched file that the
+//! worktree, the worktree first: a file is unchanged if it converts to its blob. As with `git
+//! switch`, a checkout writes over such a file, or removes it, even if git writes other bytes for
+//! the blob, such as other line endings or another id in `$Id$`: `git status` does not show it as
+//! changed. Files marked assume-unchanged are the exception, which git compares by their metadata
+//! alone: they are unchanged only if they have the bytes that git writes for their blob, raw or
+//! converted. With [`Mode::Force`], a touched file that the
 //! target tree has as the index has it is kept only if it has the bytes that git writes again for
 //! it with the attributes after the checkout. A checkout that writes, removes or replaces a
 //! `.gitattributes` sets the size of kept entries that may have changed under the new attributes
@@ -176,9 +176,11 @@
 //! cleaned and compared with the blob. `clean` runs only where the result changes what the
 //! checkout does: with [`Mode::Safe`] for a file whose index entry is the one of `HEAD` and that
 //! the target tree changes or removes, with [`Mode::Force`] for one marked assume-unchanged that
-//! the target tree changes. `git switch` also cleans the files it keeps and stops if a required
-//! `clean` fails for one of them; gitperoxide does not. A file whose executable bit or size
-//! changed is changed without running `clean`, as with git. With [`Mode::Force`], a touched file
+//! the target tree changes. It runs for files with real changes too, as only its output tells, and
+//! where a required one fails, the checkout stops. `git switch` also cleans the files it keeps and
+//! stops if a required `clean` fails for one of them; gitperoxide does not. A file whose executable
+//! bit changed is changed without running `clean`, as with git, and so is one marked
+//! assume-unchanged whose size changed. With [`Mode::Force`], a touched file
 //! that a driver converts is written again, as git writes it; a file that was not touched is
 //! kept, as with git, even if it holds a Git LFS pointer.
 //!
@@ -228,7 +230,7 @@
 //! with [`gix::open::Options::isolated()`] does not tell of hooks of the global configuration or
 //! of included files. A checkout is also refused where the settings of hooks do not tell whether
 //! there is one: those on which git fails, `core.hooksPath` below `%(prefix)/`, and any
-//! `includeIf "worktree:"`, which may lead to hooks.
+//! `includeIf "worktree:"` or `includeIf "hostname:"`, which may lead to hooks.
 //!
 //! They are looked for once, before the checkout. A hook that appears while it runs is neither run
 //! nor reported, though git would run it: one that comes with the files of the target tree (a
@@ -347,8 +349,9 @@
 //!   `extensions.compatObjectFormat`
 //! - a hook that git would run, or settings of hooks that do not tell whether there is one,
 //!   without [`Prepare::skip_hooks()`] (see [Hooks](#hooks))
-//! - refs stored in another format than files (`extensions.refStorage`, or
-//!   `GIT_REFERENCE_BACKEND`), which gix does not read
+//! - refs or objects stored in another format than files (`extensions.refStorage` and
+//!   `extensions.objectStorage`, or `GIT_REF_STORAGE_FORMAT`, `GIT_REFERENCE_BACKEND` and
+//!   `GIT_OBJECT_STORAGE_FORMAT`), which gix does not read
 //! - a repository that gix does not fully trust, such as one owned by another user that
 //!   `safe.directory` does not list, also for a checkout without conversions: git refuses to
 //!   work in it, and gix reads only part of its configuration. The trust is the one gix gave the
@@ -428,9 +431,9 @@
 //! moment `HEAD` was locked.
 //!
 //! Then `HEAD` is locked and the checkout runs as for [`tree()`]. Once the index is written, a
-//! line is appended to the reflog of `HEAD`, `HEAD` is written, and `MERGE_MSG`, `MERGE_MODE`,
-//! `MERGE_RR` and `SQUASH_MSG` are removed, as git does. If the checkout fails, `HEAD` is not
-//! changed, where git updates it all the same; if only the reflog or `HEAD` cannot be written,
+//! line is appended to the reflog of `HEAD`, `HEAD` is written, and `MERGE_LABELS`,
+//! `MERGE_MSG`, `MERGE_MODE`, `MERGE_RR` and `SQUASH_MSG` are removed, as git does. If the
+//! checkout fails, `HEAD` is not changed, where git updates it all the same; if only the reflog or `HEAD` cannot be written,
 //! the result is [`Error::HeadNotUpdated`], with the outcome of the checkout. A [`detach()`] at
 //! the commit that a detached `HEAD` has already writes neither `HEAD` nor its reflog, but checks
 //! out the tree and removes the files above, as git does.
@@ -643,7 +646,7 @@ impl Prepare<'_> {
             run_filters,
             skip_hooks,
         } = self;
-        crate::git_config::check_ref_storage(repo.config_snapshot().plumbing())
+        crate::git_config::check_storage(repo.config_snapshot().plumbing())
             .map_err(Error::Unsupported)?;
         match target {
             Target::Tree(tree_ish) => {

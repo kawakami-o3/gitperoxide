@@ -1099,6 +1099,18 @@ fn hooks_are_found_where_git_finds_them() {
             false,
         ),
         (
+            "event turned off, with a file",
+            &[".git/hooks/pre-push"],
+            "[hook \"pre-push\"]\nenabled = false\n".into(),
+            false,
+        ),
+        (
+            "turned on without a value",
+            &[],
+            format!("{hook}enabled = false\nenabled\n"),
+            true,
+        ),
+        (
             "name of an event that is a hook",
             &[],
             format!("{hook}[hook \"pre-push\"]\nenabled = false\ncommand = true\n"),
@@ -1116,15 +1128,18 @@ fn hooks_are_found_where_git_finds_them() {
         assert_eq!(refused, *expected, "{name}");
     }
 
-    // git finds this one too, and gitperoxide cannot tell.
-    let (ran, _, refused) = hook_case(&|f| {
-        std::fs::write(f.client.join(".git/more"), hook).expect("write configuration");
-        let top = git::run(&f.client, &["rev-parse", "--show-toplevel"]);
-        f.configure(&format!(
-            "{ORIGIN}[includeIf \"worktree:{top}\"]\npath = more\n"
-        ));
-    });
-    assert!(ran && refused);
+    // git finds these too, and gitperoxide cannot tell.
+    for condition in ["worktree:{top}", "hostname:*"] {
+        let (ran, _, refused) = hook_case(&|f| {
+            std::fs::write(f.client.join(".git/more"), hook).expect("write configuration");
+            let top = git::run(&f.client, &["rev-parse", "--show-toplevel"]);
+            let condition = condition.replace("{top}", &top);
+            f.configure(&format!(
+                "{ORIGIN}[includeIf \"{condition}\"]\npath = more\n"
+            ));
+        });
+        assert!(ran && refused, "{condition}");
+    }
     let f = Fixture::new(Format::Sha1);
     f.configure(&format!(
         "{ORIGIN}[core]\nhooksPath = %(prefix)/no-such-directory\n"
@@ -1291,7 +1306,7 @@ fn tracking_refs_follow_the_fetch_refspecs_as_git_does() {
     }
 }
 
-/// Intended differences: which remote-tracking refs are updated where git 2.56 does not follow its
+/// Intended differences: which remote-tracking refs are updated where git 2.98 does not follow its
 /// documentation, or a side effect of how it reads the configuration decides.
 #[test]
 fn intended_differences_in_which_tracking_refs_are_updated() {
@@ -1440,7 +1455,6 @@ fn settings_that_git_fails_on_are_refused() {
         "fetch",
         "receivepack",
         "uploadpack",
-        "tagOpt",
         "followRemoteHEAD",
         "proxy",
         "proxyAuthMethod",
@@ -1459,6 +1473,7 @@ fn settings_that_git_fails_on_are_refused() {
     let configure: Vec<String> = [
         "[http]\nfollowRedirects = maybe",
         "[http]\nextraHeader",
+        "[http]\nretryStatusCodes",
         "[protocol \"http\"]\nallow = bogus",
         "[protocol \"http\"]\nallow",
     ]

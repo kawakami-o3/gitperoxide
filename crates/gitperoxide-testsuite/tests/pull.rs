@@ -255,6 +255,16 @@ scenarios! {
             c.git(&["add", "added"]);
         },
     }
+    // `git merge` takes a file that converts to its blob for unchanged.
+    other_line_endings_in_the_way: {
+        client: |c| {
+            track(c);
+            c.git(&["config", "core.autocrlf", "input"]);
+            let file = c.path.join("dir/file");
+            let text = std::fs::read_to_string(&file).expect("read the file");
+            write(c, "dir/file", &text.replace('\n', "\r\n"));
+        },
+    }
     changes_in_the_way: { succeeds: [false, true],
         client: |c| { track(c); write(c, "dir/file", "changed\n"); },
     }
@@ -325,7 +335,13 @@ scenarios! {
 }
 
 fn state_files(client: &Repo) {
-    for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG"] {
+    for name in [
+        "MERGE_LABELS",
+        "MERGE_MSG",
+        "MERGE_MODE",
+        "MERGE_RR",
+        "SQUASH_MSG",
+    ] {
         std::fs::write(client.git_dir.join(name), "x\n").expect("write it");
     }
 }

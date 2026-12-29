@@ -13,14 +13,16 @@
 //! repository was opened; changes made with `config_snapshot_mut()` apply. Three things that gix
 //! reads differently remain: `GIT_CONFIG_PARAMETERS`, with which `git -c` passes settings to the
 //! programs it runs, is not read, and `includeIf "hasconfig:remote.*.url:"` follows gix's rules.
-//! `includeIf "worktree:"`, which is new in git 2.56, is not followed.
+//! `includeIf "worktree:"` and `includeIf "hostname:"`, which are new in git 2.56 and 2.98, are not
+//! followed.
 //!
 //! A push fails with [`Error::Unsupported`] before anything is sent if
 //!
 //! - gix does not fully trust the repository, such as one owned by another user that
 //!   `safe.directory` does not list, where git refuses to work,
-//! - the refs are stored in another format than files (`extensions.refStorage`, or
-//!   `GIT_REFERENCE_BACKEND`), which gix does not read,
+//! - the refs or objects are stored in another format than files (`extensions.refStorage` and
+//!   `extensions.objectStorage`, or `GIT_REF_STORAGE_FORMAT`, `GIT_REFERENCE_BACKEND` and
+//!   `GIT_OBJECT_STORAGE_FORMAT`), which gix does not read,
 //! - the settings of any remote, branch or URL rewrite have a value, or lack one, on which git
 //!   fails when it reads them,
 //! - `remotes.<name>` makes the name a group of remotes, `remote.<name>.vcs` names a program for
@@ -43,7 +45,8 @@
 //! Hooks are looked for with the configuration that the repository was opened with: one opened with
 //! [`gix::open::Options::isolated()`] does not tell of hooks of the global configuration or of
 //! included files. Settings of hooks that cannot be read are those on which git fails,
-//! `core.hooksPath` below `%(prefix)/`, and any `includeIf "worktree:"`, which may lead to hooks.
+//! `core.hooksPath` below `%(prefix)/`, and any `includeIf "worktree:"` or
+//! `includeIf "hostname:"`, which may lead to hooks.
 //!
 //! git runs a `reference-transaction` hook after the remote changed, and stops with the
 //! remote-tracking refs not written if it fails. Unlike `git push --no-verify`,
@@ -129,7 +132,7 @@
 //!
 //! # Differences from git
 //!
-//! Besides the refusals above, these cases have another result than in git 2.56:
+//! Besides the refusals above, these cases have another result than in git 2.98:
 //!
 //! - A ref that matches a negative fetch refspec has no remote-tracking ref. git does not follow
 //!   a negative refspec there in some cases, against its documentation.

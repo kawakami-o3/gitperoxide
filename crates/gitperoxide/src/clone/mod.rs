@@ -103,7 +103,8 @@
 //!   found.
 //! - A hook that comes with the files themselves (a relative `core.hooksPath`) is not run, nor
 //!   reported.
-//! - Refs are stored in files, whatever `init.defaultRefFormat` says, and
+//! - Refs and objects are stored in files, whatever `init.defaultRefStorageFormat`,
+//!   `init.defaultRefFormat` and `init.defaultObjectStorageFormat` say, and
 //!   `init.defaultSubmodulePathConfig` is not followed.
 //! - A tag that the remote's `HEAD` points to is not recorded as `refs/remotes/<name>/HEAD`, and a
 //!   branch called `HEAD` is not fetched, as its tracking ref would have that name.

@@ -46,6 +46,11 @@ impl Settings {
         if remote.prune_tags.or(defaults.prune_tags) == Some(true) {
             refspecs.push(all_tags(repo.object_hash()));
         }
+        // git fails on the setting for all remotes only where it counts.
+        let follow_head = match remote.follow_head {
+            None if !refspecs.is_empty() => defaults.follow_head?,
+            follow_head => follow_head,
+        };
         Ok(Settings {
             refspecs,
             tags: remote.tags,
@@ -53,10 +58,7 @@ impl Settings {
                 .or(remote.prune)
                 .or(defaults.prune)
                 .unwrap_or_default(),
-            follow_head: remote
-                .follow_head
-                .or(defaults.follow_head)
-                .unwrap_or_default(),
+            follow_head: follow_head.unwrap_or_default(),
             merge: merge(remotes, remote.name.as_bstr(), refs),
             algorithm: algorithm(config)?,
             version: version(config)?,

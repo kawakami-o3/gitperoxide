@@ -27,7 +27,13 @@ pub(super) enum Goal {
 }
 
 /// The files that git removes from the git directory after a switch (`remove_branch_state`).
-pub(crate) const BRANCH_STATE: [&str; 4] = ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG"];
+pub(crate) const BRANCH_STATE: [&str; 5] = [
+    "MERGE_LABELS",
+    "MERGE_MSG",
+    "MERGE_MODE",
+    "MERGE_RR",
+    "SQUASH_MSG",
+];
 
 pub(super) fn run(
     repo: &gix::Repository,

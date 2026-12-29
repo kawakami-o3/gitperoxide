@@ -102,7 +102,7 @@ pub(crate) fn check_repository(
                 .into(),
         ));
     }
-    crate::git_config::check_ref_storage(config).map_err(Error::Unsupported)?;
+    crate::git_config::check_storage(config).map_err(Error::Unsupported)?;
     if config.string("extensions.compatObjectFormat").is_some() {
         return Err(Error::Unsupported(
             "repositories with extensions.compatObjectFormat".into(),
@@ -281,6 +281,7 @@ fn check_http_value(key: &str, value: Option<&BStr>) -> Result<(), String> {
         "pinnedpubkey",
         "curloptresolve",
         "proactiveauth",
+        "retrystatuscodes",
     ];
     let fails = if INTS.contains(&key) {
         git_config::git_signed(value, i64::from(i32::MAX)).is_none()
@@ -927,7 +928,7 @@ mod tests {
 
     #[test]
     fn every_http_value_git_fails_on_is_refused() {
-        // How git's `http_options` (http.c, v2.56.1) reads each key.
+        // How git's `http_options` (http.c, v2.98.0-rc1) reads each key.
         enum Read {
             Int,
             SsizeT,

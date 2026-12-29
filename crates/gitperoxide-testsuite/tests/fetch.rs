@@ -373,6 +373,19 @@ scenarios! {
             s.git(&["tag", "of-a-tree", "main^{tree}"]);
         },
     }
+    // git warns about the second one, and goes on with the first.
+    tag_option_without_a_value: {
+        remote: "fetch = +refs/heads/*:refs/remotes/origin/*\ntagOpt = --tags\ntagOpt\n",
+        later: |s| {
+            let commit = s.commit_on(None, "lonely");
+            tag(s, "lonely", &commit);
+        },
+    }
+    // git fails on it only where the remote has no setting of its own.
+    follow_remote_head_without_a_value: {
+        remote: "fetch = +refs/heads/*:refs/remotes/origin/*\nfollowRemoteHEAD = never\n\
+                 [fetch]\nfollowRemoteHEAD\n",
+    }
     no_tags: {
         remote: "fetch = +refs/heads/*:refs/remotes/origin/*\ntagOpt = --no-tags\n",
         later: |s| { tag(s, "v1", "main"); s.commit("refs/heads/main", "c3"); },

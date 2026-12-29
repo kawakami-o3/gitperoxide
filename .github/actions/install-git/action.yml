@@ -17,10 +17,11 @@ runs:
       shell: pwsh
       run: |
         @(
-          'GIT_VERSION=2.56.1'
-          'GIT_SOURCE_SHA256=f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f'
-          'GIT_WINDOWS_URL=https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/PortableGit-2.56.1-64-bit.7z.exe'
-          'GIT_WINDOWS_SHA256=9dd04a608ceb5f6ab32a73709e0ecb159d211da71b697c45ff81f6dd0c6b49c7'
+          # A release candidate, as Git for Windows has it: all systems compare with one version.
+          'GIT_VERSION=2.98.0.rc1'
+          'GIT_SOURCE_SHA256=61d721d14bca3a2dbc9d30e9b6e30e6f1453fbf77f271e1b78741c76b28c58ef'
+          'GIT_WINDOWS_URL=https://github.com/git-for-windows/git/releases/download/v2.98.0-rc1.windows.1/PortableGit-2.98.0-rc1-64-bit.7z.exe'
+          'GIT_WINDOWS_SHA256=a9e693ec8461528e56e20e0b54512510e3f1d6ec8a8ad776feeb3e8380742001'
         ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
     # Linux and macOS: build the release from source, with curl for the HTTP(S) pushes of the
@@ -53,7 +54,7 @@ runs:
         fi
         cd "$RUNNER_TEMP"
         tarball="git-$GIT_VERSION.tar.xz"
-        curl -fsSL -o "$tarball" "https://cdn.kernel.org/pub/software/scm/git/$tarball"
+        curl -fsSL -o "$tarball" "https://cdn.kernel.org/pub/software/scm/git/testing/$tarball"
         if command -v sha256sum > /dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
         echo "$GIT_SOURCE_SHA256  $tarball" | $sum -c -
         tar -xJf "$tarball"

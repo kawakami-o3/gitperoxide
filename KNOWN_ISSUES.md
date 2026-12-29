@@ -52,10 +52,10 @@ the order they are written.
 - **Category:** Deferred
 - **Scenarios:** `several_paths_of_one_include_section_are_read_in_reverse`
 
-### `includeIf "worktree:"`
+### `includeIf "worktree:"` and `includeIf "hostname:"`
 
-gix-config 0.63 does not know the condition `includeIf "worktree:<path>"`, which git has since 2.56,
-and leaves such files out.
+gix-config 0.63 does not know the conditions `includeIf "worktree:<path>"` and
+`includeIf "hostname:<pattern>"`, which git has since 2.56 and 2.98, and leaves such files out.
 
 - **Affects:** Pushes, fetches, clones and checkouts with settings in such a file.
 - **Handling:** Where hooks are looked for, gitperoxide fails with `Error::Unsupported` if the

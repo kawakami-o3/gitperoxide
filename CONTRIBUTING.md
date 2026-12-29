@@ -64,12 +64,12 @@ the two test stages. A stage whose tools are missing is skipped and shown so in 
   `GIT_SOURCE_SHA256` there, and point `CHECK_GIT_DIR` at the directory with its `git`:
 
   ```sh
-  curl -fsSLO https://cdn.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz
-  shasum -a 256 git-2.56.1.tar.xz
-  tar -xJf git-2.56.1.tar.xz
-  make -C git-2.56.1 prefix="$HOME/.local/git-2.56.1" \
+  curl -fsSLO https://cdn.kernel.org/pub/software/scm/git/testing/git-2.98.0.rc1.tar.xz
+  shasum -a 256 git-2.98.0.rc1.tar.xz
+  tar -xJf git-2.98.0.rc1.tar.xz
+  make -C git-2.98.0.rc1 prefix="$HOME/.local/git-2.98.0.rc1" \
     NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 install
-  CHECK_GIT_DIR="$HOME/.local/git-2.56.1/bin" scripts/check.sh --strict
+  CHECK_GIT_DIR="$HOME/.local/git-2.98.0.rc1/bin" scripts/check.sh --strict
   ```
 
 - For the `windows` stage on macOS: the Windows SDK and CRT that
