@@ -43,7 +43,9 @@
 //!   [`Mode::Force`](crate::checkout::Mode::Force). This overwrites files that are in the way. The
 //!   other mode takes the missing index for a staged deletion of everything, and writes nothing.
 //!   Where the repository has submodules and `submodule.recurse` is set, open it with
-//!   `submodule.recurse=false` as an override first.
+//!   `submodule.recurse=false` as an override first. Where the clone was made with
+//!   [`Prepare::skip_hooks()`], use
+//!   [`checkout::Prepare::skip_hooks()`](crate::checkout::Prepare::skip_hooks) too.
 //! - If it is [`checkout::Error::Unsupported`], that fails in
 //!   the same way. Without [`Prepare::run_filters()`], this includes every repository that uses
 //!   Git LFS, where LFS is configured, as its filter is a program. Opened with options that do not
@@ -319,7 +321,8 @@ impl Prepare {
         };
         let repo = reopen()?;
         if !skip_hooks {
-            check_hooks(&repo)?;
+            hooks::refuse(&repo, &["post-checkout", "post-index-change"])
+                .map_err(Error::Unsupported)?;
         }
         let rebase = create::sets_up_rebase(repo.config_snapshot().plumbing())?;
         let default_branch = head::default_branch(repo.config_snapshot().plumbing());
@@ -498,17 +501,6 @@ fn without_user(url: &BStr) -> BString {
             .into(),
         None => url.to_owned(),
     }
-}
-
-fn check_hooks(repo: &gix::Repository) -> Result<(), Error> {
-    for event in ["post-checkout", "post-index-change"] {
-        if hooks::exists(repo, event).map_err(Error::Unsupported)? {
-            return Err(Error::Unsupported(format!(
-                "a {event} hook, which is not run"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Fail if a reflog line is to be written and there is no committer for it, so that this is known

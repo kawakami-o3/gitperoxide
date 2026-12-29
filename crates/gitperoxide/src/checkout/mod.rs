@@ -214,6 +214,33 @@
 //! - An application whose main program is not written in Rust should ignore `SIGPIPE`: writing
 //!   to a driver that died may end the process otherwise.
 //!
+//! # Hooks
+//!
+//! gitperoxide does not run hooks. A checkout fails with [`Error::Unsupported`] before anything is
+//! changed if git would run one, unless [`Prepare::skip_hooks()`] is used, with which it goes on
+//! without them:
+//!
+//! - for [`tree()`], a `post-index-change` hook, as for `git read-tree`
+//! - for [`switch()`] and [`detach()`], a `post-index-change`, `reference-transaction` or
+//!   `post-checkout` hook, also where `HEAD` stays where it is, as for `git switch`
+//!
+//! Hooks are looked for with the configuration that the repository was opened with: one opened
+//! with [`gix::open::Options::isolated()`] does not tell of hooks of the global configuration or
+//! of included files. A checkout is also refused where the settings of hooks do not tell whether
+//! there is one: those on which git fails, `core.hooksPath` below `%(prefix)/`, and any
+//! `includeIf "worktree:"`, which may lead to hooks.
+//!
+//! They are looked for once, before the checkout. A hook that appears while it runs is neither run
+//! nor reported, though git would run it: one that comes with the files of the target tree (a
+//! relative `core.hooksPath`), or one that a filter driver installs.
+//!
+//! The latter is what Git LFS does: `git lfs install` installs a `post-checkout` hook, and so does
+//! `git-lfs` where it converts files. So in a repository with Git LFS, a first [`switch()`] may
+//! succeed, and later ones need [`Prepare::skip_hooks()`]. The hook only makes files with the
+//! `lockable` attribute read-only. An application that uses locks can run `git lfs post-checkout
+//! <old> <new> 1` after the switch, where `<old>` is the commit of `HEAD` before it (the null id
+//! if it was unborn).
+//!
 //! # Submodules
 //!
 //! Submodules (gitlinks, `160000`) are checked out as git checks them out without
@@ -318,6 +345,8 @@
 //!   the checkout, such as `A` and `a/x`, whatever `core.ignoreCase` says
 //! - sparse checkout, entries marked skip-worktree, sparse indexes, and
 //!   `extensions.compatObjectFormat`
+//! - a hook that git would run, or settings of hooks that do not tell whether there is one,
+//!   without [`Prepare::skip_hooks()`] (see [Hooks](#hooks))
 //! - refs stored in another format than files (`extensions.refStorage`, or
 //!   `GIT_REFERENCE_BACKEND`), which gix does not read
 //! - a repository that gix does not fully trust, such as one owned by another user that
@@ -438,18 +467,21 @@
 //!
 //! # How the checkout proceeds
 //!
-//! The index is locked first, and is kept locked until it is written. With the lock held, the
-//! index and `HEAD` are read again, and the checks run in this order: the repository's
-//! configuration, its trust and the system and global attribute files; with Safe, unmerged
-//! entries; the entries of `HEAD`, the index and the target tree; `.gitattributes` files and
-//! links; the worktree, path by path, where unsupported states come before local changes; the
-//! index after the checkout and the conversions of the files to write; and, on Windows, the
-//! length of the paths to write and remove. Then the files of removed paths are removed, along with
-//! directories that become empty, directories in the way of files are replaced, in the order of
-//! the index, and new and changed files are written. Files that do not change are not touched.
-//! Finally the index is written: entries that are kept keep their file metadata and marks
-//! (refreshed where the file is unchanged), entries taken from the target tree get the metadata
-//! of the written file (of a symbolic link itself, not of its target).
+//! Hooks are looked for first, after a check of the repository's configuration, unless they are
+//! skipped. For [`switch()`] and [`detach()`], this comes after the checks of [Switching
+//! branches](#switching-branches) and before `HEAD` is locked. Then the index is locked, and is
+//! kept locked until it is written. With the lock held, the index and `HEAD` are read again, and
+//! the checks run in this order: the repository's configuration, its trust and the system and
+//! global attribute files; with Safe, unmerged entries; the entries of `HEAD`, the index and the
+//! target tree; `.gitattributes` files and links; the worktree, path by path, where unsupported
+//! states come before local changes; the index after the checkout and the conversions of the files
+//! to write; and, on Windows, the length of the paths to write and remove. Then the files of
+//! removed paths are removed, along with directories that become empty, directories in the way of
+//! files are replaced, in the order of the index, and new and changed files are written. Files
+//! that do not change are not touched. Finally the index is written: entries that are kept keep
+//! their file metadata and marks (refreshed where the file is unchanged), entries taken from the
+//! target tree get the metadata of the written file (of a symbolic link itself, not of its
+//! target).
 //! Kept entries keep their mode, also where the file's executable bit differs with
 //! `core.fileMode=false`.
 //!
@@ -523,6 +555,7 @@ pub fn tree(repo: &gix::Repository, tree_ish: impl Into<gix::ObjectId>, mode: Mo
         target: Target::Tree(tree_ish.into()),
         mode,
         run_filters: false,
+        skip_hooks: false,
     }
 }
 
@@ -542,6 +575,7 @@ pub fn switch<'repo>(
         target: Target::Branch(branch.to_owned()),
         mode,
         run_filters: false,
+        skip_hooks: false,
     }
 }
 
@@ -556,6 +590,7 @@ pub fn detach(repo: &gix::Repository, commit: impl Into<gix::ObjectId>, mode: Mo
         target: Target::Detach(commit.into()),
         mode,
         run_filters: false,
+        skip_hooks: false,
     }
 }
 
@@ -565,6 +600,7 @@ pub struct Prepare<'repo> {
     target: Target,
     mode: Mode,
     run_filters: bool,
+    skip_hooks: bool,
 }
 
 /// What a [`Prepare`] checks out.
@@ -583,6 +619,13 @@ impl Prepare<'_> {
         self
     }
 
+    /// Go on without running the hooks git would run, instead of failing with
+    /// [`Error::Unsupported`] if there are any. See the [module documentation](self#hooks).
+    pub fn skip_hooks(mut self, skip: bool) -> Self {
+        self.skip_hooks = skip;
+        self
+    }
+
     /// Check out the tree into the index and the worktree, and for [`switch()`] and [`detach()`]
     /// update `HEAD`.
     ///
@@ -598,6 +641,7 @@ impl Prepare<'_> {
             target,
             mode,
             run_filters,
+            skip_hooks,
         } = self;
         crate::git_config::check_ref_storage(repo.config_snapshot().plumbing())
             .map_err(Error::Unsupported)?;
@@ -605,6 +649,9 @@ impl Prepare<'_> {
             Target::Tree(tree_ish) => {
                 let workdir = repo.workdir().ok_or(Error::NoWorktree)?.to_owned();
                 let target_tree = peel_to_tree(repo, tree_ish)?;
+                if !skip_hooks {
+                    check_hooks(repo, &["post-index-change"])?;
+                }
                 // As `git read-tree -u`, which sends a process only the blob.
                 let filters = engine::Filters {
                     run: run_filters,
@@ -624,6 +671,7 @@ impl Prepare<'_> {
                 repo,
                 switch::Goal::Branch(branch),
                 (mode, run_filters),
+                skip_hooks,
                 progress,
                 should_interrupt,
             ),
@@ -631,11 +679,19 @@ impl Prepare<'_> {
                 repo,
                 switch::Goal::Detach(commit),
                 (mode, run_filters),
+                skip_hooks,
                 progress,
                 should_interrupt,
             ),
         }
     }
+}
+
+/// Refuse the hooks git would run for `events`. What the repository's configuration refuses
+/// whatever the hooks comes first, so that a caller does not skip them in vain.
+fn check_hooks(repo: &gix::Repository, events: &[&str]) -> Result<(), Error> {
+    engine::check_repository(repo)?;
+    crate::hooks::refuse(repo, events).map_err(Error::Unsupported)
 }
 
 /// Check out the tree of `commit` into the new repository `repo`, which has no index. Files that

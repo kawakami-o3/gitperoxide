@@ -419,13 +419,7 @@ fn check(repo: &gix::Repository, mode: Mode, skip_hooks: bool) -> Result<Before<
         if mode == Mode::Safe && head.value.is_some() {
             events.push("post-merge");
         }
-        for event in events {
-            if hooks::exists(repo, event).map_err(Error::Unsupported)? {
-                return Err(Error::Unsupported(format!(
-                    "a {event} hook, which is not run"
-                )));
-            }
-        }
+        hooks::refuse(repo, &events).map_err(Error::Unsupported)?;
     }
 
     let head_tree = checkout::tree_of_head(repo, &head).map_err(Error::Checkout)?;
