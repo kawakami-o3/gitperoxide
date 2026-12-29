@@ -171,6 +171,8 @@ fn directories_with_decomposed_names_are_used() {
     let path = f.dir.path().join("\u{30ab}\u{3099}");
     let outcome = clone(&f.url(), &path, &[], |prepare| prepare).expect("cloned");
     assert!(outcome.checkout.is_some());
+    // Windows renames no directory with open files.
+    drop(outcome);
     let renamed = f.dir.path().join("renamed");
     std::fs::rename(&path, &renamed).expect("rename the clone");
     git::fsck(&renamed);

@@ -289,9 +289,9 @@ fn global_attribute_file_problem(path: &Path) -> Result<Option<String>, Error> {
 /// Remove the filter drivers from the configuration of `repo`, and set `core.safecrlf` to false,
 /// in memory only. `core.useNanosec`, which gix knows by another name, is passed on.
 ///
-/// gix-status runs the `clean` driver of a file whose metadata changed, where git compares the
-/// metadata only and runs nothing; without the drivers, nothing is run, and such a file is
-/// compared without its driver. gix-status also fails on a file whose line endings do not
+/// gix-status would run the `clean` driver of every file whose metadata changed. Without the
+/// drivers, it runs nothing and compares such a file without its driver, and the checkout decides
+/// for which files `clean` runs. gix-status also fails on a file whose line endings do not
 /// survive a round trip with `core.safecrlf=true`, which git only checks when it writes objects.
 pub(crate) fn without_drivers(repo: &gix::Repository) -> Result<gix::Repository, Error> {
     let use_nanosec = boolean(

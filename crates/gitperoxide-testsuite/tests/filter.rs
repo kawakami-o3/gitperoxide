@@ -1063,6 +1063,37 @@ fn changed_converted_files_are_local_changes() {
     }
 }
 
+/// git opens a file before it runs `clean`, and takes one that it cannot open for changed.
+#[cfg(unix)]
+#[test]
+fn converted_files_that_cannot_be_read_are_local_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let head = target(&[(File, "one.bin", "one\n")]);
+    let changed = target(&[(File, "one.bin", "one changed\n")]);
+    for config in [&BOTH[..], &PROCESS] {
+        let setup = || {
+            let repo = Repo::new(Format::Sha1, config, &head, &changed);
+            repo.write("one.bin", "one\n");
+            let path = repo.path.join("one.bin");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+            repo
+        };
+        let git_repo = setup();
+        if std::fs::read(git_repo.path.join("one.bin")).is_ok() {
+            // This user may read every file.
+            return;
+        }
+        let out = with_git(&git_repo, How::Switch);
+        assert_eq!(out.status.code(), Some(1), "git refuses");
+        let result = with_gitperoxide(&setup(), How::Switch);
+        assert!(
+            matches!(result, Err(checkout::Error::LocalChanges(_))),
+            "{result:?}"
+        );
+    }
+}
+
 /// A required `clean` that fails stops the checkout where its result counts, and only there:
 /// `git switch` also stops for a file it keeps.
 #[test]
@@ -1085,11 +1116,13 @@ fn failures_of_required_clean_stop_only_where_they_count() {
         ] {
             let repo = Repo::new(Format::Sha1, config, &head, &target(target_files));
             if stops {
-                refused(
-                    &repo,
-                    How::Switch,
-                    |err| matches!(err, checkout::Error::Filter { path, .. } if path == "one.bin"),
-                );
+                let failed = |err: &checkout::Error| match err {
+                    checkout::Error::Filter { path, .. } => path == "one.bin",
+                    _ => false,
+                };
+                refused(&repo, How::Switch, failed);
+                repo.write("one.bin", "of another size\n");
+                refused(&repo, How::Switch, failed);
             } else {
                 with_gitperoxide(&repo, How::Switch).expect("the file is kept");
                 assert_eq!(repo.read("one.bin"), "smudged\none\n");

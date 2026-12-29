@@ -1277,6 +1277,13 @@ fn nothing_is_written_where_objects_are_stored_elsewhere() {
     assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
     let result = write_tree(&repo);
     assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+    assert!(!repo.join(".git/index").exists());
+    let objects = std::fs::read_dir(repo.join(".git/objects")).expect("list the objects");
+    let mut names: Vec<_> = objects
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["info", "pack"]);
 }
 
 /// An edit within the second that the index records, of the same size, shows only with

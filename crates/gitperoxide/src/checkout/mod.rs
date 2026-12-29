@@ -96,18 +96,18 @@
 //! names no filter driver of the configuration, has no value or is unset does nothing, as with
 //! git, so the pointer files of Git LFS are written as they are where git-lfs is not configured.
 //!
-//! Local changes are found as git finds them, with the attributes of the index and of the
-//! worktree, the worktree first: a file is unchanged if it converts to its blob. As with `git
-//! switch`, a checkout writes over such a file, or removes it, even if git writes other bytes for
-//! the blob, such as other line endings or another id in `$Id$`: `git status` does not show it as
-//! changed. Files marked assume-unchanged are the exception, which git compares by their metadata
-//! alone: they are unchanged only if they have the bytes that git writes for their blob, raw or
-//! converted. With [`Mode::Force`], a touched file that the
-//! target tree has as the index has it is kept only if it has the bytes that git writes again for
-//! it with the attributes after the checkout. A checkout that writes, removes or replaces a
-//! `.gitattributes` sets the size of kept entries that may have changed under the new attributes
-//! to zero ("smudges" them), so that `git status` compares their content and shows a change
-//! that git shows; this smudges more entries than git, which compares some of them again.
+//! Local changes are found as git finds them, with the attributes of the index and of the worktree,
+//! the worktree first: a file is unchanged if it converts to its blob. As with `git switch`, a
+//! checkout writes over such a file, or removes it, even if git writes other bytes for the blob,
+//! such as other line endings or another id in `$Id$`: `git status` does not show it as changed.
+//! Files marked assume-unchanged are the exception, which git compares by their metadata alone:
+//! they are unchanged only if they have the bytes that git writes for their blob, raw or converted.
+//! With [`Mode::Force`], a touched file that the target tree has as the index has it is kept only
+//! if it has the bytes that git writes again for it with the attributes after the checkout. A
+//! checkout that writes, removes or replaces a `.gitattributes` sets the size of kept entries that
+//! may have changed under the new attributes to zero ("smudges" them), so that `git status`
+//! compares their content and shows a change that git shows; this smudges more entries than git,
+//! which compares some of them again.
 //!
 //! The conversion settings are read from the configuration of the [`gix::Repository`] passed in:
 //! the files and environment that the options it was opened with let it read. A repository
@@ -173,16 +173,16 @@
 //!
 //! Local changes of the files a driver converts are found as git finds them, with `clean`:
 //! gix-status runs no driver, so where it finds such a file changed, or as its blob, the file is
-//! cleaned and compared with the blob. `clean` runs only where the result changes what the
-//! checkout does: with [`Mode::Safe`] for a file whose index entry is the one of `HEAD` and that
-//! the target tree changes or removes, with [`Mode::Force`] for one marked assume-unchanged that
-//! the target tree changes. It runs for files with real changes too, as only its output tells, and
-//! where a required one fails, the checkout stops. `git switch` also cleans the files it keeps and
-//! stops if a required `clean` fails for one of them; gitperoxide does not. A file whose executable
-//! bit changed is changed without running `clean`, as with git, and so is one marked
-//! assume-unchanged whose size changed. With [`Mode::Force`], a touched file
-//! that a driver converts is written again, as git writes it; a file that was not touched is
-//! kept, as with git, even if it holds a Git LFS pointer.
+//! cleaned and compared with the blob. `clean` runs only where the result changes what the checkout
+//! does: with [`Mode::Safe`] for a file whose index entry is the one of `HEAD` and that the target
+//! tree changes or removes, with [`Mode::Force`] for one marked assume-unchanged that the target
+//! tree changes. It runs for files with real changes too, as only its output tells, and where a
+//! required one fails, the checkout stops. `git switch` also cleans the files it keeps and stops if
+//! a required `clean` fails for one of them; gitperoxide does not. A file whose executable bit
+//! changed is changed without running `clean`, as with git, and so is one marked assume-unchanged
+//! whose size changed. With [`Mode::Force`], a touched file that a driver converts is written
+//! again, as git writes it; a file that was not touched is kept, as with git, even if it holds a
+//! Git LFS pointer.
 //!
 //! Git LFS works this way where its driver is in the configuration the repository is opened
 //! with, such as `filter.lfs.process = git-lfs filter-process` and `filter.lfs.required =
@@ -381,6 +381,7 @@
 //!   store as `.gitattributes` (such as `.GITATTRIBUTES`), and a file to write in a directory
 //!   that a filesystem may store as one with a `.gitattributes` under another name, whatever
 //!   `core.ignoreCase` says
+//! - a `core.useNanosec` that is not a boolean, on which git fails
 //! - settings that git reads in another way than gix: `core.autocrlf`, `core.safecrlf` or
 //!   `core.eol` without a value, or with a value that gix does not read strictly (such as
 //!   `bogus`, on which git fails, or `INPUT`), in any file of the configuration
@@ -430,13 +431,13 @@
 //! tree. So does a branch that `HEAD` leads to whose value changed between the checks and the
 //! moment `HEAD` was locked.
 //!
-//! Then `HEAD` is locked and the checkout runs as for [`tree()`]. Once the index is written, a
-//! line is appended to the reflog of `HEAD`, `HEAD` is written, and `MERGE_LABELS`,
-//! `MERGE_MSG`, `MERGE_MODE`, `MERGE_RR` and `SQUASH_MSG` are removed, as git does. If the
-//! checkout fails, `HEAD` is not changed, where git updates it all the same; if only the reflog or `HEAD` cannot be written,
-//! the result is [`Error::HeadNotUpdated`], with the outcome of the checkout. A [`detach()`] at
-//! the commit that a detached `HEAD` has already writes neither `HEAD` nor its reflog, but checks
-//! out the tree and removes the files above, as git does.
+//! Then `HEAD` is locked and the checkout runs as for [`tree()`]. Once the index is written, a line
+//! is appended to the reflog of `HEAD`, `HEAD` is written, and `MERGE_LABELS`, `MERGE_MSG`,
+//! `MERGE_MODE`, `MERGE_RR` and `SQUASH_MSG` are removed, as git does. If the checkout fails,
+//! `HEAD` is not changed, where git updates it all the same; if only the reflog or `HEAD` cannot be
+//! written, the result is [`Error::HeadNotUpdated`], with the outcome of the checkout. A
+//! [`detach()`] at the commit that a detached `HEAD` has already writes neither `HEAD` nor its
+//! reflog, but checks out the tree and removes the files above, as git does.
 //!
 //! The reflog line is written as git writes it, where `core.logAllRefUpdates` asks for one or
 //! `logs/HEAD` exists: `checkout: moving from <old> to <new>`, where `<old>` is the short name of

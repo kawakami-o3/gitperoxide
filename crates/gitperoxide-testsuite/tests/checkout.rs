@@ -1218,8 +1218,8 @@ fn sparse_checkouts_are_not_supported() {
     });
 }
 
-/// git 2.56 as built for macOS refuses to work in such a repository ("compatibility hash
-/// algorithm support requires Rust"), so the state is compared without it.
+/// git built without Rust refuses to work in such a repository ("compatibility hash algorithm
+/// support requires Rust"), so the state is compared without it.
 #[test]
 fn compat_object_formats_are_not_supported() {
     for format in Format::ALL {

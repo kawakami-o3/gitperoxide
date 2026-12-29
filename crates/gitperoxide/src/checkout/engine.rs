@@ -1123,7 +1123,8 @@ impl<'a> RefusalOrder<'a> {
 /// - With [`Mode::Force`] and the path the same in the target tree: unchanged, as git compares
 ///   the content of a racy file and keeps it, and writes a file whose metadata changed again;
 ///   gitperoxide keeps such a touched file only if git would write the same bytes.
-/// - Otherwise: unchanged if the file can be made again from its blob, changed if not.
+/// - Otherwise: unchanged if the file can be made again from its blob or converts to it, changed
+///   if not ([`Fresh::reproducible`]).
 fn classify_fresh(fresh: &Fresh, mode: Mode, same_as_target: bool) -> (Worktree, bool) {
     if mode == Mode::Force && same_as_target {
         (Worktree::Unchanged, !fresh.racy)
@@ -1142,11 +1143,12 @@ fn classify_fresh(fresh: &Fresh, mode: Mode, same_as_target: bool) -> (Worktree,
 /// see the change once the mark is cleared.
 ///
 /// A file that is unchanged only once converted, such as one whose line endings were changed,
-/// keeps its outdated metadata, so that `git status`, which compares the metadata first, keeps
-/// showing it as git does. A racy file that cannot be made again from its blob, such as one to
-/// which a filter driver applies, is smudged: gix-status compared it without the conversion that
-/// makes it so, which git applies. Where the checkout changes `.gitattributes`, kept entries may
-/// be smudged on top of this ([`smudge_kept_entries`]).
+/// keeps its outdated metadata: whether it is unchanged is not looked at for a kept file. `git
+/// status` then compares its content and does not show it. `git switch` records the new metadata.
+/// A racy file that cannot be made again from its blob, such as one to which a filter driver
+/// applies, is smudged: gix-status compared it without the conversion that makes it so, which git
+/// applies. Where the checkout changes `.gitattributes`, kept entries may be smudged on top of
+/// this ([`smudge_kept_entries`]).
 fn kept_stat(entry: &gix::index::Entry, seen: Option<&Seen>) -> Stat {
     match seen {
         Some(Seen::Modified { smudge: true, .. }) => Stat {
@@ -2089,13 +2091,15 @@ struct Fresh {
     /// The metadata matches what the index records, as gix compares it: the entry is racy, which
     /// is why its content was compared.
     racy: bool,
-    /// The file has the bytes of the blob, or of the blob converted for the worktree with the
-    /// attributes gix-status used, so that the blob can make it again. Converting both to what
-    /// git stores is not enough: a file whose line endings were swapped at the same size is
-    /// unchanged that way, and could not be made again. Files to which a filter driver,
-    /// `working-tree-encoding` or `ident` for a blob with `$Id:` applies are never reproducible,
-    /// as gitperoxide does not convert them as git does. Symbolic links that `core.symlinks`
-    /// keeps links are.
+    /// From gix-status: the file has the bytes of the blob, or of the blob converted for the
+    /// worktree with the attributes gix-status used, so that the blob can make it again. This is
+    /// false for a file that only converts to the blob, such as one whose line endings were
+    /// swapped at the same size, and for files to which a filter driver, `working-tree-encoding`
+    /// or `ident` for a blob with `$Id:` applies. Symbolic links that `core.symlinks` keeps links
+    /// are reproducible.
+    ///
+    /// [`compare_converted`] sets it for files that convert to their blobs, which it looks at only
+    /// where the checkout writes over them or removes them.
     reproducible: bool,
 }
 

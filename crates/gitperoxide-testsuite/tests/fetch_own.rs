@@ -815,6 +815,18 @@ fn unsupported_settings_are_refused_before_connecting() {
         assert!(matches!(err, Error::Unsupported(_)), "{text}: {err:?}");
         assert!(!err.to_string().contains("pass@"), "{err}");
     }
+    // The refspec of `pruneTags` counts as one of the remote.
+    let f = Fixture::new(Format::Sha1);
+    f.client
+        .git(&["config", "--unset-all", "remote.origin.fetch"]);
+    f.client.configure(
+        "[remote \"origin\"]\nprune = true\npruneTags = true\n[fetch]\nfollowRemoteHEAD\n",
+    );
+    let out = git::output(&f.client.path, &["fetch", "--quiet", "origin"]);
+    assert!(!out.status.success(), "git succeeded");
+    let err = f.assert_refused("fetch.followRemoteHEAD with pruneTags alone");
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+
     let f = Fixture::new(Format::Sha1);
     let of = |name: &str| fetch(&f.client.path, name, |prepare| prepare).expect_err("refused");
     assert!(matches!(of("gone"), Error::RemoteNotFound));

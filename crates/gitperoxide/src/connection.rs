@@ -978,6 +978,7 @@ mod tests {
             ("retryafter", Int),
             ("maxretries", Int),
             ("maxretrytime", Int),
+            ("retrystatuscodes", NeedsValue),
             ("unknownkey", Anything),
         ];
         for (key, read) in keys {

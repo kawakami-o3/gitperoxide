@@ -333,7 +333,7 @@ impl Remote {
                     git_bool(value.as_ref().map(|value| value.as_bstr())) != Some(false);
             }
             "partialclonefilter" => self.partial = true,
-            // git warns about a missing or unknown value, and goes on without it.
+            // git warns about a missing value and ignores an unknown one: the option before stays.
             "tagopt" => match value.as_ref().map(|value| value.as_bytes()) {
                 Some(b"--no-tags") => self.tags = Tags::None,
                 Some(b"--tags") => self.tags = Tags::All,
@@ -894,7 +894,7 @@ mod tests {
         }
     }
 
-    /// git warns about such a `tagOpt`, and goes on as if it were not there.
+    /// git goes on as if such a `tagOpt` were not there, with a warning if it has no value.
     #[test]
     fn a_missing_or_unknown_tag_option_leaves_the_one_before() {
         for text in ["tagOpt = --tags\ntagOpt", "tagOpt = --tags\ntagOpt = bogus"] {

@@ -18,7 +18,10 @@ pub(crate) fn exists(repo: &gix::Repository, event: &str) -> Result<bool, String
     Ok(match configured(config, event)? {
         Configured::Hook => true,
         Configured::NoHook => has_file(repo, config, event)?,
-        Configured::Disabled => false,
+        Configured::Disabled => {
+            hooks_path(config)?;
+            false
+        }
     })
 }
 
@@ -58,6 +61,17 @@ fn check_includes(config: &gix::config::File) -> Result<(), String> {
     }
 }
 
+/// The value of `core.hooksPath`.
+fn hooks_path(config: &gix::config::File) -> Result<Option<BString>, String> {
+    match last_entry(config, "core", None, "hookspath")? {
+        None => Ok(None),
+        Some(entry) => match entry.value {
+            None => Err("core.hooksPath without a value, on which git fails".into()),
+            Some(value) => Ok(Some(value)),
+        },
+    }
+}
+
 fn has_file(
     repo: &gix::Repository,
     config: &gix::config::File,
@@ -66,12 +80,9 @@ fn has_file(
     let default = || repo.common_dir().join("hooks");
     // A relative path starts at the top of the worktree, where git runs hooks.
     let top = repo.workdir().unwrap_or(repo.git_dir());
-    let dir = match last_entry(config, "core", None, "hookspath")? {
+    let dir = match hooks_path(config)? {
         None => default(),
-        Some(entry) => {
-            let value = entry
-                .value
-                .ok_or("core.hooksPath without a value, on which git fails")?;
+        Some(value) => {
             match value.strip_prefix(b":(optional)") {
                 Some(b"") => default(),
                 Some(path) => {
@@ -235,6 +246,21 @@ mod tests {
     fn read(text: &str) -> Result<Configured, String> {
         let config: gix::config::File = text.parse().expect("valid configuration");
         configured(&config, "reference-transaction")
+    }
+
+    #[test]
+    fn a_hooks_path_without_a_value_is_refused() {
+        for (text, expected) in [
+            ("[core]\n", Ok(None)),
+            ("[core]\n\thooksPath = h\n", Ok(Some("h".into()))),
+            (
+                "[core]\n\thooksPath\n",
+                Err("core.hooksPath without a value, on which git fails".into()),
+            ),
+        ] {
+            let config: gix::config::File = text.parse().expect("valid configuration");
+            assert_eq!(hooks_path(&config), expected, "{text}");
+        }
     }
 
     #[test]

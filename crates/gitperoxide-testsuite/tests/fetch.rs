@@ -386,6 +386,10 @@ scenarios! {
         remote: "fetch = +refs/heads/*:refs/remotes/origin/*\nfollowRemoteHEAD = never\n\
                  [fetch]\nfollowRemoteHEAD\n",
     }
+    // Without refspecs, git does not look at it.
+    follow_remote_head_without_a_value_or_refspecs: {
+        remote: "[fetch]\nfollowRemoteHEAD\n",
+    }
     no_tags: {
         remote: "fetch = +refs/heads/*:refs/remotes/origin/*\ntagOpt = --no-tags\n",
         later: |s| { tag(s, "v1", "main"); s.commit("refs/heads/main", "c3"); },
