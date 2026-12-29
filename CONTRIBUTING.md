@@ -33,14 +33,19 @@ the two test stages. A stage whose tools are missing is skipped and shown so in 
 
 ## What CI runs
 
-- `CI`: the tests on Windows, which cannot run locally, for every pull request to `main` that
-  changes more than Markdown files and licenses. They take about an hour. Another push to the pull
-  request starts them again and cancels the previous run.
+- `CI`: clippy and the tests on Windows, where the tests cannot run locally, for every pull request
+  to `main` that changes more than Markdown files and licenses. Another push to the pull request
+  starts them again and cancels the previous run.
+
+  The tests start git many thousands of times, which is slow on Windows: in one job they take over
+  an hour. `.github/scripts/windows-tests.py` splits them into four shards that run at the same
+  time, each a job of its own. A new test file runs in the shard `rest` without being listed
+  anywhere.
 
   Started by hand (Actions, the workflow, Run workflow), it runs on Windows for any branch, or on
   Linux: on x86_64, where failures that depend on timing may show that a local run does not.
   `test_args` narrows such a run: `-p gitperoxide-testsuite --test clone` builds and runs that test
-  binary only.
+  binary only, in a single job.
 - `gix main`: the tests against gitoxide's main branch, started by hand before following a new gix
   release.
 
