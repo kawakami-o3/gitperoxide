@@ -79,6 +79,15 @@ impl Fixture {
     }
 }
 
+/// Sets the flag when it is dropped, so that a thread waiting for it ends after a panic too.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 #[test]
 fn outcomes_tell_what_was_made() {
     for format in Format::ALL {
@@ -302,6 +311,7 @@ fn a_branch_called_head_is_not_stored_where_the_head_of_the_remote_is() {
 /// Interrupt the clone at each point, in the order they are reached.
 #[test]
 fn interrupted_clones_leave_nothing() {
+    tls::install_crypto_provider();
     let f = Fixture::new(Format::Sha1);
     let run = |f: &Fixture, interrupt: &AtomicBool| {
         gitperoxide::clone::prepare(f.url().as_str().into(), f.path())
@@ -330,6 +340,7 @@ fn interrupted_clones_leave_nothing() {
 /// Interrupted once the refs are written. The clone may be too quick for that at times.
 #[test]
 fn clones_interrupted_before_the_checkout_leave_nothing() {
+    tls::install_crypto_provider();
     let f = Fixture::new(Format::Sha1);
     let packed = f.path().join(".git/packed-refs");
     for _ in 0..100 {
@@ -342,12 +353,11 @@ fn clones_interrupted_before_the_checkout_leave_nothing() {
                 }
                 interrupt.store(true, Ordering::SeqCst);
             });
-            let result = gitperoxide::clone::prepare(f.url().as_str().into(), f.path())
+            let _done = SetOnDrop(&done);
+            gitperoxide::clone::prepare(f.url().as_str().into(), f.path())
                 .with_open_options(options(&[]))
                 .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
-                .execute(&mut gix::progress::Discard, &interrupt);
-            done.store(true, Ordering::SeqCst);
-            result
+                .execute(&mut gix::progress::Discard, &interrupt)
         });
         match result {
             Ok(_) => std::fs::remove_dir_all(f.path()).expect("remove the clone"),
@@ -449,9 +459,8 @@ fn replace_during_the_checkout() -> bool {
             }
             let _ = std::fs::rename(path, &moved).and_then(|()| std::fs::rename(&other, path));
         });
-        let result = f.clone(&[]).map(drop);
-        done.store(true, Ordering::SeqCst);
-        result
+        let _done = SetOnDrop(done);
+        f.clone(&[]).map(drop)
     });
     let Err(err) = result else {
         return false;
