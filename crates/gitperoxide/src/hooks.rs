@@ -18,6 +18,17 @@ pub(crate) fn exists(repo: &gix::Repository, event: &str) -> Result<bool, String
     Ok(is_configured(config, event)? || has_file(repo, config, event)?)
 }
 
+/// Fail if git would run a hook for one of `events`, naming the first of them, or if [`exists()`]
+/// cannot tell.
+pub(crate) fn refuse(repo: &gix::Repository, events: &[&str]) -> Result<(), String> {
+    for event in events {
+        if exists(repo, event)? {
+            return Err(format!("a {event} hook, which is not run"));
+        }
+    }
+    Ok(())
+}
+
 /// Refuse `includeIf.worktree:<path>.path`, which git reads since 2.56 and gix does not: the file
 /// may have hooks, or tell where they are.
 fn check_includes(config: &gix::config::File) -> Result<(), String> {

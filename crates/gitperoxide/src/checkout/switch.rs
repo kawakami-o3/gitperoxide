@@ -2,9 +2,9 @@
 //! tree, followed by the update of `HEAD` and its reflog, as `git switch` does.
 //!
 //! Everything that may refuse runs before the first change: the target, the configuration, the
-//! state of the worktree and of the other worktrees, and the reflog. `HEAD` is locked next, then
-//! the engine checks and checks out the tree under the index lock, and only then is the reflog
-//! line appended and `HEAD` updated, while it is still locked.
+//! state of the worktree and of the other worktrees, the reflog, and hooks. `HEAD` is locked next,
+//! then the engine checks and checks out the tree under the index lock, and only then is the
+//! reflog line appended and `HEAD` updated, while it is still locked.
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -33,6 +33,7 @@ pub(super) fn run(
     repo: &gix::Repository,
     goal: Goal,
     (mode, run_filters): (Mode, bool),
+    skip_hooks: bool,
     progress: &mut dyn gix::DynNestedProgress,
     should_interrupt: &AtomicBool,
 ) -> Result<Outcome, Error> {
@@ -105,6 +106,16 @@ pub(super) fn run(
     let mut store = repo.refs.clone();
     store.write_reflog = gix::refs::store::WriteReflog::Disable;
     let (ref_lock, packed_lock) = lock_timeouts(&config).map_err(Error::Unsupported)?;
+    if !skip_hooks {
+        super::check_hooks(
+            repo,
+            &[
+                "post-index-change",
+                "reference-transaction",
+                "post-checkout",
+            ],
+        )?;
+    }
     let edit = RefEdit {
         change: Change::Update {
             log: LogChange {

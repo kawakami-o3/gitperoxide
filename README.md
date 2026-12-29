@@ -159,6 +159,11 @@ repository that gix does not fully trust, such as one owned by another user that
 `safe.directory` does not list, also for checkouts without conversions; a caller that opens a
 repository with full trust whatever its owner bypasses that refusal.
 
+A checkout is refused if git would run a `post-index-change` hook, and `switch` and `detach` also
+for a `post-checkout` or `reference-transaction` hook, since gitperoxide does not run them;
+`skip_hooks(true)` checks out without them. Git LFS installs a `post-checkout` hook, which only
+makes files with the `lockable` attribute read-only.
+
 The conversion settings come from the configuration that the repository was opened with.
 Repositories opened with gix's default options read the system-wide git configuration. On
 Windows, gix finds it by asking the installed git, so on a machine with Git for Windows it reads

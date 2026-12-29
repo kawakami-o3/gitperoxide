@@ -68,7 +68,8 @@ and leaves such files out.
 gix 0.91 looks for a relative `core.hooksPath` with `:(optional)` in the current directory of the
 process, and takes `%(prefix)/` for the directory of the running executable.
 
-- **Affects:** Pushes, fetches and clones, which are refused if git would run a hook.
+- **Affects:** Pushes, fetches, clones, pulls, checkouts and index updates, which are refused if
+  git would run a hook.
 - **Handling:** gitperoxide reads the setting itself, and fails with `Error::Unsupported` for
   `%(prefix)/`.
 - **Category:** Worked around
