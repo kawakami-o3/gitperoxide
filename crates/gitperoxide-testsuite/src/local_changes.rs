@@ -2110,7 +2110,14 @@ pub fn all() -> Vec<Scenario> {
             &[crlf, "k Lm Lm Lm Lm", "a A B A A"],
         )
         .with_config(&[("core.safecrlf", "true")])
-        .then(|repo| repo.write("k", Content::LinesMixed2.as_str())),
+        .then(|repo| {
+            // `k` does not convert back to its blob, so whether its entry records a size depends
+            // on whether git wrote the file and the index within the same second. This entry
+            // never records one.
+            let id = repo.git(&["rev-parse", "HEAD:k"]);
+            repo.git(&["update-index", "--cacheinfo", &format!("100644,{id},k")]);
+            repo.write("k", Content::LinesMixed2.as_str());
+        }),
         // Entries kept by a checkout that changes the attributes.
         s(
             "co6_kept_touched",
