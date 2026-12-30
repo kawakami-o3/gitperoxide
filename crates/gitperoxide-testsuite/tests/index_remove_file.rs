@@ -59,12 +59,7 @@ fn outdate(repo: &Path, path: &str) {
 fn stage(repo: &Path, path: &str, stages: &[(u32, &str)]) {
     let mut info = String::new();
     for (stage, content) in stages {
-        let id = git::run_with(
-            repo,
-            &["hash-object", "-w", "--stdin"],
-            content.as_bytes(),
-            &[],
-        );
+        let id = git::blob(repo, content.as_bytes());
         info.push_str(&format!("100644 {id} {stage}\t{path}\n"));
     }
     git::run_with(

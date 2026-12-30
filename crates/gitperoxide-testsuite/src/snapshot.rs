@@ -40,23 +40,34 @@ impl Snapshot {
                 .collect();
             git::run(dir, &args)
         };
-        let symbolic = git::output(dir, &["--no-optional-locks", "symbolic-ref", "-q", "HEAD"]);
-        // `HEAD` is listed with the refs where it resolves, in place of `git rev-parse HEAD`.
+        // `HEAD` is listed with the refs where it resolves, in place of `git rev-parse HEAD` and
+        // `git symbolic-ref HEAD`.
         let listed = run(&[
             "for-each-ref",
             "--include-root-refs",
-            "--format=%(objectname) %(refname)",
+            "--format=%(objectname) %(refname) %(symref)",
         ]);
-        let mut resolved = "";
+        let mut resolved = None;
         let mut refs = Vec::new();
         for line in listed.lines() {
-            match line.split_once(' ') {
-                Some((id, "HEAD")) => resolved = id,
-                Some((_, name)) if name.starts_with("refs/") => refs.push(line),
-                _ => {}
+            let mut fields = line.splitn(3, ' ');
+            let (id, name) = (fields.next().unwrap_or(""), fields.next().unwrap_or(""));
+            if name == "HEAD" {
+                resolved = Some(format!("{} {id}", fields.next().unwrap_or("")));
+            } else if name.starts_with("refs/") {
+                refs.push(format!("{id} {name}"));
             }
         }
-        let head = format!("{} {resolved}", symbolic.stdout.escape_ascii());
+        let head = resolved.unwrap_or_else(|| {
+            let args = ["--no-optional-locks", "symbolic-ref", "-q", "HEAD"];
+            format!(
+                "{} ",
+                git::output(dir, &args)
+                    .stdout
+                    .trim_ascii_end()
+                    .escape_ascii()
+            )
+        });
         Snapshot {
             index: run(&["ls-files", "-s", "-v"]),
             intent_to_add: intent_to_add(dir),
@@ -496,13 +507,18 @@ pub fn git_dir(worktree: &Path) -> GitDir {
             worktree.join(path)
         }
     };
-    let dirs = git::run(
-        worktree,
-        &["rev-parse", "--absolute-git-dir", "--git-common-dir"],
-    );
-    let mut dirs = dirs.lines();
-    let git_dir = path(dirs.next().expect("the git directory"));
-    let common = path(dirs.next().expect("the common directory"));
+    let (git_dir, common) = match git::own_git_dir(worktree) {
+        Some(dir) => (dir.clone(), dir),
+        None => {
+            let args = ["rev-parse", "--absolute-git-dir", "--git-common-dir"];
+            let dirs = git::run(worktree, &args);
+            let mut dirs = dirs.lines();
+            (
+                path(dirs.next().expect("the git directory")),
+                path(dirs.next().expect("the common directory")),
+            )
+        }
+    };
     let mut reflogs = BTreeMap::new();
     let mut roots = vec![("", git_dir.join("logs"))];
     let same = |a: &Path, b: &Path| {
@@ -551,5 +567,45 @@ pub fn git_dir(worktree: &Path) -> GitDir {
         head: std::fs::read(git_dir.join("HEAD")).expect("readable HEAD"),
         reflogs,
         files,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::Format;
+
+    /// The head of a snapshot is what `git symbolic-ref` and `git rev-parse` tell, and the refs are
+    /// ids and names, also where one is symbolic.
+    #[test]
+    fn heads_and_refs_are_read_as_git_resolves_them() {
+        let scratch = tempfile::tempdir().expect("create temporary directory");
+        let repo = scratch.path();
+        git::init(repo, Format::Sha1, false);
+        let check = |what: &str, resolves: bool| {
+            let name = git::output(repo, &["symbolic-ref", "-q", "HEAD"]).stdout;
+            let id = git::rev_parse(repo, "HEAD");
+            assert_eq!(id.is_some(), resolves, "{what}");
+            let name = String::from_utf8_lossy(&name);
+            let expected = format!("{} {}", name.trim_end(), id.unwrap_or_default());
+            let snapshot = Snapshot::take(repo);
+            assert_eq!(snapshot.head, expected, "{what}");
+            assert_eq!(snapshot.refs, git::refs(repo), "{what}");
+        };
+        let point = |name: &str, to: &str| git::run(repo, &["symbolic-ref", name, to]);
+        check("unborn", false);
+        git::commit(repo, "file", "1\n", "message");
+        check("a branch", true);
+        point("refs/heads/alias", "refs/heads/main");
+        point("HEAD", "refs/heads/alias");
+        check("a chain", true);
+        point("refs/heads/dangling", "refs/heads/none");
+        point("HEAD", "refs/heads/dangling");
+        check("a chain that ends nowhere", false);
+        point("HEAD", "refs/other/main");
+        check("another namespace", false);
+        point("HEAD", "refs/heads/main");
+        git::run(repo, &["checkout", "--quiet", "--detach"]);
+        check("detached", true);
     }
 }

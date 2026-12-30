@@ -120,8 +120,9 @@ pub fn init(dir: &Path, format: Format, bare: bool) {
     template(format, bare).write(&git_dir);
 }
 
-/// What `git init` made, followed by the `git config` of the identity: the directories in the
-/// order to create them, and the files with their content and whether they are executable.
+/// What `git init` made, followed by the `git config` of the identity and of `maintenance.auto`:
+/// the directories in the order to create them, and the files with their content and whether they
+/// are executable.
 struct Template {
     dirs: Vec<PathBuf>,
     files: Vec<(PathBuf, Vec<u8>, bool)>,
@@ -153,6 +154,9 @@ impl Template {
         run(&dir, &args);
         run(&dir, &["config", "user.name", NAME]);
         run(&dir, &["config", "user.email", EMAIL]);
+        // Otherwise, every `git commit`, `fetch` and `receive-pack` starts `git maintenance`, which
+        // finds nothing to do in such small repositories.
+        run(&dir, &["config", "maintenance.auto", "false"]);
         let root = if bare { dir } else { dir.join(".git") };
         let mut template = Template {
             dirs: Vec::new(),
@@ -228,12 +232,46 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
     false
 }
 
+/// The git directory of the worktree at `worktree`, found without starting git: only where it is
+/// the directory `.git`, and not that of a linked worktree.
+pub fn own_git_dir(worktree: &Path) -> Option<PathBuf> {
+    let dir = worktree.join(".git");
+    let is_dir = std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir());
+    (is_dir && !dir.join("commondir").exists()).then_some(dir)
+}
+
+/// Whether `id` is a whole object id.
+fn is_full_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The id in the file of the ref `name`, or `None` where git has to be asked: the ref is missing,
+/// packed or symbolic.
+pub fn loose_ref(git_dir: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(git_dir.join(name)).ok()?;
+    let id = text.trim_end();
+    is_full_id(id).then(|| id.to_owned())
+}
+
+/// The commit of `HEAD` in the worktree at `dir`, read from the files where it is a loose ref.
+fn head_id(dir: &Path) -> String {
+    own_git_dir(dir)
+        .and_then(|git_dir| {
+            let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+            match head.strip_prefix("ref: ") {
+                Some(name) => loose_ref(&git_dir, name.trim_end()),
+                None => loose_ref(&git_dir, "HEAD"),
+            }
+        })
+        .unwrap_or_else(|| run(dir, &["rev-parse", "HEAD"]))
+}
+
 /// Write `content` to `file` in the worktree at `dir`, commit it, and return the new commit id.
 pub fn commit(dir: &Path, file: &str, content: &str, message: &str) -> String {
     std::fs::write(dir.join(file), content).expect("write file to commit");
     run(dir, &["add", file]);
     run(dir, &["commit", "--quiet", "-m", message]);
-    run(dir, &["rev-parse", "HEAD"])
+    head_id(dir)
 }
 
 /// The object id `rev` resolves to, or `None` if it does not resolve.
@@ -487,6 +525,27 @@ fn blobs(
     String::from_utf8(out.stdout).expect("git output is UTF-8")
 }
 
+/// Write a blob with `content`, as is, to the object database of the repository at `dir` and return
+/// its id.
+///
+/// As with [`tree`], git runs once for the same content in a process.
+pub fn blob(dir: &Path, content: &[u8]) -> String {
+    let args = ["hash-object", "-w", "--no-filters", "--stdin"];
+    let Some(store) = Store::of(dir) else {
+        return run_with(dir, &args, content, &[]);
+    };
+    let key = Key::Blob(store.format, content.to_owned());
+    if let Some(made) = objects::find(&key) {
+        made.write(&store.dir);
+        return made.id.clone();
+    }
+    let id = run_with(dir, &args, content, &[]);
+    if let Some(made) = Made::read_one(&id, &store.dir) {
+        objects::remember(key, made);
+    }
+    id
+}
+
 /// Create a commit of `tree` with `parents` and `message`, without changing any ref, and return
 /// its id.
 ///
@@ -497,8 +556,6 @@ pub fn commit_tree(dir: &Path, tree: &str, parents: &[&str], message: &str) -> S
     for parent in parents {
         args.extend(["-p", parent]);
     }
-    let is_full_id =
-        |id: &str| matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit());
     let full_ids = is_full_id(tree) && parents.iter().all(|parent| is_full_id(parent));
     let Some(store) = Store::of(dir).filter(|_| full_ids) else {
         return run(dir, &args);
@@ -588,11 +645,90 @@ mod tests {
                 run(&theirs, &args);
                 run(&theirs, &["config", "user.name", NAME]);
                 run(&theirs, &["config", "user.email", EMAIL]);
+                run(&theirs, &["config", "maintenance.auto", "false"]);
                 assert_eq!(listing(&ours), listing(&theirs), "{format:?} bare={bare}");
                 let config = |dir: &Path| run(dir, &["config", "--list", "--local"]);
                 assert_eq!(config(&ours), config(&theirs), "{format:?} bare={bare}");
                 assert!(!config(&ours).is_empty());
             }
+        }
+    }
+
+    /// The id is that of `HEAD`, whether its file has it or git is asked.
+    #[test]
+    fn commits_return_the_id_of_head() {
+        for format in Format::ALL {
+            let scratch = tempfile::tempdir().expect("create temporary directory");
+            let repo = scratch.path().join("repo");
+            init(&repo, format, false);
+            let mut number = 0;
+            let mut check = |dir: &Path, what: &str| {
+                number += 1;
+                let id = commit(dir, "file", &format!("{number}\n"), "message");
+                assert_eq!(id, run(dir, &["rev-parse", "HEAD"]), "{format:?} {what}");
+            };
+            check(&repo, "a new branch");
+            run(&repo, &["pack-refs", "--all"]);
+            check(&repo, "a packed ref");
+            run(
+                &repo,
+                &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+            );
+            run(&repo, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
+            check(&repo, "a symbolic ref");
+            run(&repo, &["checkout", "--quiet", "--detach"]);
+            check(&repo, "a detached HEAD");
+            run(&repo, &["worktree", "add", "--quiet", "../linked"]);
+            let linked = scratch.path().join("linked");
+            assert_eq!(own_git_dir(&linked), None);
+            check(&linked, "a linked worktree");
+            assert_eq!(own_git_dir(&repo), Some(repo.join(".git")));
+        }
+    }
+
+    /// Only a ref whose own file has its id is read without git.
+    #[test]
+    fn loose_refs_are_told_from_others() {
+        let scratch = tempfile::tempdir().expect("create temporary directory");
+        let repo = scratch.path();
+        init(repo, Format::Sha1, false);
+        let git_dir = repo.join(".git");
+        let id = commit(repo, "file", "1\n", "message");
+        run(
+            repo,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+        );
+        assert_eq!(loose_ref(&git_dir, "refs/heads/main"), Some(id));
+        assert_eq!(loose_ref(&git_dir, "refs/heads/alias"), None);
+        assert_eq!(loose_ref(&git_dir, "refs/heads/none"), None);
+        run(repo, &["pack-refs", "--all"]);
+        assert_eq!(loose_ref(&git_dir, "refs/heads/main"), None);
+    }
+
+    /// Blobs are the same whether git makes them, for the first repository, or they are written
+    /// from memory, for the second. `core.autocrlf` does not count.
+    #[test]
+    fn blobs_are_written_again_as_git_makes_them() {
+        for format in Format::ALL {
+            let scratch = tempfile::tempdir().expect("create temporary directory");
+            // Content of this test only, so that no other test has made these blobs before: one
+            // that `core.autocrlf` would change if it counted, and one that is not text.
+            let contents = [&b"a blob written again\r\n"[..], b"written again\0\xff"];
+            let made = ["first", "second"].map(|name| {
+                let repo = scratch.path().join(name);
+                init(&repo, format, false);
+                run(&repo, &["config", "core.autocrlf", "input"]);
+                let ids = contents.map(|content| {
+                    let key = Key::Blob(format, content.to_owned());
+                    assert_eq!(objects::find(&key).is_some(), name == "second", "{name}");
+                    let id = blob(&repo, content);
+                    let shown = output(&repo, &["cat-file", "blob", &id]);
+                    assert_eq!(shown.stdout, content, "{format:?} {name}");
+                    id
+                });
+                (ids, listing(&repo.join(".git/objects")))
+            });
+            assert_eq!(made[0], made[1], "{format:?}");
         }
     }
 

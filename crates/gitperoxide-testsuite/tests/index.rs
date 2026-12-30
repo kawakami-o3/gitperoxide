@@ -91,12 +91,7 @@ fn stage(repo: &Path, path: &str, stages: &[(u32, &str, &str)]) {
 }
 
 fn blob(repo: &Path, content: &str) -> String {
-    git::run_with(
-        repo,
-        &["hash-object", "-w", "--stdin"],
-        content.as_bytes(),
-        &[],
-    )
+    git::blob(repo, content.as_bytes())
 }
 
 /// A modification time long before any repository of a test is made.
