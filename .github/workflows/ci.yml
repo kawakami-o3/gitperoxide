@@ -1,14 +1,15 @@
 name: CI
 
-# Runs the tests on Windows for pull requests, as they cannot run on the author's machine, where
-# scripts/check.sh runs everything else (see CONTRIBUTING.md). Started by hand (Actions, CI, Run
-# workflow), it runs them on Windows, or on Linux on x86_64, where timing differs from a local
-# Docker. On Windows, where starting git is slow, the tests are split into shards that run at the
-# same time.
+# Runs the tests on Windows and Linux, and clippy on Windows, for pull requests; scripts/check.sh
+# runs everything else on the author's machine (see CONTRIBUTING.md). Started by hand (Actions, CI,
+# Run workflow), it runs those of one system. On Windows, where starting git is slow, the tests are
+# split into shards that run at the same time.
+#
+# `ci-passed` sums up a run for the ruleset of `main`. The workflow has no `paths-ignore`, as a
+# required check that never starts would block the pull request; `changes` skips the jobs instead.
 on:
   pull_request:
     branches: [main]
-    paths-ignore: ["**.md", "LICENSE-*"]
   workflow_dispatch:
     inputs:
       os:
@@ -36,8 +37,37 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Whether a pull request changes more than Markdown files and licenses.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      # For a pull request, this is its merge into the base, whose first parent is the base.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - id: diff
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            status=0
+            git diff --quiet --no-renames HEAD^1 HEAD -- \
+              . ':(exclude,glob)**/*.md' ':(exclude,glob)LICENSE-*' || status=$?
+            case $status in
+              0) code=false ;;
+              1) ;;
+              *) exit "$status" ;;
+            esac
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   test-linux:
-    if: github.event_name == 'workflow_dispatch' && inputs.os == 'linux'
+    needs: changes
+    if: >-
+      needs.changes.outputs.code == 'true'
+      && (github.event_name == 'pull_request' || inputs.os == 'linux')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -50,7 +80,10 @@ jobs:
           TEST_ARGS: ${{ inputs.test_args }}
 
   clippy-windows:
-    if: github.event_name == 'pull_request' || inputs.os == 'windows'
+    needs: changes
+    if: >-
+      needs.changes.outputs.code == 'true'
+      && (github.event_name == 'pull_request' || inputs.os == 'windows')
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -65,7 +98,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test-windows:
-    if: github.event_name == 'pull_request' || inputs.os == 'windows'
+    needs: changes
+    if: >-
+      needs.changes.outputs.code == 'true'
+      && (github.event_name == 'pull_request' || inputs.os == 'windows')
     name: test-windows (${{ matrix.shard }})
     strategy:
       # Show the failures of every shard, not only the first.
@@ -101,3 +137,23 @@ jobs:
           exit $LASTEXITCODE
         env:
           TEST_ARGS: ${{ inputs.test_args }}
+
+  # The one check that the ruleset of `main` requires, whatever the jobs above are called.
+  ci-passed:
+    # A run started by hand for the same commit may test less, so it reports under another name.
+    name: ${{ github.event_name == 'pull_request' && 'ci-passed' || 'ci-passed (by hand)' }}
+    needs: [changes, test-linux, clippy-windows, test-windows]
+    # Without this, it would be skipped after a failure, which counts as passed.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          # Nothing may be skipped in a pull request that changes code.
+          jq -e '
+            (env.GITHUB_EVENT_NAME == "pull_request" and .changes.outputs.code != "false") as $all
+            | all(.[]; .result == "success" or (.result == "skipped" and ($all | not)))
+          ' <<< "$NEEDS"
+        env:
+          NEEDS: ${{ toJSON(needs) }}
