@@ -2,8 +2,8 @@
 
 ## Checks before a pull request
 
-CI runs the tests on Windows only. Everything else runs on the author's machine. Before opening a
-pull request, and again after merging `main` into its branch, run
+CI runs the tests on Windows and Linux, and clippy on Windows. Everything else runs on the author's
+machine. Before opening a pull request, and again after merging `main` into its branch, run
 
 ```sh
 git fetch origin
@@ -33,17 +33,20 @@ the two test stages. A stage whose tools are missing is skipped and shown so in 
 
 ## What CI runs
 
-- `CI`: clippy and the tests on Windows, where the tests cannot run locally, for every pull request
-  to `main` that changes more than Markdown files and licenses. Another push to the pull request
-  starts them again and cancels the previous run.
+- `CI`: clippy and the tests on Windows, where the tests cannot run locally, and the tests on Linux
+  on x86_64, where failures that depend on timing may show that a local run does not. It runs for
+  every pull request to `main`, and skips these jobs if only Markdown files and licenses change.
+  Another push to the pull request starts them again and cancels the previous run.
+
+  The job `ci-passed` succeeds if every other job passed or was skipped on purpose. It is the check
+  to require before a merge: the names of the others change with the shards.
 
   The tests start git many thousands of times, which is slow on Windows: in one job they take over
   an hour. `.github/scripts/windows-tests.py` splits them into four shards that run at the same
   time, each a job of its own. A new test file runs in the shard `rest` without being listed
   anywhere.
 
-  Started by hand (Actions, the workflow, Run workflow), it runs on Windows for any branch, or on
-  Linux: on x86_64, where failures that depend on timing may show that a local run does not.
+  Started by hand (Actions, the workflow, Run workflow), it runs on Windows or Linux for any branch.
   `test_args` narrows such a run: `-p gitperoxide-testsuite --test clone` builds and runs that test
   binary only, in a single job.
 - `gix main`: the tests against gitoxide's main branch, started by hand before following a new gix
