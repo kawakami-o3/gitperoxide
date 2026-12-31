@@ -846,7 +846,14 @@ fn filter_drivers_clean_files() {
 
         // Another one leaves the file as it is.
         let config = driver_config(kind, "--fail b.x", false);
-        same(&borrowed(&config), filtered, &ops);
+        let setup = |repo: &Path| {
+            filtered(repo);
+            // `git status` compares the content of a file that is not older than the index, and
+            // then prints the error of the driver. It has to do so in both repositories.
+            let tomorrow = SystemTime::now() + Duration::from_secs(24 * 60 * 60);
+            set_mtime(&repo.join("b.x"), tomorrow);
+        };
+        same(&borrowed(&config), setup, &ops);
         let dir = tempfile::tempdir().expect("create temporary directory");
         let repo = repository(dir.path(), "repo", Format::Sha1, &borrowed(&config));
         filtered(&repo);
