@@ -178,6 +178,29 @@ fn files_are_checked_out() {
     });
 }
 
+/// git reads the attributes of an executable `.gitattributes` too.
+#[cfg(unix)]
+#[test]
+fn executable_gitattributes_apply() {
+    check(&Scenario {
+        name: "executable gitattributes",
+        server: |srv| {
+            let tree = git::tree(
+                &srv.path,
+                &[
+                    (EntryKind::Executable, ".gitattributes", "*.crlf eol=crlf\n"),
+                    (EntryKind::File, "a.crlf", "one\ntwo\n"),
+                    (EntryKind::Executable, "dir/.gitattributes", "f eol=crlf\n"),
+                    (EntryKind::File, "dir/f", "one\ntwo\n"),
+                ],
+            );
+            let commit = git::commit_tree(&srv.path, &tree, &[], "files");
+            srv.git(&["update-ref", "refs/heads/main", &commit]);
+        },
+        ..Default::default()
+    });
+}
+
 /// A branch whose name the configuration has to quote: `"` in the subsection of
 /// `branch.<name>`, and `#` and `;` in the value of `branch.<name>.merge`.
 #[cfg(not(windows))]

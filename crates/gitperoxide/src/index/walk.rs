@@ -12,6 +12,7 @@ use super::entries::Entries;
 use super::names::Folded;
 use super::pattern::Patterns;
 use super::worktree::{Worktree, at};
+use crate::checkout::convert::mode_to_read_after_worktree;
 use crate::checkout::engine::is_absent;
 
 /// What [`Walk::run()`] looks at. Nothing is changed.
@@ -73,10 +74,14 @@ pub(super) fn ignore_rules<'a>(
         check(&global)?;
     }
     // git reads the `.gitignore` of the index only for entries that are not in the worktree.
-    let index = entries.select(repo.object_hash(), |path, item| {
+    let mut index = entries.select(repo.object_hash(), |path, item| {
         path.rsplit(|&byte| byte == b'/').next() == Some(b".gitignore")
             && item.flags.contains(Flags::SKIP_WORKTREE)
     });
+    let workdir = repo.workdir().ok_or(Error::NoWorktree)?;
+    for (entry, path) in index.entries_mut_with_paths() {
+        entry.mode = mode_to_read_after_worktree(workdir, path, entry.mode)?;
+    }
     repo.excludes(&index, None, Source::WorktreeThenIdMappingIfNotSkipped)
         .map_err(Error::boxed(Error::Ignore))
 }

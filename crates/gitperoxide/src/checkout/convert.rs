@@ -10,8 +10,11 @@
 use std::collections::HashSet;
 
 use gix::bstr::{BStr, BString, ByteSlice};
+use gix::index::entry::Mode as EntryMode;
+use gix::worktree::stack::state::attributes::Source;
 
 use super::Error;
+use super::engine::worktree_path;
 use crate::git_config::boolean;
 
 /// git ignores attribute files and blobs of this size or more (`attr.c`, `MAX_ATTR_FILE_SIZE`).
@@ -328,6 +331,68 @@ impl Refusal {
     }
 }
 
+/// Whether `path` is that of a `.gitattributes`.
+pub(crate) fn is_attribute_file(path: &BStr) -> bool {
+    path.rsplit_str("/").next() == Some(b".gitattributes")
+}
+
+/// The mode that lets gix read the blob of an entry with `mode` as an attribute or ignore file.
+///
+/// gix 0.91 looks only at entries of regular files that are not executable, where git reads the
+/// blob whatever the mode is.
+pub(crate) fn mode_to_read(mode: EntryMode) -> EntryMode {
+    match mode {
+        EntryMode::FILE_EXECUTABLE | EntryMode::SYMLINK => EntryMode::FILE,
+        other => other,
+    }
+}
+
+/// The mode with which gix uses the attribute or ignore file `path` of the index as git does where
+/// it looks in the worktree first: one it reads ([`mode_to_read`]), or one it leaves out if a
+/// directory is there, which git opens and takes for an empty file.
+///
+/// Where the file cannot be examined, gix fails if it needs the attributes, as it opens the file.
+pub(crate) fn mode_to_read_after_worktree(
+    workdir: &Path,
+    path: &BStr,
+    mode: EntryMode,
+) -> Result<EntryMode, Error> {
+    let read = mode_to_read(mode);
+    if read != EntryMode::FILE {
+        return Ok(read);
+    }
+    let is_dir = std::fs::symlink_metadata(worktree_path(workdir, path)?)
+        .is_ok_and(|metadata| metadata.is_dir());
+    Ok(if is_dir {
+        EntryMode::FILE_EXECUTABLE
+    } else {
+        read
+    })
+}
+
+/// The attribute files of `index`, with modes for gix to read them from `source` as git does.
+fn attribute_files(
+    repo: &gix::Repository,
+    index: &gix::index::State,
+    source: Source,
+) -> Result<gix::index::State, Error> {
+    let workdir = repo
+        .workdir()
+        .filter(|_| matches!(source, Source::WorktreeThenIdMapping));
+    let mut files = gix::index::State::new(index.object_hash());
+    for entry in index.entries() {
+        let path = entry.path(index);
+        if is_attribute_file(path) {
+            let mode = match workdir {
+                Some(workdir) => mode_to_read_after_worktree(workdir, path, entry.mode)?,
+                None => mode_to_read(entry.mode),
+            };
+            files.dangerously_push_entry(entry.stat, entry.id, entry.flags, mode, path);
+        }
+    }
+    Ok(files)
+}
+
 /// The filter pipeline of gix without drivers, with the attributes of an index.
 pub(crate) struct Converter<'repo> {
     repo: &'repo gix::Repository,
@@ -342,7 +407,7 @@ impl<'repo> Converter<'repo> {
     pub(crate) fn new(
         repo: &'repo gix::Repository,
         index: &gix::index::State,
-        source: gix::worktree::stack::state::attributes::Source,
+        source: Source,
     ) -> Result<Converter<'repo>, Error> {
         let mut options =
             gix::filter::Pipeline::options(repo).map_err(Error::boxed(Error::Attributes))?;
@@ -351,7 +416,7 @@ impl<'repo> Converter<'repo> {
         let pipeline =
             gix::filter::plumbing::Pipeline::new(Default::default(), repo.object_hash(), options);
         let stack = repo
-            .attributes_only(index, source)
+            .attributes_only(&attribute_files(repo, index, source)?, source)
             .map_err(Error::boxed(Error::Attributes))?
             .detach();
         // Made before any attribute is known, as gix's pipeline does: macros are looked up again
