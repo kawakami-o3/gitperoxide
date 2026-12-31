@@ -2591,6 +2591,8 @@ scenarios! {
     #[cfg(unix)]
     executable_bits_of_others: "executable_bits_of_others" => ok(), ok();
     #[cfg(unix)]
+    executable_bits_of_others_racy: "executable_bits_of_others_racy" => ok(), ok();
+    #[cfg(unix)]
     executable_bit_added_hard_link: "executable_bit_added_hard_link" => ok(), ok();
     #[cfg(unix)]
     link_added: "link_added" => ok(), ok();

@@ -153,6 +153,8 @@ const DIFFERENCES: &[(&str, Shows)] = &[
     ("symlinks_off_converted safe", Shows::NotWindows),
     ("executable_bits_of_others safe", Shows::CaseSensitive),
     ("executable_bits_of_others force", Shows::CaseSensitive),
+    ("executable_bits_of_others_racy safe", Shows::CaseSensitive),
+    ("executable_bits_of_others_racy force", Shows::CaseSensitive),
     ("link_target_changes_in_worktree safe", Shows::Everywhere),
     ("untracked_link_at_new_file force", Shows::CaseSensitive),
     (
