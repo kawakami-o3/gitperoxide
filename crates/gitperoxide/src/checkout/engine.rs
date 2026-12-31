@@ -183,9 +183,11 @@ pub(crate) fn update(
         key,
     )?;
     check_written_symlinks(&plan, fs.symlink)?;
-    let global_paths = global_attributes::paths_in_worktree(repo, workdir, key)?;
+    // Whatever `core.ignoreCase` says, the filesystem may take names for the same.
+    let folded = |path: &BStr| fs_key(path, true, true);
+    let global_paths = global_attributes::paths_in_worktree(repo, workdir, folded)?;
     let is_global = |path: &BStr| {
-        let path = key(path);
+        let path = folded(path);
         global_paths
             .iter()
             .any(|step| *step == path || is_below(step.as_bstr(), path.as_bstr()))
@@ -2762,7 +2764,12 @@ fn check_global_attributes_kept(
     let converts = !plan.touched.is_empty()
         || plan.writes.iter().any(|write| is_regular(write.mode))
         // Without symbolic links, those of the index are looked up as files.
-        || !symlinks;
+        || (!symlinks
+            && plan
+                .result
+                .entries()
+                .iter()
+                .any(|entry| entry.mode == EntryMode::SYMLINK));
     if !converts {
         return Ok(());
     }

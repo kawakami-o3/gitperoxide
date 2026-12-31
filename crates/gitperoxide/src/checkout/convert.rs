@@ -155,8 +155,9 @@ pub(crate) fn size_problem(size: u64) -> Option<&'static str> {
 /// Why git may read the attribute file or blob `data` in another way than gix, if it may: a line
 /// of 2048 bytes or more (counting a carriage return before the newline), which git ignores; a
 /// NUL byte, at which git stops reading a blob, or a line of a file; a byte order mark at the
-/// start, of which git removes only the one of UTF-8, and only from files; or a macro definition
-/// in quotes, which gix ignores.
+/// start, of which git removes only the one of UTF-8, and only from files; or a pattern in quotes
+/// that defines a macro, which gix ignores, or that may do so or have a NUL once its octal
+/// escapes are resolved.
 pub(crate) fn content_problem(data: &[u8]) -> Option<&'static str> {
     if let Some(problem) = size_problem(data.len() as u64) {
         return Some(problem);
@@ -179,18 +180,34 @@ pub(crate) fn content_problem(data: &[u8]) -> Option<&'static str> {
     {
         return Some("has a line of 2048 bytes or more, which git ignores");
     }
-    if data.split(|&byte| byte == b'\n').any(may_quote_a_macro) {
-        return Some("defines a macro in quotes, which gix ignores");
+    if data.split(|&byte| byte == b'\n').any(quotes_a_macro_or_nul) {
+        return Some(
+            "has a pattern in quotes that defines a macro or has an octal escape of an ASCII \
+             character, which gix may read in another way than git",
+        );
     }
     None
 }
 
-/// Whether the pattern of `line` is in quotes and may start with `[attr]`, also written with
-/// escapes, which are not resolved.
-fn may_quote_a_macro(line: &[u8]) -> bool {
-    line.trim_start().strip_prefix(b"\"").is_some_and(|quoted| {
-        quoted.starts_with(b"[attr]") || (quoted.starts_with(b"\\") && quoted.contains(&b']'))
-    })
+/// Whether git may read the pattern of `line`, which is in quotes, in another way than gix: git
+/// resolves escapes first, and then takes a pattern that starts with `[attr]` for a macro
+/// definition and ends it at a NUL. Escapes that stand for one of these characters are octal, so
+/// any octal escape of an ASCII character counts.
+fn quotes_a_macro_or_nul(line: &[u8]) -> bool {
+    let Some(quoted) = line.trim_start().strip_prefix(b"\"") else {
+        return false;
+    };
+    if quoted.starts_with(b"[attr]") {
+        return true;
+    }
+    let mut rest = quoted;
+    loop {
+        rest = match rest {
+            [] | [b'"', ..] => return false,
+            [b'\\', b'0' | b'1', b'0'..=b'7', b'0'..=b'7', ..] => return true,
+            [b'\\', _, rest @ ..] | [_, rest @ ..] => rest,
+        };
+    }
 }
 
 /// Why the system attribute file `data` may make git convert what gix does not, if it
@@ -567,10 +584,26 @@ mod tests {
         assert!(content_problem(b"#x\0\n* text\n").is_some(), "NUL");
         assert!(content_problem(b"\xef\xbb\xbf* text\n").is_some(), "BOM");
         assert!(content_problem(b"\x84\x31\x95\x33* text\n").is_some());
-        for quoted in ["\"[attr]m z\" text\n", "a b\n \"\\133attr]m\" text\r\n"] {
+        for quoted in [
+            r#""[attr]m z" text"#,
+            "a b\n \"\\133attr]m\" text\r\n",
+            r#""[\141ttr]m z" text"#,
+            r#""[attr\135m z" text"#,
+            r#""\133attr\135m z" text"#,
+            r#""a\000z" text"#,
+            r#""\\\101" text"#,
+        ] {
             assert!(content_problem(quoted.as_bytes()).is_some(), "{quoted}");
         }
-        assert_eq!(content_problem(b"\"a [attr] b\" text\n"), None);
+        for quoted in [
+            r#""a [attr] b" text"#,
+            r#""\343\201\202[[]1].txt" text"#,
+            r#""\\101" text"#,
+            r#""a" text\101"#,
+            r#""a\"#,
+        ] {
+            assert_eq!(content_problem(quoted.as_bytes()), None, "{quoted}");
+        }
         assert_eq!(content_problem(b"[attr]m text\n\"a\\tb\" m\n"), None);
         assert_eq!(size_problem(100 * 1024 * 1024 - 1), None);
         assert!(size_problem(100 * 1024 * 1024).is_some());

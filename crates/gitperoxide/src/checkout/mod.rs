@@ -391,15 +391,17 @@
 //! - a `.gitattributes` that git reads in another way than gix, among the blobs of the index and
 //!   the target tree and the files of the worktree in the root and the directories of the
 //!   checkout's paths: one with a line of 2048 bytes or more, of 100 MiB or more, with a NUL,
-//!   starting with a byte order mark, or defining a macro in quotes (`"[attr]name" ...`)
+//!   starting with a byte order mark, defining a macro in quotes (`"[attr]name" ...`), or with an
+//!   octal escape of an ASCII character in a pattern in quotes
 //! - a global attribute file, or that of Git for Windows, that git reads in another way than gix,
-//!   as above, except that git removes the byte order mark of UTF-8 from files
+//!   as above, except that git removes the byte order mark of UTF-8 from files; one that cannot be
+//!   read is an error, where git warns and goes on without it
 //! - a `core.attributesFile` without a value or that cannot be expanded, on which git fails, or
 //!   that starts with `%(prefix)/`, as the prefix of git is not known
 //! - a checkout that removes, writes or replaces the global attribute file, or a symbolic link that
-//!   leads to it, while it converts files, since what git does then depends on the order of the
-//!   paths; adding it as a regular file is supported, and it does not apply to that checkout, as
-//!   with git
+//!   leads to it, and writes any regular file, since what git does then depends on the order of
+//!   the paths; names that differ only in case count as the same. Adding it as a regular file is
+//!   supported, and it does not apply to that checkout, as with git
 //! - a system attribute file that git may read, but gix does not, or the other way round, if it
 //!   assigns attributes other than `diff`, `merge`, `whitespace`, `conflict-marker-size`, `delta`,
 //!   `export-ignore`, `export-subst` and `linguist-*` ones, assigns them in another form than

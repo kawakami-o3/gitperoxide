@@ -3562,6 +3562,48 @@ fn invalid_lines_of_the_global_attribute_file_are_ignored() {
     }
 }
 
+/// The global attribute file is recognized in the worktree whatever the case of its name, also
+/// where `core.ignoreCase` does not tell that the filesystem folds case, and through a symbolic
+/// link to the worktree.
+#[test]
+fn a_global_attribute_file_that_is_removed_is_recognized_by_other_names() {
+    let head = [(File, "a", "a\n"), (File, "attrs", "* text eol=crlf\n")];
+    let target = [(File, "a", "a\nchanged\n")];
+    let check = |repo: &Repo, value: &str| {
+        repo.git(&["config", "core.attributesFile", value]);
+        for mode in Mode::ALL {
+            let result = checkout_with_gitperoxide(&repo.path, &repo.target_commit, mode, false);
+            assert!(
+                matches!(&result, Err(checkout::Error::Unsupported(message))
+                    if message.contains("the global attribute file")),
+                "{value} {mode:?}: {result:?}"
+            );
+        }
+    };
+    let repo = Repo::new(Format::Sha1, &head, &target);
+    repo.git(&["config", "core.ignoreCase", "false"]);
+    check(&repo, "ATTRS");
+    #[cfg(unix)]
+    {
+        let link = repo._dir.path().join("link");
+        std::os::unix::fs::symlink(&repo.path, &link).expect("create a symbolic link");
+        check(&repo, link.join("attrs").to_str().expect("UTF-8"));
+    }
+}
+
+/// Without `core.symlinks`, a checkout that only removes the global attribute file converts
+/// nothing if the index has no symbolic link.
+#[test]
+fn a_global_attribute_file_is_removed_without_symbolic_links() {
+    let head = [(File, "a", "a\n"), (File, "attrs", "* text eol=crlf\n")];
+    let repo = Repo::new(Format::Sha1, &head, &[(File, "a", "a\n")]);
+    repo.git(&["config", "core.symlinks", "false"]);
+    repo.git(&["config", "core.attributesFile", "attrs"]);
+    checkout_with_gitperoxide(&repo.path, &repo.target_commit, Mode::Safe, false)
+        .expect("checked out");
+    assert!(!repo.path.join("attrs").exists());
+}
+
 const CHILD_REPOSITORY: &str = "GITPEROXIDE_TEST_REPOSITORY";
 const CHILD_ISOLATED: &str = "GITPEROXIDE_TEST_ISOLATED";
 

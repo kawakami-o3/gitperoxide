@@ -204,8 +204,16 @@ fn exists(file: Option<&Path>) -> Result<bool, Error> {
     match std::fs::metadata(file) {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(Error::Worktree(err)),
+        Err(err) => Err(unreadable(file, &err)),
     }
+}
+
+/// The error for the attribute file at `path` that cannot be read.
+fn unreadable(path: &Path, err: &std::io::Error) -> Error {
+    Error::Worktree(std::io::Error::new(
+        err.kind(),
+        format!("the attribute file {}: {err}", path.display()),
+    ))
 }
 
 /// Expand `~/` and `~user/` in `path`, the path of the value `shown` of `core.attributesFile`.
@@ -330,7 +338,7 @@ fn check_file(path: &Path, how: Use) -> Result<(), Error> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if is_absent(&err) => return Ok(()),
-        Err(err) => return Err(Error::Worktree(err)),
+        Err(err) => return Err(unreadable(path, &err)),
     };
     if !metadata.is_file() {
         return Ok(());
@@ -338,7 +346,7 @@ fn check_file(path: &Path, how: Use) -> Result<(), Error> {
     let problem = match size_problem(metadata.len()) {
         Some(problem) => Some(problem.to_owned()),
         None => {
-            let data = std::fs::read(path).map_err(Error::Worktree)?;
+            let data = std::fs::read(path).map_err(|err| unreadable(path, &err))?;
             // git and gix both remove a byte order mark from files.
             let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
             content_problem(data)
@@ -614,6 +622,8 @@ mod tests {
     fn every_link_on_the_way_is_a_step() {
         let dir =
             std::env::temp_dir().join(format!("gitperoxide-attributes-{}", std::process::id()));
+        // Left by a failed run of a process with the same id.
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir(&dir).expect("create temporary directory");
         let root = std::fs::canonicalize(&dir).expect("canonicalize");
         let work = root.join("work");
