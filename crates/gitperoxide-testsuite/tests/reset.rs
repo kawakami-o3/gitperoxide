@@ -630,15 +630,20 @@ fn a_change_as_old_as_the_index_is_still_found() {
         assert_eq!(repo.git(&["diff-files", "--name-only"]), "same");
     };
     for format in Format::ALL {
-        let dir = tempfile::tempdir().expect("create temporary directory");
-        let repo = Repo::init(&dir.path().join("repo"), format, false);
-        base(&repo);
-        setup(&repo);
-        own_reset(&repo.path, Mixed, &repo.id("later"), |prepare| prepare).expect("reset");
-        let status = Snapshot::take(&repo.path).status;
-        assert!(status.contains(" same\n"), "{status}");
+        for target in ["HEAD", "later"] {
+            let dir = tempfile::tempdir().expect("create temporary directory");
+            let repo = Repo::init(&dir.path().join("repo"), format, false);
+            base(&repo);
+            setup(&repo);
+            let target = named(&repo, target);
+            own_reset(&repo.path, Mixed, &target, |prepare| prepare).expect("reset");
+            let status = Snapshot::take(&repo.path).status;
+            assert!(status.contains(" same\n"), "{status}");
+        }
     }
-    compare(setup, &[Mixed, Hard], "HEAD", true);
+    // Not with `HEAD`: git writes the index although nothing changes, and records other metadata.
+    compare(setup, &[Mixed], "later", true);
+    compare(setup, &[Hard], "HEAD", true);
 }
 
 // Settings and hooks.
