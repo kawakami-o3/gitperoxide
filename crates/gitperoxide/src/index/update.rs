@@ -2,7 +2,7 @@
 
 mod deletion;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,7 +15,7 @@ use gix::worktree::stack::state::attributes::Source;
 use self::deletion::{Deletion, is_exact};
 use super::entries::{Entries, Item, check_marks};
 use super::names::{self, Folded, Rules, parents};
-use super::pattern::Patterns;
+use super::pattern::{Patterns, Selection};
 use super::walk::{self, Walk, Walked};
 use super::worktree::{Found, Kind, Worktree, at};
 use super::{Error, Operation, Outcome, PathError, Prepare};
@@ -23,7 +23,7 @@ use crate::checkout::convert::{self, Converter, Refusal};
 use crate::checkout::engine::{self, is_absent, is_reparse_point, worktree_path};
 use crate::checkout::filter::{self, Driver};
 use crate::checkout::global_attributes;
-use crate::checkout::{head_tree, lock_index, read_index};
+use crate::checkout::{self, head_tree, index_of_tree, lock_index, peel_to_tree, read_index};
 use crate::gitmodules::Gitmodules;
 use crate::submodule;
 
@@ -145,7 +145,10 @@ pub(super) fn run(
                 finds_missing = true;
                 update.remove_file(path.as_bstr())?;
             }
-            Operation::Reset(target) => update.reset(target),
+            Operation::Reset(target) => update.reset(target, |_, _| true)?,
+            Operation::ResetPaths(tree_ish, patterns) => {
+                update.reset_paths(*tree_ish, patterns)?;
+            }
             Operation::AddAll(patterns) | Operation::UpdateTracked(patterns) => {
                 finds_missing = true;
                 let untracked = matches!(operation, Operation::AddAll(_));
@@ -288,27 +291,95 @@ impl<'a> Update<'a> {
         Ok(())
     }
 
-    /// Make the entries those of `target`, the index of a tree. An entry that has the same blob and
-    /// mode stays with its metadata and marks, unless it is intent-to-add. Others get no metadata,
-    /// and keep the skip-worktree mark, as with git. No other operation follows this one, so the
-    /// folded names are left as they are.
-    fn reset(&mut self, target: &gix::index::State) {
-        let mut entries = Entries::new(target);
-        for (path, item) in entries.merged_mut() {
-            let Some(prior) = self.entries.get(path, 0) else {
-                continue;
-            };
-            let is_same = prior.id == item.id
-                && prior.mode == item.mode
-                && !prior.flags.contains(Flags::INTENT_TO_ADD);
-            if is_same {
-                *item = prior.clone();
-            } else if prior.flags.contains(Flags::SKIP_WORKTREE) {
-                item.flags = Flags::SKIP_WORKTREE | Flags::EXTENDED;
+    /// Make the entries that `given` select those of `tree_ish`, or of `HEAD`.
+    fn reset_paths(
+        &mut self,
+        tree_ish: Option<gix::ObjectId>,
+        given: &[BString],
+    ) -> Result<(), Error> {
+        let mut selection = Selection::new(given, self.ignore_case, self.worktree.precompose())?;
+        let tree = match tree_ish {
+            Some(id) => peel_to_tree(self.repo, id),
+            None => head_tree(self.repo),
+        };
+        let target = tree
+            .and_then(|tree| index_of_tree(self.repo, tree))
+            .map_err(|err| match err {
+                checkout::Error::NotATree(_) | checkout::Error::InvalidPath(_) => {
+                    Error::Objects(err.into())
+                }
+                err => err.into(),
+            })?;
+        self.reset(&target, |path, is_dir| selection.select(path, is_dir))?;
+        selection.check_matched()
+    }
+
+    /// Make the entries at the paths for which `select` holds those of `target`, the index of a
+    /// tree. An entry that has the same blob and mode stays with its metadata and marks, unless it
+    /// is intent-to-add. Others get no metadata, and keep the skip-worktree mark, as with git.
+    fn reset(
+        &mut self,
+        target: &gix::index::State,
+        mut select: impl FnMut(&BStr, bool) -> bool,
+    ) -> Result<(), Error> {
+        let target = Entries::new(target);
+        let mut paths: BTreeSet<BString> = self
+            .entries
+            .paths()
+            .chain(target.paths())
+            .map(ToOwned::to_owned)
+            .collect();
+        paths.retain(|path| {
+            let path = path.as_bstr();
+            select(
+                path,
+                self.entries.is_submodule(path) || target.is_submodule(path),
+            )
+        });
+
+        // All that is selected goes first, so that what is then in the way is not selected.
+        let mut added = Vec::new();
+        for path in paths {
+            let name = path.as_bstr();
+            let prior = self.entries.get(name, 0);
+            let mut item = target.get(name, 0).cloned();
+            if let (Some(prior), Some(item)) = (prior, &mut item) {
+                if prior.id == item.id
+                    && prior.mode == item.mode
+                    && !prior.flags.contains(Flags::INTENT_TO_ADD)
+                {
+                    continue;
+                }
+                if prior.flags.contains(Flags::SKIP_WORKTREE) {
+                    item.flags = Flags::SKIP_WORKTREE | Flags::EXTENDED;
+                }
+            }
+            self.note_attributes(name);
+            self.entries.remove(name);
+            if let Some(item) = item {
+                added.push((path, item));
             }
         }
-        self.entries = entries;
-        self.attributes_changed = true;
+        for (path, item) in added {
+            let replaced = self.entries.in_the_way(path.as_bstr(), false);
+            for (gone, stage) in &replaced {
+                let gone = gone.as_bstr();
+                let entry = self
+                    .entries
+                    .get(gone, *stage)
+                    .expect("found before")
+                    .clone();
+                check_marks(gone, &entry, true)?;
+                if !self.discard_staged
+                    && !entry.flags.contains(Flags::INTENT_TO_ADD)
+                    && !self.is_in_head(gone, &entry)?
+                {
+                    return Err(Error::StagedChanges(gone.to_owned()));
+                }
+            }
+            self.put(path.as_bstr(), item, &replaced);
+        }
+        Ok(())
     }
 
     fn add(&mut self, path: &BStr) -> Result<(), Error> {

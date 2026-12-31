@@ -22,6 +22,8 @@
 //! - [`Prepare::remove_file()`]: `git --literal-pathspecs rm -- <path>`
 //! - [`Prepare::add_all()`]: `git add --all -- <patterns>`
 //! - [`Prepare::update_tracked()`]: `git add --update -- <patterns>`
+//! - [`Prepare::unstage()`]: `git reset -- <patterns>`
+//! - [`Prepare::reset_to()`]: `git reset <tree-ish> -- <patterns>`
 //!
 //! The operations are applied in the order of the calls, and the index is written once, after all
 //! of them succeeded. Only then are files deleted. After a failure or an interruption, the index
@@ -118,6 +120,29 @@
 //! check, and submodules: with a non-empty directory, the commit has to be the one in `HEAD`, or
 //! the one that is checked out in the submodule.
 //!
+//! # Resetting entries
+//!
+//! [`Prepare::unstage()`] and [`Prepare::reset_to()`] make the index have what a tree has at the
+//! selected paths, whatever is staged there. The patterns are [those above](#patterns), and select
+//! among the paths of the index and of the tree, so that an entry that was removed comes back.
+//! `HEAD`, the worktree and an operation in progress are left alone, and no file is read, except for
+//! those whose entries stay and may hide a change.
+//!
+//! An entry that has the blob and the mode of the tree stays as it is. Another one is replaced and
+//! keeps its skip-worktree mark, and an unmerged path is resolved. Entries marked assume-unchanged
+//! or skip-worktree are selected like others.
+//!
+//! These differ from git:
+//!
+//! - A pattern has to match a path of the index or the tree ([`Error::Unmatched`]). Git ignores
+//!   one that does not.
+//! - Where the tree has a file and the index a directory, or the other way round, an entry may have
+//!   to go that no pattern selects, such as `d` for `d/x`. Git drops it. Here, one that is not in
+//!   `HEAD` is an error ([`Error::StagedChanges`]) unless [`Prepare::discard_staged()`] is set, and
+//!   one that is marked assume-unchanged or skip-worktree is refused.
+//! - An intent-to-add entry is replaced if the tree has an empty file at its path. Git leaves it.
+//! - The metadata of the entries is not refreshed, as with `git reset --no-refresh`.
+//!
 //! # Deleting files
 //!
 //! [`Prepare::remove_file()`] deletes a file too, and the directories that become empty. What
@@ -185,7 +210,7 @@
 mod entries;
 mod error;
 mod names;
-mod pattern;
+pub(crate) mod pattern;
 mod update;
 mod walk;
 mod worktree;
@@ -264,6 +289,8 @@ enum Operation {
     UpdateTracked(Vec<BString>),
     /// Make the index have what this index of a tree has.
     Reset(Box<gix::index::State>),
+    /// Do so for the paths that the patterns select, with a tree, or that of `HEAD`.
+    ResetPaths(Option<gix::ObjectId>, Vec<BString>),
 }
 
 /// Make the index of `repo` have what `target` has, the index of a tree, as
@@ -360,6 +387,29 @@ impl Prepare<'_> {
         self
     }
 
+    /// Take back what is staged at the paths that `patterns` select: give the index the entries that
+    /// the tree of `HEAD` has there, and remove those that it does not have
+    /// (`git reset -- <patterns>`). Without patterns, this is all of the index (`git reset -- .`).
+    /// Before the first commit, the entries are removed. See [resetting entries](self#resetting-entries).
+    pub fn unstage<P: Into<BString>>(mut self, patterns: impl IntoIterator<Item = P>) -> Self {
+        let patterns = patterns.into_iter().map(Into::into).collect();
+        self.operations.push(Operation::ResetPaths(None, patterns));
+        self
+    }
+
+    /// Like [`Prepare::unstage()`], with the entries of `tree_ish`: a tree, or a commit or tag that
+    /// leads to one (`git reset <tree-ish> -- <patterns>`).
+    pub fn reset_to<P: Into<BString>>(
+        mut self,
+        tree_ish: impl Into<gix::ObjectId>,
+        patterns: impl IntoIterator<Item = P>,
+    ) -> Self {
+        let patterns = patterns.into_iter().map(Into::into).collect();
+        self.operations
+            .push(Operation::ResetPaths(Some(tree_ish.into()), patterns));
+        self
+    }
+
     /// Let [`Prepare::add_all()`] add ignored files too (`git add --force`), instead of leaving
     /// them alone or, if a pattern names them, failing with [`Error::Ignored`]. The same goes for
     /// submodules whose `submodule.<name>.ignore` is `all`, which are left alone unless a pattern
@@ -394,7 +444,8 @@ impl Prepare<'_> {
     }
 
     /// Let [`Prepare::remove()`] drop entries whose content is neither in `HEAD` nor in the
-    /// worktree, instead of failing with [`Error::StagedChanges`].
+    /// worktree, instead of failing with [`Error::StagedChanges`]. [`Prepare::unstage()`] and
+    /// [`Prepare::reset_to()`] may then drop entries that their patterns do not select, too.
     pub fn discard_staged(mut self, discard: bool) -> Self {
         self.discard_staged = discard;
         self

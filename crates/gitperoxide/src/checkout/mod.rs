@@ -896,7 +896,10 @@ fn check_symlinked_gitmodules(target: &gix::index::State) -> Result<(), Error> {
     Ok(())
 }
 
-fn peel_to_tree(repo: &gix::Repository, id: gix::ObjectId) -> Result<gix::ObjectId, Error> {
+pub(crate) fn peel_to_tree(
+    repo: &gix::Repository,
+    id: gix::ObjectId,
+) -> Result<gix::ObjectId, Error> {
     let object = match repo.find_object(id) {
         Ok(object) => object,
         Err(err) if err.is_not_found() => return Err(Error::NotATree(id)),

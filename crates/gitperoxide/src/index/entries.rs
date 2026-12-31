@@ -146,18 +146,29 @@ impl Entries {
         path: &BStr,
         unmerged_below: bool,
     ) -> Result<Vec<(BString, u32)>, Error> {
-        let mut gone: Vec<(BString, u32)> = self
-            .below(path)
-            .filter(|((_, stage), _)| unmerged_below || *stage == 0)
-            .map(|(key, _)| key.clone())
-            .collect();
-        gone.extend(super::names::parents(path).map(|dir| (dir.to_owned(), 0)));
-        gone.extend((0..=3).map(|stage| (path.to_owned(), stage)));
-        gone.retain(|key| self.0.contains_key(key));
+        let mut gone = self.in_the_way(path, unmerged_below);
+        gone.extend(
+            (0..=3)
+                .map(|stage| (path.to_owned(), stage))
+                .filter(|key| self.0.contains_key(key)),
+        );
         for key in &gone {
             check_marks(key.0.as_bstr(), &self.0[key], true)?;
         }
         Ok(gone)
+    }
+
+    /// The entries that a merged entry at `path` leaves no room for, as
+    /// [`Entries::replaced_by`] says.
+    pub(super) fn in_the_way(&self, path: &BStr, unmerged_below: bool) -> Vec<(BString, u32)> {
+        let below = self
+            .below(path)
+            .filter(|((_, stage), _)| unmerged_below || *stage == 0)
+            .map(|(key, _)| key.clone());
+        let above = super::names::parents(path)
+            .map(|dir| (dir.to_owned(), 0))
+            .filter(|key| self.0.contains_key(key));
+        below.chain(above).collect()
     }
 
     /// Put `item` at `path` as its merged entry, in place of the entries `replaced`
