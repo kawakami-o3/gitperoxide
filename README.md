@@ -7,6 +7,7 @@ A pure-Rust library built on [gitoxide](https://github.com/GitoxideLabs/gitoxide
 - clone (over HTTP(S), as one operation that leaves nothing behind if it fails)
 - checkout into an existing worktree (switch / detach)
 - pull (fast-forward only)
+- reset (soft, mixed and hard)
 - index updates by path (add / remove, or `git rm` with the file) or pattern (`git add --all`,
   `git add --update`), and trees written from the index
 
@@ -97,6 +98,21 @@ With `Mode::Safe`, local changes are kept, and the pull is refused where they wo
 diverged are refused in both modes. What can be refused without the fetched commit is refused
 before anything is fetched. The documentation of the `pull` module lists what is fetched and
 written, the settings with which a pull is refused, and the differences from git.
+
+## Resetting
+
+`reset::soft(&repo, target)`, `reset::mixed()` and `reset::hard()` move the current branch to a
+commit, like `git reset`. `mixed()` also resets the index, and `hard()` the index and the worktree:
+
+```rust,ignore
+use gitperoxide::reset::{self, Target};
+
+let outcome = reset::hard(&repo, Target::Head).execute(&mut progress, &should_interrupt)?;
+```
+
+`Target::Head` stays at the current commit and discards changes. The state of a merge, cherry-pick
+or revert in progress is removed, as with git. The documentation of the `reset` module lists what
+is written, what is refused, and the differences from git.
 
 ## Updating the index
 

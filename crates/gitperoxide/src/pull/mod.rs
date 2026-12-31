@@ -133,12 +133,10 @@
 mod error;
 mod settings;
 
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use gix::bstr::{BStr, BString, ByteSlice};
-use gix::refs::transaction::PreviousValue;
-use gix::refs::{FullName, Target};
+use gix::refs::FullName;
 
 pub use crate::checkout::Mode;
 pub use crate::connection::ConfigureClientFn;
@@ -147,12 +145,16 @@ pub use error::{Error, NoMergeReason};
 use crate::checkout;
 use crate::connection::Credentials;
 use crate::fetch;
+use crate::head_update::{self, HeadUpdate, LockError, ResetError};
 use crate::hooks;
-use crate::ref_update::{BoxError, Writer, check_name_conflicts, is_ancestor};
+use crate::ref_update::{BoxError, is_ancestor};
 use crate::remote_config::{Remote, Remotes};
 
 /// The reflog action of a pull with fast-forwards only, as git names it.
 const ACTION: &str = "pull --ff-only";
+
+/// The reflog message of `ORIG_HEAD` that git's merge writes.
+const ORIG_HEAD_MESSAGE: &str = "updating ORIG_HEAD";
 
 /// The files that git removes from the git directory after a merge (`remove_merge_branch_state`).
 const MERGE_STATE: [&str; 4] = ["MERGE_LABELS", "MERGE_MSG", "MERGE_MODE", "MERGE_RR"];
@@ -318,12 +320,10 @@ impl Prepare<'_> {
             repo,
             mode,
             run_filters,
-            writer: before.writer,
-            branch: before.branch,
-            head_raw: before.head_raw,
+            head: before.head,
             head_tree: before.head_tree,
         };
-        let (merge, checkout) = match before.head {
+        let (merge, checkout) = match merger.head.value() {
             None => merger.initial(merged, progress, should_interrupt)?,
             Some(head) => {
                 if head == merged || is_ancestor(repo, merged, head).map_err(Error::Objects)? {
@@ -348,13 +348,7 @@ impl Prepare<'_> {
 
 /// What is known before the fetch.
 struct Before<'repo> {
-    writer: Writer<'repo>,
-    /// The branch `HEAD` refers to; `None` if it is detached.
-    branch: Option<FullName>,
-    /// The commit of `HEAD`; `None` if it is unborn.
-    head: Option<gix::ObjectId>,
-    /// The content of `HEAD`.
-    head_raw: Target,
+    head: HeadUpdate<'repo>,
     head_tree: gix::ObjectId,
     /// The remote to fetch from, if there is one.
     remote: Option<Remote>,
@@ -365,7 +359,7 @@ struct Before<'repo> {
 impl Before<'_> {
     /// Why there is nothing to merge, the way git tells it: a detached `HEAD` first.
     fn no_merge_reason(&self, upstream: Option<BString>) -> NoMergeReason {
-        if self.branch.is_none() {
+        if self.head.branch().is_none() {
             NoMergeReason::Detached
         } else if let Some(upstream) = upstream {
             NoMergeReason::UpstreamNotFetched(upstream)
@@ -395,24 +389,7 @@ fn check(repo: &gix::Repository, mode: Mode, skip_hooks: bool) -> Result<Before<
     }
 
     let head = checkout::read_head(repo).map_err(Error::Checkout)?;
-    let branch = match &head.raw {
-        Target::Object(_) => None,
-        Target::Symbolic(name) => {
-            if head.end.as_ref() != Some(name) {
-                return Err(Error::Unsupported(
-                    "HEAD refers to a symbolic ref, which git would follow to another branch"
-                        .into(),
-                ));
-            }
-            if !name.as_bstr().starts_with(b"refs/heads/") {
-                return Err(Error::Unsupported(format!(
-                    "HEAD refers to {}, which is not a branch",
-                    name.as_bstr()
-                )));
-            }
-            Some(name.clone())
-        }
-    };
+    let branch = head_update::branch(&head).map_err(Error::Unsupported)?;
     let short = branch
         .as_ref()
         .map(|name| name.as_bstr()[b"refs/heads/".len()..].as_bstr());
@@ -429,17 +406,8 @@ fn check(repo: &gix::Repository, mode: Mode, skip_hooks: bool) -> Result<Before<
     let head_tree = checkout::tree_of_head(repo, &head).map_err(Error::Checkout)?;
     checkout::check_before(repo, head_tree, mode).map_err(Error::Checkout)?;
 
-    let writer = Writer::new(repo).map_err(Error::Unsupported)?;
-    if let Some(reason) = writer.committer_error() {
-        let logged = writer.logs("HEAD".into())
-            || writer.logs("ORIG_HEAD".into())
-            || branch
-                .as_ref()
-                .is_some_and(|name| writer.logs(name.as_bstr()));
-        if logged {
-            return Err(Error::Unsupported(reason.to_owned()));
-        }
-    }
+    let moving = HeadUpdate::new(repo, &head, branch.clone()).map_err(Error::Unsupported)?;
+    moving.check_committer().map_err(Error::Unsupported)?;
 
     let remotes = Remotes::from_config(config, repo.object_hash()).map_err(Error::Unsupported)?;
     let configured = short.and_then(|short| remotes.branch(short));
@@ -459,10 +427,7 @@ fn check(repo: &gix::Repository, mode: Mode, skip_hooks: bool) -> Result<Before<
         check_refspecs(remote, branch, repo)?;
     }
     Ok(Before {
-        writer,
-        branch,
-        head: head.value,
-        head_raw: head.raw.clone(),
+        head: moving,
         head_tree,
         remote,
         merge: configured
@@ -527,41 +492,11 @@ struct Merger<'repo> {
     repo: &'repo gix::Repository,
     mode: Mode,
     run_filters: bool,
-    writer: Writer<'repo>,
-    branch: Option<FullName>,
-    head_raw: Target,
+    head: HeadUpdate<'repo>,
     head_tree: gix::ObjectId,
 }
 
 impl Merger<'_> {
-    /// Fail if `HEAD` is not what it was, or leads elsewhere, now that the ref to move is
-    /// locked.
-    fn check_head(&self, value: Option<gix::ObjectId>) -> Result<(), Error> {
-        let now = checkout::read_head(self.repo).map_err(Error::Checkout)?;
-        if now.raw != self.head_raw || now.value != value {
-            return Err(Error::Ref(
-                "HEAD changed since it was read, before the ref to move was locked".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// The ref that moves: the branch, or a detached `HEAD`.
-    fn moved(&self) -> FullName {
-        self.branch
-            .clone()
-            .unwrap_or_else(|| FullName::try_from("HEAD").expect("HEAD is a valid ref name"))
-    }
-
-    /// The reflogs that a move writes to: that of the ref that moves, and that of `HEAD`.
-    fn logs(&self) -> Vec<FullName> {
-        let mut logs = vec![self.moved()];
-        if self.branch.is_some() {
-            logs.push(FullName::try_from("HEAD").expect("HEAD is a valid ref name"));
-        }
-        logs
-    }
-
     fn checkout(
         &self,
         commit: gix::ObjectId,
@@ -573,12 +508,38 @@ impl Merger<'_> {
         checkout::commit_over(
             self.repo,
             self.head_tree,
-            (commit, tree),
+            tree,
+            (None, Some(commit)),
             (self.mode, self.run_filters),
             progress,
             should_interrupt,
         )
         .map_err(Error::Checkout)
+    }
+
+    /// Reset `HEAD`, the index and the worktree to `commit`, as `git reset --hard <commit>` does.
+    fn reset(
+        &self,
+        commit: gix::ObjectId,
+        progress: &mut dyn gix::DynNestedProgress,
+        should_interrupt: &AtomicBool,
+    ) -> Result<checkout::Outcome, Error> {
+        let message = format!("reset: moving to {commit}");
+        let outcome = self
+            .head
+            .reset(Some(commit), &message, || {
+                self.checkout(commit, progress, should_interrupt)
+            })
+            .map_err(|err| match err {
+                ResetError::Lock(err) => err.into(),
+                ResetError::Work(err) => err,
+                ResetError::NotUpdated { done, source } => Error::NotUpdated {
+                    checkout: done,
+                    source,
+                },
+            })?;
+        self.head.remove_files(&checkout::BRANCH_STATE);
+        Ok(outcome)
     }
 
     /// Nothing to merge: with Safe, only `ORIG_HEAD`; with Force, the reset to `HEAD`.
@@ -591,41 +552,13 @@ impl Merger<'_> {
         let merge = Merge::UpToDate { head };
         match self.mode {
             Mode::Safe => {
-                self.write_orig_head(head).map_err(Error::OrigHead)?;
-                self.remove_state(&MERGE_STATE);
+                self.head
+                    .write_orig_head(head, ORIG_HEAD_MESSAGE)
+                    .map_err(Error::OrigHead)?;
+                self.head.remove_files(&MERGE_STATE);
                 Ok((merge, None))
             }
-            Mode::Force => {
-                // The ref keeps its value, but is locked so that it cannot move while the index and
-                // the worktree are reset to it. The lock is released without writing.
-                let _locked = self
-                    .writer
-                    .lock(
-                        &self.moved(),
-                        Target::Object(head),
-                        PreviousValue::MustExistAndMatch(Target::Object(head)),
-                    )
-                    .map_err(Error::Ref)?;
-                self.check_head(Some(head))?;
-                let outcome = self.checkout(head, progress, should_interrupt)?;
-                let written = self.write_orig_head(head).and_then(|()| {
-                    // git does not write a ref whose value stays, but adds the line of `HEAD`.
-                    if self.branch.is_some() {
-                        self.writer
-                            .lines(&["HEAD".into()], (Some(head), head), &reset_message(head))?
-                            .append()?;
-                    }
-                    Ok(())
-                });
-                if let Err(source) = written {
-                    return Err(Error::NotUpdated {
-                        checkout: outcome,
-                        source,
-                    });
-                }
-                self.remove_state(&checkout::BRANCH_STATE);
-                Ok((merge, Some(outcome)))
-            }
+            Mode::Force => Ok((merge, Some(self.reset(head, progress, should_interrupt)?))),
         }
     }
 
@@ -637,55 +570,28 @@ impl Merger<'_> {
         progress: &mut dyn gix::DynNestedProgress,
         should_interrupt: &AtomicBool,
     ) -> Result<(Merge, Option<checkout::Outcome>), Error> {
-        let moved = self.moved();
-        let transaction = self
-            .writer
-            .lock(
-                &moved,
-                Target::Object(merged),
-                PreviousValue::MustExistAndMatch(Target::Object(head)),
-            )
-            .map_err(Error::Ref)?;
-        self.check_head(Some(head))?;
-        let logs = self.logs();
-        let logs: Vec<&BStr> = logs.iter().map(FullName::as_bstr).collect();
-        let message = match self.mode {
-            Mode::Safe => format!("{ACTION}: Fast-forward"),
-            Mode::Force => reset_message(merged),
+        let merge = Merge::FastForward {
+            old: head,
+            new: merged,
         };
+        if self.mode == Mode::Force {
+            return Ok((merge, Some(self.reset(merged, progress, should_interrupt)?)));
+        }
+        let locked = self.head.lock(Some(merged))?;
         let lines = self
-            .writer
-            .lines(&logs, (Some(head), merged), &message)
+            .head
+            .lines(merged, &format!("{ACTION}: Fast-forward"))
             .map_err(Error::Ref)?;
-        if self.mode == Mode::Safe {
-            self.write_orig_head(head).map_err(Error::OrigHead)?;
-        }
+        self.head
+            .write_orig_head(head, ORIG_HEAD_MESSAGE)
+            .map_err(Error::OrigHead)?;
         let outcome = self.checkout(merged, progress, should_interrupt)?;
-        let written = (|| -> Result<(), BoxError> {
-            if self.mode == Mode::Force {
-                self.write_orig_head(head)?;
-            }
+        let outcome = updated(outcome, || {
             lines.append()?;
-            transaction.commit(None)?;
-            Ok(())
-        })();
-        if let Err(source) = written {
-            return Err(Error::NotUpdated {
-                checkout: outcome,
-                source,
-            });
-        }
-        self.remove_state(match self.mode {
-            Mode::Safe => &MERGE_STATE[..],
-            Mode::Force => &checkout::BRANCH_STATE[..],
-        });
-        Ok((
-            Merge::FastForward {
-                old: head,
-                new: merged,
-            },
-            Some(outcome),
-        ))
+            locked.commit()
+        })?;
+        self.head.remove_files(&MERGE_STATE);
+        Ok((merge, Some(outcome)))
     }
 
     /// Create the unborn branch at `merged`.
@@ -695,99 +601,43 @@ impl Merger<'_> {
         progress: &mut dyn gix::DynNestedProgress,
         should_interrupt: &AtomicBool,
     ) -> Result<(Merge, Option<checkout::Outcome>), Error> {
-        let branch = self.moved();
-        check_name_conflicts(self.repo, &branch).map_err(Error::Ref)?;
-        let transaction = self
-            .writer
-            .lock(&branch, Target::Object(merged), PreviousValue::MustNotExist)
-            .map_err(Error::Ref)?;
-        self.check_head(None)?;
-        let logs = self.logs();
-        let logs: Vec<&BStr> = logs.iter().map(FullName::as_bstr).collect();
-        let message = match self.mode {
-            Mode::Safe => "initial pull".to_owned(),
-            Mode::Force => reset_message(merged),
-        };
+        let merge = Merge::Initial { new: merged };
+        if self.mode == Mode::Force {
+            return Ok((merge, Some(self.reset(merged, progress, should_interrupt)?)));
+        }
+        let locked = self.head.lock(Some(merged))?;
         let lines = self
-            .writer
-            .lines(&logs, (None, merged), &message)
+            .head
+            .lines(merged, "initial pull")
             .map_err(Error::Ref)?;
         let outcome = self.checkout(merged, progress, should_interrupt)?;
-        let written = (|| -> Result<(), BoxError> {
-            if self.mode == Mode::Force {
-                self.remove_orig_head()?;
-            }
+        let outcome = updated(outcome, || {
             lines.append()?;
-            transaction.commit(None)?;
-            Ok(())
-        })();
-        if let Err(source) = written {
-            return Err(Error::NotUpdated {
-                checkout: outcome,
-                source,
-            });
-        }
-        if self.mode == Mode::Force {
-            self.remove_state(&checkout::BRANCH_STATE);
-        }
-        Ok((Merge::Initial { new: merged }, Some(outcome)))
-    }
-
-    /// Set `ORIG_HEAD` to `head`, with a reflog line if its value changes.
-    fn write_orig_head(&self, head: gix::ObjectId) -> Result<(), BoxError> {
-        let name = FullName::try_from("ORIG_HEAD")?;
-        let old = self.orig_head()?;
-        let message = match self.mode {
-            Mode::Safe => "updating ORIG_HEAD",
-            Mode::Force => "reset: updating ORIG_HEAD",
-        };
-        let lines = if old == Some(head) {
-            None
-        } else {
-            Some(
-                self.writer
-                    .lines(&["ORIG_HEAD".into()], (old, head), message)?,
-            )
-        };
-        let transaction = self
-            .writer
-            .lock(&name, Target::Object(head), PreviousValue::Any)?;
-        if let Some(lines) = lines {
-            lines.append()?;
-        }
-        transaction.commit(None)?;
-        Ok(())
-    }
-
-    /// Remove `ORIG_HEAD` and its reflog, if it is there.
-    fn remove_orig_head(&self) -> Result<(), BoxError> {
-        match self.orig_head()? {
-            Some(old) => self
-                .writer
-                .delete(&[(FullName::try_from("ORIG_HEAD")?, old)], true),
-            None => Ok(()),
-        }
-    }
-
-    /// The value of `ORIG_HEAD`, if it has one.
-    fn orig_head(&self) -> Result<Option<gix::ObjectId>, BoxError> {
-        Ok(self
-            .repo
-            .try_find_reference("ORIG_HEAD")?
-            .and_then(|reference| reference.target().try_id().map(ToOwned::to_owned)))
-    }
-
-    /// Remove these files of the git directory, as git does after a merge or reset. As with git,
-    /// which warns, a file that cannot be removed does not fail the pull.
-    fn remove_state(&self, names: &[&str]) {
-        let git_dir: &Path = self.repo.git_dir();
-        for name in names {
-            let _ = std::fs::remove_file(git_dir.join(name));
-        }
+            locked.commit()
+        })?;
+        Ok((merge, Some(outcome)))
     }
 }
 
-/// The reflog message of `git reset --hard <id>`, with the id as given.
-fn reset_message(id: gix::ObjectId) -> String {
-    format!("reset: moving to {id}")
+/// Write the refs with `write` after the checkout, whose `outcome` the error has if that fails.
+fn updated(
+    outcome: checkout::Outcome,
+    write: impl FnOnce() -> Result<(), BoxError>,
+) -> Result<checkout::Outcome, Error> {
+    match write() {
+        Ok(()) => Ok(outcome),
+        Err(source) => Err(Error::NotUpdated {
+            checkout: outcome,
+            source,
+        }),
+    }
+}
+
+impl From<LockError> for Error {
+    fn from(err: LockError) -> Self {
+        match err {
+            LockError::Ref(err) => Error::Ref(err),
+            LockError::Head(err) => Error::Checkout(err),
+        }
+    }
 }

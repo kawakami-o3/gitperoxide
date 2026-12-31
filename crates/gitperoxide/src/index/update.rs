@@ -145,6 +145,7 @@ pub(super) fn run(
                 finds_missing = true;
                 update.remove_file(path.as_bstr())?;
             }
+            Operation::Reset(target) => update.reset(target),
             Operation::AddAll(patterns) | Operation::UpdateTracked(patterns) => {
                 finds_missing = true;
                 let untracked = matches!(operation, Operation::AddAll(_));
@@ -285,6 +286,29 @@ impl<'a> Update<'a> {
             return Err(Error::Interrupted);
         }
         Ok(())
+    }
+
+    /// Make the entries those of `target`, the index of a tree. An entry that has the same blob and
+    /// mode stays with its metadata and marks, unless it is intent-to-add. Others get no metadata,
+    /// and keep the skip-worktree mark, as with git. No other operation follows this one, so the
+    /// folded names are left as they are.
+    fn reset(&mut self, target: &gix::index::State) {
+        let mut entries = Entries::new(target);
+        for (path, item) in entries.merged_mut() {
+            let Some(prior) = self.entries.get(path, 0) else {
+                continue;
+            };
+            let is_same = prior.id == item.id
+                && prior.mode == item.mode
+                && !prior.flags.contains(Flags::INTENT_TO_ADD);
+            if is_same {
+                *item = prior.clone();
+            } else if prior.flags.contains(Flags::SKIP_WORKTREE) {
+                item.flags = Flags::SKIP_WORKTREE | Flags::EXTENDED;
+            }
+        }
+        self.entries = entries;
+        self.attributes_changed = true;
     }
 
     fn add(&mut self, path: &BStr) -> Result<(), Error> {
