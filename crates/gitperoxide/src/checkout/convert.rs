@@ -8,6 +8,7 @@
 //! attribute files that git reads in another way than gix.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::index::entry::Mode as EntryMode;
