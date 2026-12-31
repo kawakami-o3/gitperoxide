@@ -613,6 +613,45 @@ fn line_endings_are_converted_with_eol() {
     compare_line_endings(&[("core.eol", "crlf")]);
 }
 
+/// Files are compared and stored with the global attribute file that git reads: a relative path
+/// is one from the root of the worktree, which is not the directory of this process.
+#[test]
+fn the_global_attribute_file_applies() {
+    for (value, safecrlf) in [("attrs", "false"), ("attrs", "true"), ("", "false")] {
+        let config = &[("core.attributesFile", value), ("core.safecrlf", safecrlf)];
+        same(
+            config,
+            |repo| {
+                write(
+                    repo,
+                    "attrs",
+                    "*.lf text eol=lf\n*.txt text eol=crlf\n*.id ident\n",
+                );
+                stage(repo, "kept.txt", &[(0, "100644", "a\n")]);
+                write(repo, "kept.txt", "a\r\n");
+                write(repo, "new.txt", "a\r\nb\r\n");
+                write(repo, "new.lf", "a\nb\n");
+                write(repo, "new.id", "$Id: x $\n");
+            },
+            &[
+                Add("kept.txt"),
+                Add("new.txt"),
+                Add("new.lf"),
+                Add("new.id"),
+            ],
+        );
+    }
+    refused(
+        &[("core.attributesFile", "attrs"), ("core.safecrlf", "true")],
+        |repo| {
+            write(repo, "attrs", "* text eol=lf\n");
+            write(repo, "file", "a\r\n");
+        },
+        &[Add("file")],
+        |err| matches!(err, Error::Convert(_)),
+    );
+}
+
 #[test]
 fn attributes_that_changed_do_not_touch_an_unchanged_file() {
     same(

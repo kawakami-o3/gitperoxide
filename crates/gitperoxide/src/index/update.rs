@@ -22,6 +22,7 @@ use super::{Error, Operation, Outcome, PathError, Prepare};
 use crate::checkout::convert::{self, Converter, Refusal};
 use crate::checkout::engine::{self, is_absent, is_reparse_point, worktree_path};
 use crate::checkout::filter::{self, Driver};
+use crate::checkout::global_attributes;
 use crate::checkout::{head_tree, lock_index, read_index};
 use crate::gitmodules::Gitmodules;
 use crate::submodule;
@@ -86,7 +87,8 @@ pub(super) fn run(
         return Err(Error::Unsupported("a sparse index".into()));
     }
 
-    let quiet = convert::without_drivers(repo)?;
+    let attributed = global_attributes::apply(repo)?;
+    let quiet = convert::without_drivers(&attributed)?;
     let fs = repo
         .filesystem_options()
         .map_err(Error::boxed(Error::Index))?;
@@ -94,6 +96,7 @@ pub(super) fn run(
     let entries = Entries::new(&index);
     let mut update = Update {
         repo,
+        attributed: &attributed,
         quiet: &quiet,
         workdir,
         worktree: Worktree::new(repo, workdir, fs.precompose_unicode),
@@ -233,7 +236,9 @@ enum Purpose {
 
 struct Update<'a> {
     repo: &'a gix::Repository,
-    /// `repo` without drivers and `core.safecrlf`.
+    /// `repo` with the global attribute file that git reads. Used to convert files only.
+    attributed: &'a gix::Repository,
+    /// `attributed` without drivers and `core.safecrlf`.
     quiet: &'a gix::Repository,
     workdir: &'a Path,
     worktree: Worktree<'a>,
@@ -1111,7 +1116,7 @@ impl<'a> Update<'a> {
             Purpose::Store => match &mut self.converter {
                 Some(converter) => converter,
                 None => self.converter.insert(Converter::new(
-                    self.repo,
+                    self.attributed,
                     &self.attributes,
                     Source::WorktreeThenIdMapping,
                 )?),

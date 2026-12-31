@@ -679,27 +679,57 @@ false (git: input), and values git fails on, such as `bogus`, as false.
 
 gix-attributes 0.38 applies lines of 2048 bytes or more, files of 100 MiB or more, lines after a NUL
 in a blob, and a line starting with a byte order mark in a blob; git ignores them or reads them
-otherwise.
+otherwise. It also removes byte order marks other than that of UTF-8, and ignores a macro definition
+in quotes (`"[attr]name" text`), which git accepts.
 
 - **Affects:** Checkout where such a `.gitattributes` decides how a file is converted or compared.
 - **Handling:** Checkout fails with `Error::Unsupported` for such `.gitattributes` blobs of the
   index and the target tree, `.gitattributes` files in the worktree, and system and global attribute
-  files.
+  files. The byte order mark of UTF-8 is accepted in the latter, where git removes it too.
 - **Category:** Worked around
 - **Scenarios:** `co6_long_line_2048`, `co6_attributes_nul`, `co6_attributes_bom`,
-  `co6_worktree_attributes_long_line`
+  `co6_worktree_attributes_long_line`, `co6_attributes_file_quoted_macro`
+
+### Macros that are defined again
+
+gix-attributes 0.38 takes over macro definitions into an `Outcome` only when the number of known
+attribute names changed. A macro that the root `.gitattributes` defines again, with names that are
+known already, keeps the definition of the global attribute file, where the `Outcome` was made
+before the root was read.
+
+- **Affects:** Finding the filter driver and other attributes of a path.
+- **Handling:** gitperoxide makes the `Outcome` from an empty collection of names, as gix-filter
+  does, so that all definitions are taken over at the first path.
+- **Category:** Worked around
+- **Scenarios:** `co6_attributes_file_macro_again`
+
+### Which file is the global attribute file
+
+gix 0.91 resolves a relative `core.attributesFile` from the current directory of the process, where
+git takes the root of the worktree. It uses the default file for an empty value, where git uses
+none, and takes an empty `XDG_CONFIG_HOME` as a relative path, where git ignores it. Without `HOME`,
+it looks the home directory up, which git does not.
+
+- **Affects:** `checkout`, `clone`, `pull` and `index`, wherever they convert files.
+- **Handling:** gitperoxide finds the file by git's rules, and hands it to gix as an absolute
+  `core.attributesFile` in a copy of the repository in memory.
+- **Category:** Worked around
+- **Scenarios:** `co6_attributes_file_relative`, `the_global_attribute_file_applies`,
+  `the_default_global_attribute_file_applies`
 
 ### The system attribute file
 
 gix-path 0.14 takes `/etc/gitattributes` as the system attribute file off Windows. git reads
 `$(prefix)/etc/gitattributes`, which may be elsewhere, such as `/opt/homebrew/etc/gitattributes`.
+gix takes any value of `GIT_ATTR_NOSYSTEM` as true, git reads it as a boolean.
 
 - **Affects:** Checkout where the system attribute file of git assigns conversions.
-- **Handling:** gitperoxide checks `/etc/gitattributes`, `/usr/local/etc/gitattributes` and
-  `/opt/homebrew/etc/gitattributes`, and fails with `Error::Unsupported` if one assigns attributes
-  that may change what is written. A git installed with another prefix is not found. On Windows, the
-  system attribute file of Git for Windows is checked only where gix reads it, as gitperoxide does
-  not run git to find it.
+- **Handling:** On Windows, the file of Git for Windows applies where gix reads it. Elsewhere,
+  gitperoxide checks `/etc/gitattributes`, `/usr/local/etc/gitattributes` and
+  `/opt/homebrew/etc/gitattributes`, unless the options leave system attributes out or
+  `GIT_ATTR_NOSYSTEM` is true, and fails with `Error::Unsupported` if one assigns attributes that
+  may change what is written. A git installed with another prefix is not found, as gitperoxide does
+  not run git.
 - **Category:** Deferred
 - **Scenarios:** none
 

@@ -1397,6 +1397,22 @@ pub fn all() -> Vec<Scenario> {
             }
         }),
         s(
+            "co6_attributes_file_link_added",
+            &["attrs - Of@ - -", "a A L A A"],
+        )
+        .then(|repo| {
+            attributes_file_at(repo, "../outside/f", "* text eol=crlf\n");
+            repo.git(&["config", "core.attributesFile", "attrs"]);
+        }),
+        s(
+            "co6_attributes_file_below_link_added",
+            &["d - O@ - -", "a A L A A"],
+        )
+        .then(|repo| {
+            attributes_file_at(repo, "../outside/f", "* text eol=crlf\n");
+            repo.git(&["config", "core.attributesFile", "d/f"]);
+        }),
+        s(
             "executable_bits_of_others_racy",
             &["f A C A A", "g A A A A"],
         )
@@ -2335,6 +2351,140 @@ pub fn all() -> Vec<Scenario> {
         s("co6_attributes_file_astextplain", &["a A L A A"]).then(|repo| {
             attributes_file(repo, "*.doc diff=astextplain\n*.DOC diff=astextplain\n");
         }),
+        // A relative path is one from the root of the worktree.
+        s("co6_attributes_file_relative", &["a A L A A"]).then(|repo| {
+            attributes_file_at(repo, "../outside/attributes", "* text eol=crlf\n");
+        }),
+        s("co6_attributes_file_empty", &["a A L A A"]).then(|repo| {
+            repo.git(&["config", "core.attributesFile", ""]);
+        }),
+        s("co6_attributes_file_optional", &["a A L A A"]).then(|repo| {
+            repo.git(&[
+                "config",
+                "core.attributesFile",
+                ":(optional)../outside/gone",
+            ]);
+        }),
+        s("co6_attributes_file_prefix", &["a A L A A"]).then(|repo| {
+            repo.git(&[
+                "config",
+                "core.attributesFile",
+                "%(prefix)/etc/gitattributes",
+            ]);
+        }),
+        s("co6_attributes_file_bom", &["a A L A A"]).then(|repo| {
+            attributes_file(repo, "\u{feff}* text eol=crlf\n");
+        }),
+        s("co6_attributes_file_nul", &["a A L A A"]).then(|repo| {
+            attributes_file(repo, "#x\0\n* text eol=crlf\n");
+        }),
+        s("co6_attributes_file_long_line", &["a A L A A"]).then(|repo| {
+            attributes_file(repo, &format!("a text eol=crlf {}\n", "x".repeat(2048)));
+        }),
+        s("co6_attributes_file_quoted_macro", &["a A L A A"]).then(|repo| {
+            attributes_file(repo, "\"[attr]mine z\" text eol=crlf\na mine\n");
+        }),
+        s(
+            "co6_attributes_file_overridden",
+            &[".gitattributes - T:a,-text - -", "a A L A A", "b A L A A"],
+        )
+        .then(|repo| {
+            attributes_file(repo, "* text eol=crlf\n");
+        }),
+        // The root defines the macro again, with names that are known by then.
+        s(
+            "co6_attributes_file_macro_again",
+            &[".gitattributes - T:[attr]mine,text,eol=lf - -", "a A L A A"],
+        )
+        .then(|repo| {
+            attributes_file(repo, "[attr]mine text eol=crlf filter=x\na mine\n");
+            append_config(repo, "[filter \"x\"]\n\tsmudge = cat\n");
+        }),
+        s(
+            "co6_attributes_file_unchanged",
+            &["a A B A Ac", "k A A A Ac"],
+        )
+        .then(|repo| {
+            attributes_file(repo, "* text eol=crlf\n");
+        }),
+        s("co6_attributes_file_modified", &["a A L A Lc"]).then(|repo| {
+            attributes_file(repo, "* text eol=crlf\n");
+        }),
+        s("co6_attributes_file_ident", &["a A Id A A"]).then(|repo| {
+            attributes_file(repo, "* ident\n");
+        }),
+        s("co6_attributes_file_filter_undefined", &["a A L A A"]).then(|repo| {
+            attributes_file(repo, "* filter=lfs\n");
+        }),
+        s("co6_attributes_file_filter", &["a A L A A"]).then(|repo| {
+            attributes_file(repo, "* filter=x\n");
+            append_config(repo, "[filter \"x\"]\n\tsmudge = cat\n");
+        }),
+        s("co6_attributes_file_encoding", &["a A L A A"]).then(|repo| {
+            attributes_file(repo, "* working-tree-encoding=UTF-16\n");
+        }),
+        // The file is in the worktree. git reads it once the first file is written.
+        s(
+            "co6_attributes_file_tracked",
+            &[
+                "attrs T:*,text,eol=crlf T:*,text,eol=crlf T:*,text,eol=crlf T:*,text,eol=crlf",
+                "a A L A A",
+            ],
+        )
+        .then(|repo| {
+            repo.git(&["config", "core.attributesFile", "attrs"]);
+        }),
+        s(
+            "co6_attributes_file_added",
+            &["attrs - T:*,text,eol=crlf - -", "a A L A A", "k A A A A"],
+        )
+        .then(|repo| {
+            repo.git(&["config", "core.attributesFile", "attrs"]);
+            make_racy(repo, "k");
+        }),
+        s(
+            "co6_attributes_file_removed",
+            &[
+                "attrs T:*,text,eol=crlf - T:*,text,eol=crlf T:*,text,eol=crlf",
+                "a A L A A",
+            ],
+        )
+        .then(|repo| {
+            repo.git(&["config", "core.attributesFile", "attrs"]);
+        }),
+        s(
+            "co6_attributes_file_removed_alone",
+            &[
+                "attrs T:*,text,eol=crlf - T:*,text,eol=crlf T:*,text,eol=crlf",
+                "k A A A A",
+            ],
+        )
+        .then(|repo| {
+            repo.git(&["config", "core.attributesFile", "attrs"]);
+            make_racy(repo, "k");
+        }),
+        s(
+            "co6_attributes_file_changed",
+            &[
+                "attrs T:*,text,eol=crlf T:*,-text T:*,text,eol=crlf T:*,text,eol=crlf",
+                "a A L A A",
+            ],
+        )
+        .then(|repo| {
+            repo.git(&["config", "core.attributesFile", "attrs"]);
+        }),
+        s(
+            "co6_attributes_file_touched",
+            &[
+                "attrs T:*,text,eol=crlf T:*,text,eol=crlf T:*,text,eol=crlf T:*,text,eol=crlf",
+                "a A L A A",
+            ],
+        )
+        .then(|repo| {
+            repo.git(&["config", "core.attributesFile", "attrs"]);
+            make_touched(repo, "attrs");
+        })
+        .without_refresh(),
     ]);
     scenarios
 }
@@ -2356,6 +2506,13 @@ fn other_id(repo: &Repo, path: &str) {
         *byte = b'0';
     }
     std::fs::write(&file, data).expect("write file");
+}
+
+/// Write `content` to `path`, relative to the worktree, and make that path the value of
+/// `core.attributesFile`.
+fn attributes_file_at(repo: &Repo, path: &str, content: &str) {
+    std::fs::write(repo.path.join(path), content).expect("write the attributes file");
+    repo.git(&["config", "core.attributesFile", path]);
 }
 
 /// Write `content` to a file outside the worktree and make it the global attributes file of the

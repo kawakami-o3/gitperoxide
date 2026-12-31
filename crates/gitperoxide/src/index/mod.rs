@@ -59,7 +59,8 @@
 //!
 //! The content is converted as git converts it: with the attributes of the worktree's
 //! `.gitattributes`, or else the index's at that point of the update, for `text`, `eol`, `crlf`,
-//! `ident`, `core.autocrlf` and `core.eol`. With `core.safecrlf=true`, a file whose line endings
+//! `ident`, `core.autocrlf` and `core.eol`. The system and global attribute files apply as in
+//! [`checkout`](crate::checkout#conversions). With `core.safecrlf=true`, a file whose line endings
 //! would not survive is an error; the warning of the default, `core.safecrlf=warn`, is not given.
 //!
 //! A file to which a filter driver applies fails with [`Error::Unsupported`] unless

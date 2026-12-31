@@ -17,6 +17,7 @@ use gix::index::entry::{Flags, Mode as EntryMode, Stat};
 use super::convert::{self, Converter};
 use super::decision::{self, Current, Decision, Tree, Worktree};
 use super::filter::{self, Driver};
+use super::global_attributes;
 use super::{Error, LocalChange, LocalChangeKind, Mode, Outcome, PathError};
 
 /// How local changes are treated.
@@ -133,7 +134,8 @@ pub(crate) fn update(
     } else {
         None
     };
-    let quiet = convert::without_drivers(repo)?;
+    // The copy reads the attribute files that git reads; `repo` is left as the caller opened it.
+    let quiet = convert::without_drivers(&global_attributes::apply(repo)?)?;
     let mut status = worktree_status(&quiet, &index, fs.symlink, &drivers, should_interrupt)?;
     let recorded = match recorded {
         Some(mut recorded) => {
@@ -181,6 +183,14 @@ pub(crate) fn update(
         key,
     )?;
     check_written_symlinks(&plan, fs.symlink)?;
+    let global_paths = global_attributes::paths_in_worktree(repo, workdir, key)?;
+    let is_global = |path: &BStr| {
+        let path = key(path);
+        global_paths
+            .iter()
+            .any(|step| *step == path || is_below(step.as_bstr(), path.as_bstr()))
+    };
+    check_global_attributes_kept(&plan, workdir, fs.symlink, &is_global)?;
     let Conversions {
         mut converter,
         filtered,
@@ -201,7 +211,7 @@ pub(crate) fn update(
         plan.writes.sort_by(|a, b| a.path.cmp(&b.path));
     }
     check_path_lengths(repo, workdir, &plan)?;
-    if changes_attributes(&plan, &index) {
+    if changes_attributes(&plan, &index, &is_global) {
         smudge_kept_entries(&mut plan, &status, &index);
     }
     for name in filtered.values() {
@@ -1175,9 +1185,14 @@ fn kept_stat(entry: &gix::index::Entry, seen: Option<&Seen>) -> Stat {
 /// Whether the checkout writes, removes or replaces a `.gitattributes`, which may change how the
 /// files it keeps are converted: the index after the checkout has other `.gitattributes`
 /// entries (path and id) than the current index, or one is among the files removed, written or
-/// cleared out of the way, or in a directory that is replaced.
-fn changes_attributes(plan: &Plan, index: &gix::index::State) -> bool {
-    let is_attributes = |path: &BStr| split_parent(path).1 == ".gitattributes";
+/// cleared out of the way, or in a directory that is replaced. The same goes for the global
+/// attribute file, if it is in the worktree: `is_global` tells whether a path leads to it.
+fn changes_attributes(
+    plan: &Plan,
+    index: &gix::index::State,
+    is_global: &dyn Fn(&BStr) -> bool,
+) -> bool {
+    let is_attributes = |path: &BStr| split_parent(path).1 == ".gitattributes" || is_global(path);
     let entries = |state: &gix::index::State| -> BTreeSet<(BString, gix::ObjectId)> {
         state
             .entries()
@@ -1292,7 +1307,7 @@ pub(crate) fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
     convert::check_conversion_settings(&config)?;
     convert::check_attribute_tree(&config)?;
     convert::check_attribute_source_variable(std::env::var_os("GIT_ATTR_SOURCE").as_deref())?;
-    convert::check_global_attribute_files(repo)?;
+    global_attributes::check(repo)?;
     if config.string("extensions.compatObjectFormat").is_some() {
         return Err(Error::Unsupported(
             "repositories with extensions.compatObjectFormat".into(),
@@ -2730,6 +2745,60 @@ fn check_conversions<'repo>(
         filtered,
         rewritten,
     })
+}
+
+/// Refuse to change the global attribute file, or a symbolic link that leads to it, where files
+/// are converted: `is_global` tells whether a path is one of these. git reads the file when it
+/// writes the first regular file, after removing files, so that whether the old file, the new one
+/// or none applies depends on the order of the paths. Only a regular file where nothing is may be
+/// added: git has found none by then, and applies none.
+fn check_global_attributes_kept(
+    plan: &Plan,
+    workdir: &Path,
+    symlinks: bool,
+    is_global: &dyn Fn(&BStr) -> bool,
+) -> Result<(), Error> {
+    let is_regular = |mode: EntryMode| mode != EntryMode::SYMLINK && mode != EntryMode::COMMIT;
+    let converts = !plan.touched.is_empty()
+        || plan.writes.iter().any(|write| is_regular(write.mode))
+        // Without symbolic links, those of the index are looked up as files.
+        || !symlinks;
+    if !converts {
+        return Ok(());
+    }
+    let mut changed = plan
+        .removals
+        .iter()
+        .map(|removal| &removal.path)
+        .chain(plan.writes.iter().filter_map(|write| write.clear.as_ref()))
+        .chain(plan.touched.iter().map(|touched| &touched.path))
+        .chain(plan.replacements.iter().flat_map(|listing| {
+            std::iter::once(&listing.path).chain(listing.items.iter().map(|item| &item.path))
+        }))
+        .find(|path| is_global(path.as_bstr()));
+    if changed.is_none() {
+        for write in &plan.writes {
+            if !is_global(write.path.as_bstr()) {
+                continue;
+            }
+            let file = worktree_path(workdir, write.path.as_bstr())?;
+            let added = match std::fs::symlink_metadata(file) {
+                Ok(_) => false,
+                Err(err) if is_absent(&err) => true,
+                Err(err) => return Err(Error::Worktree(err)),
+            };
+            if !added || !is_regular(write.mode) {
+                changed = Some(&write.path);
+                break;
+            }
+        }
+    }
+    match changed {
+        Some(path) => Err(Error::Unsupported(format!(
+            "changing '{path}', which leads to the global attribute file, while converting files"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The directory of the `.gitattributes` at `path`, without a trailing `/`.

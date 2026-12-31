@@ -445,6 +445,18 @@ const DIFFERENCES: &[(&str, Shows)] = &[
     ("co6_attr_tree force", Shows::Everywhere),
     ("co6_attributes_file_macro_use safe", Shows::Everywhere),
     ("co6_attributes_file_macro_use force", Shows::Everywhere),
+    ("co6_attributes_file_nul safe", Shows::Everywhere),
+    ("co6_attributes_file_nul force", Shows::Everywhere),
+    ("co6_attributes_file_long_line safe", Shows::Everywhere),
+    ("co6_attributes_file_long_line force", Shows::Everywhere),
+    ("co6_attributes_file_quoted_macro safe", Shows::Everywhere),
+    ("co6_attributes_file_quoted_macro force", Shows::Everywhere),
+    ("co6_attributes_file_macro_again safe", Shows::Everywhere),
+    ("co6_attributes_file_macro_again force", Shows::Everywhere),
+    ("co6_attributes_file_modified safe", Shows::Everywhere),
+    ("co6_attributes_file_encoding safe", Shows::Everywhere),
+    ("co6_attributes_file_encoding force", Shows::Everywhere),
+    ("co6_attributes_file_touched force", Shows::Everywhere),
 ];
 
 /// The recorded differences that show on this platform.

@@ -176,11 +176,13 @@ as git does. Repositories opened with
 isolated options read neither the system nor the global configuration, nor includes and
 configuration from the environment.
 
-System and global attribute files are accepted as long as they assign only attributes that do
-not change what is written, such as `diff=astextplain`, which is what the `etc/gitattributes`
-that Git for Windows installs is expected to hold; the test
-`configuration_of_git_for_windows_is_accepted` checks it on Windows. On Windows, that file is
-checked only where gix reads it: not with isolated options, nor with `GIT_ATTR_NOSYSTEM` set.
+The global attribute file (`core.attributesFile`, or `git/attributes` in the configuration directory
+of the user) applies as with git. So does the `etc/gitattributes` of Git for Windows, where gix
+reads it: not with isolated options, nor with `GIT_ATTR_NOSYSTEM` set. On other systems, where the
+system attribute file is depends on how git was installed, which gitperoxide does not find out: a
+file in one of the usual places is accepted as long as it assigns only attributes that do not change
+what is written, such as `diff=astextplain`. The test `configuration_of_git_for_windows_is_accepted`
+prints the file that Git for Windows installs.
 
 ## Acknowledgements
 
