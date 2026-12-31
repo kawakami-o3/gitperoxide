@@ -1392,15 +1392,23 @@ pub fn all() -> Vec<Scenario> {
         s("file_to_link_content_changes", &["f A C@ A A"]),
         s("file_to_link_content_changes_modified", &["f A C@ A B"]),
         s("executable_bit_removed_head_same", &["f A* A* A* A"]),
-        // Executable bits of the group and others only: the files are unchanged.
+        // The executable bit of the group only: the files are unchanged. A chmod changes no time
+        // but that of the status change, and git compares whole seconds, so the modification time
+        // is changed too: the index then records the files whatever the second.
         s("executable_bits_of_others", &["f A C A A", "g A A A A"]).then(|repo| {
-            use std::os::unix::fs::PermissionsExt;
             for path in ["f", "g"] {
-                std::fs::set_permissions(
-                    repo.path.join(path),
-                    std::fs::Permissions::from_mode(0o654),
-                )
-                .expect("change the permissions");
+                repo.chmod(path, 0o654);
+                set_mtime(&repo.path.join(path), past());
+            }
+        }),
+        s(
+            "executable_bits_of_others_racy",
+            &["f A C A A", "g A A A A"],
+        )
+        .then(|repo| {
+            for path in ["f", "g"] {
+                repo.chmod(path, 0o654);
+                make_racy(repo, path);
             }
         }),
         // A hard link outside the worktree keeps its content and mode.
