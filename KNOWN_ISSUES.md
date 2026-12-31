@@ -559,6 +559,18 @@ extension for a new index.
 - **Category:** Accepted
 - **Scenarios:** none
 
+### Emptied files with a recorded size of zero
+
+git records a size of zero for a file whose content has to be compared, and takes an empty file
+with that size as changed unless its blob is empty, too. gix-status 0.38 reports such a file as
+unchanged if its modification time is the recorded one.
+
+- **Affects:** Finding local changes, where a file was emptied and has the recorded time.
+- **Handling:** `checkout::restore()` writes a file with a recorded size of zero whose blob is not
+  empty. A checkout of a whole tree takes the emptied file as unchanged.
+- **Category:** Deferred
+- **Scenarios:** `a_file_that_was_emptied_is_found`
+
 ### Index files with the time of their lock
 
 gix 0.91 keeps the index that `Repository::index()` read until the index file has a newer

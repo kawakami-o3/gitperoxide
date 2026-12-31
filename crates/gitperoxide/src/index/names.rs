@@ -11,10 +11,10 @@ use super::entries::Entries;
 
 /// The checks that git's `verify_path()` makes with the settings of a repository.
 #[derive(Clone, Copy)]
-pub(super) struct Rules(component::Options);
+pub(crate) struct Rules(component::Options);
 
 impl Rules {
-    pub(super) fn new(repo: &gix::Repository) -> Rules {
+    pub(crate) fn new(repo: &gix::Repository) -> Rules {
         let config = repo.config_snapshot();
         Rules(component::Options {
             // Git refuses names such as `aux` or `a:b` only on Windows.
@@ -28,7 +28,7 @@ impl Rules {
 
     /// Refuse `path` if it must not be in an index. `symlink` tells whether it is a symbolic
     /// link, which must not be named `.gitmodules`.
-    pub(super) fn check(self, path: &BStr, symlink: bool) -> Result<(), Error> {
+    pub(crate) fn check(self, path: &BStr, symlink: bool) -> Result<(), Error> {
         let invalid = |source: Box<dyn std::error::Error + Send + Sync>| Error::InvalidPath {
             path: path.to_owned(),
             source,

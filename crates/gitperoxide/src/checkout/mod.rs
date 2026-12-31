@@ -10,6 +10,9 @@
 //! [`Mode::Force`], they do what `git switch --force` does. See
 //! [Switching branches](#switching-branches).
 //!
+//! [`restore()`] restores only selected files, from the index or from a tree, like `git restore`.
+//! See [Restoring files](#restoring-files). The other sections are about checking out whole trees.
+//!
 //! # Local changes
 //!
 //! Local changes are differences of the index from `HEAD`, of the worktree from the index, and
@@ -148,7 +151,9 @@
 //! replaced by the quoted path, and with the variables of the repository that git sets for it;
 //! variables such as `GIT_DIR` that the caller's environment has for another repository are not
 //! passed on. A `process` gets `ref` and `treeish` as git sends them: the branch and the commit
-//! for [`switch()`], the commit for [`detach()`], neither for [`tree()`].
+//! for [`switch()`], the commit for [`detach()`], neither for [`tree()`]. For [`restore()`], these
+//! are neither if it restores from the index, `HEAD`'s branch (`HEAD` if it is detached) and commit
+//! for `HEAD`, and only the commit or tree for [`Restore::source()`].
 //!
 //! Unlike git, which converts each file as it writes it, every driver runs before the first
 //! change, into temporary files in the git directory that are removed afterwards. So a failure
@@ -228,6 +233,8 @@
 //! - for [`tree()`], a `post-index-change` hook, as for `git read-tree`
 //! - for [`switch()`] and [`detach()`], a `post-index-change`, `reference-transaction` or
 //!   `post-checkout` hook, also where `HEAD` stays where it is, as for `git switch`
+//! - for [`restore()`], a `post-checkout` hook, and a `post-index-change` hook unless it only
+//!   restores the worktree from a tree, as for `git restore`; see [`Restore::skip_hooks()`]
 //!
 //! Hooks are looked for with the configuration that the repository was opened with: one opened
 //! with [`gix::open::Options::isolated()`] does not tell of hooks of the global configuration or
@@ -244,7 +251,8 @@
 //! succeed, and later ones need [`Prepare::skip_hooks()`]. The hook only makes files with the
 //! `lockable` attribute read-only. An application that uses locks can run `git lfs post-checkout
 //! <old> <new> 1` after the switch, where `<old>` is the commit of `HEAD` before it (the null id
-//! if it was unborn).
+//! if it was unborn). It also keeps a [`restore()`] from running without [`Restore::skip_hooks()`];
+//! the last argument is `0` then, and both commits are the one of `HEAD`.
 //!
 //! # Submodules
 //!
@@ -483,6 +491,80 @@
 //! A `HEAD.lock` that exists fails the switch with [`Error::Head`] before anything changes; git
 //! checks out the tree first.
 //!
+//! # Restoring files
+//!
+//! [`restore()`] writes the files that its patterns select as the index has them. Local changes to
+//! them are lost, without a question. [`Restore::source()`] and [`Restore::staged()`] choose what
+//! to restore from, and whether the index is restored, too:
+//!
+//! | `source` | `staged` | restores from | changes | like |
+//! |---|---|---|---|---|
+//! | none | `false` | the index | the worktree | `git restore` |
+//! | none | `true` | `HEAD` | the index and the worktree | `git restore -SW` |
+//! | a tree | `false` | the tree | the worktree | `git restore -s <tree>` |
+//! | a tree | `true` | the tree | the index and the worktree | `git restore -s <tree> -SW` |
+//!
+//! `HEAD`, its branch and an operation in progress stay as they are. The patterns select among the
+//! paths of the index and of the tree, and each has to match one ([`Error::Pattern`]). Entries
+//! marked skip-worktree are passed over, as with git, and do not count as a match; those marked
+//! assume-unchanged are restored. A file that is not tracked is left alone, unless the tree has its
+//! path or it is in a directory that is replaced (see below): then it is lost, as with git.
+//!
+//! - A file that the tree or index has is written, unless it is unchanged. As with git, one that
+//!   was only touched is written again. A directory at its path is replaced with everything in it,
+//!   unless a repository is in it.
+//! - A file that the tree does not have is removed, along with directories that become empty. A
+//!   directory at its path stays and is reported in [`Outcome::not_removed`].
+//! - An unmerged path is restored from a tree that has it. Otherwise it is refused with
+//!   [`Error::UnmergedPath`]. Conflicts at other paths stay.
+//! - Submodules are not entered: a missing directory is created, and one that is there stays.
+//!
+//! Without a `source`, or with `staged`, the index is written if an entry changes, and restored
+//! files get their new metadata there. If a file cannot be written, the index stays as it was,
+//! where git writes it, and the same restore can be run again.
+//!
+//! Files are converted with the attributes that git finds after the restore: those of the
+//! `.gitattributes` files in the worktree, including the ones that are restored, and where the
+//! worktree has none, those of the index. So `git status` does not show a file as changed that was
+//! restored with the index. One that was unchanged with the attributes from before is not written
+//! again, as with git, and may be shown if the new ones convert it in another way.
+//!
+//! These differ from git:
+//!
+//! - Where `.gitattributes` files are restored, too, git may convert files with the attributes from
+//!   before: those that it read to compare an earlier file of the index or the attribute file
+//!   itself, or those of the index that is about to lose them.
+//! - A pattern selects every path that it matches. Once a pattern without wildcards is a whole
+//!   path, git does not look for others with it: with `:(icase)foo`, it may restore `Foo` and leave
+//!   `foo` as it is.
+//! - No driver runs to find out whether a file changed. If its metadata does not tell and a filter
+//!   driver applies to it, it is written again. Git runs `clean` and may keep it.
+//! - Where the filesystem ignores case and a file was renamed only in case, restoring the old name
+//!   keeps the file. Git writes it and then removes it under the new name.
+//! - Conflicts that were resolved can no longer be brought back with `git checkout -m` once the
+//!   index is written; see [the index file](mod@crate::index#the-index-file).
+//!
+//! These are refused with [`Error::Unsupported`] before anything is changed:
+//!
+//! - a file from the index that was added with intent-to-add, which git empties
+//! - something other than a directory at a parent of a file to write, which git removes, unless it
+//!   is a file that is removed by the same restore
+//! - an entry marked skip-worktree for which the tree has other content, which git writes
+//! - a tree with a file where the index has a directory, or the other way round, if an entry has to
+//!   go that is not selected, which git drops
+//! - a file to write whose name differs only in case or Unicode composition from another entry's,
+//!   if the worktree has one file for both, and one to remove if the other entry is not selected;
+//!   git overwrites or removes the file of the other entry
+//! - a `.gitattributes` file that a filter driver converts, and a file to write or remove that is
+//!   the global attribute file or leads to it, also where it is new
+//! - what a checkout with [`Mode::Force`] refuses for the paths concerned (see [What is not
+//!   supported](#what-is-not-supported), [Submodules](#submodules) and [Filter
+//!   drivers](#filter-drivers)), except that these are restored: touched files whose bytes change,
+//!   files below a `.gitattributes` that is removed, entries added with intent-to-add for which the
+//!   tree has an empty file, and paths to remove with something other than a file at them.
+//!   Attribute files are checked before they are restored, so one that is refused in the worktree
+//!   has to be removed first.
+//!
 //! # How the checkout proceeds
 //!
 //! Hooks are looked for first, after a check of the repository's configuration, unless they are
@@ -503,8 +585,9 @@
 //! Kept entries keep their mode, also where the file's executable bit differs with
 //! `core.fileMode=false`.
 //!
-//! The index is written in version 2 (or 3, if an entry needs it) and without extensions, which
-//! git recreates when it needs them.
+//! The index is written in version 2 (or 3, if an entry needs it) and without extensions. Git
+//! recreates them when it needs them, except for the one with which `git checkout -m` brings back
+//! resolved conflicts.
 //!
 //! A file that cannot be removed does not fail the checkout: it remains in the worktree as an
 //! untracked file and is reported in [`Outcome::not_removed`], as git does, and so does the
@@ -520,12 +603,14 @@ pub(crate) mod engine;
 mod error;
 pub(crate) mod filter;
 pub(crate) mod global_attributes;
+mod restore;
 mod switch;
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 pub use error::{Error, FilterError, LocalChange, LocalChangeKind, Operation, PathError};
+pub use restore::{Restore, restore};
 
 /// How to treat local changes. Without local changes, both modes give the same result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -854,15 +939,21 @@ pub(crate) fn index_of_tree(
     repo: &gix::Repository,
     tree: gix::ObjectId,
 ) -> Result<gix::index::State, Error> {
-    let index = repo.index_from_tree(&tree).map_err(|err| {
-        if err.is_validation() {
-            Error::InvalidPath(err.into())
-        } else {
-            Error::Objects(err.into())
-        }
-    })?;
+    let index = entries_of_tree(repo, tree)?;
     check_symlinked_gitmodules(&index)?;
-    Ok(index.into())
+    Ok(index)
+}
+
+/// Like [`index_of_tree()`], leaving [`check_symlinked_gitmodules()`] to the caller.
+fn entries_of_tree(
+    repo: &gix::Repository,
+    tree: gix::ObjectId,
+) -> Result<gix::index::State, Error> {
+    match repo.index_from_tree(&tree) {
+        Ok(index) => Ok(index.into()),
+        Err(err) if err.is_validation() => Err(Error::InvalidPath(err.into())),
+        Err(err) => Err(Error::Objects(err.into())),
+    }
 }
 
 /// Refuse a symbolic link of the target tree whose name a filesystem may take for `.gitmodules`,

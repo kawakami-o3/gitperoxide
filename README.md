@@ -7,7 +7,7 @@ A pure-Rust library built on [gitoxide](https://github.com/GitoxideLabs/gitoxide
 - clone (over HTTP(S), as one operation that leaves nothing behind if it fails)
 - checkout into an existing worktree (switch / detach)
 - pull (fast-forward only)
-- reset (soft, mixed and hard)
+- reset (soft, mixed and hard), unstaging and restoring files
 - index updates by path (add / remove, or `git rm` with the file) or pattern (`git add --all`,
   `git add --update`), and trees written from the index
 
@@ -114,6 +114,26 @@ let outcome = reset::hard(&repo, Target::Head).execute(&mut progress, &should_in
 or revert in progress is removed, as with git. The documentation of the `reset` module lists what
 is written, what is refused, and the differences from git.
 
+## Restoring files
+
+`checkout::restore()` takes the files that patterns select back to what the index has, like
+`git restore`. Local changes to them are lost. `source()` restores from a tree or commit instead,
+and `staged(true)` restores the index, too:
+
+```rust,ignore
+use gitperoxide::checkout;
+
+checkout::restore(&repo, ["src"]).execute(&mut progress, &should_interrupt)?;
+checkout::restore(&repo, ["."])
+    .source(commit)
+    .staged(true)
+    .execute(&mut progress, &should_interrupt)?;
+```
+
+`unstage()` of an [index update](#updating-the-index) takes staged changes back and leaves the files
+alone. The documentation of the `checkout` module lists what is refused and the differences from
+git.
+
 ## Updating the index
 
 `index::update(&repo)` adds files to the index and removes entries, like `git add <file>` and
@@ -136,6 +156,15 @@ make the index follow the worktree, with what was deleted:
 ```rust,ignore
 index::update(&repo)
     .add_all(["src", ":!src/generated"])
+    .execute(&mut progress, &should_interrupt)?;
+```
+
+`unstage()` makes the index have what `HEAD` has at the selected paths, like
+`git reset -- <paths>`, and `reset_to()` what another tree has:
+
+```rust,ignore
+index::update(&repo)
+    .unstage(["src"])
     .execute(&mut progress, &should_interrupt)?;
 ```
 

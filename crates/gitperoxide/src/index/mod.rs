@@ -74,16 +74,19 @@
 //!
 //! # Patterns
 //!
-//! [`Prepare::add_all()`] and [`Prepare::update_tracked()`] take the patterns of git
-//! (`gitglossary(7)`, "pathspec"), relative to the root of the worktree: a file, a directory with
-//! all that is in it, or a name with wildcards, where `*` matches `/` too. The magic `top`,
-//! `literal`, `glob`, `icase` and `exclude` is supported, `attr` is not. A pattern that excludes,
-//! such as `:!target`, applies to what the other patterns of the same call select. No pattern, or
-//! only ones that exclude, select everything. For a path that is not meant as a pattern, use
-//! [`Prepare::add()`] or `:(literal)`. The environment variables with which git reads patterns in
-//! another way (`GIT_LITERAL_PATHSPECS` and others) are not looked at.
+//! All operations that take patterns, and [`checkout::restore()`](crate::checkout::restore()), read
+//! them in the same way: these are the patterns of git (`gitglossary(7)`, "pathspec"), relative to
+//! the root of the worktree: a file, a directory with all that is in it, or a name with wildcards,
+//! where `*` matches `/` too. The magic `top`, `literal`, `glob`, `icase` and `exclude` is
+//! supported, `attr` is not. A pattern that excludes, such as `:!target`, applies to what the other
+//! patterns of the same call select. Only patterns that exclude, or here, no pattern at all, select
+//! everything. With `core.ignoreCase`, patterns that exclude ignore case, which git does not do.
+//! For a path that is not meant as a pattern, use [`Prepare::add()`] or `:(literal)`. The
+//! environment variables with which git reads patterns in another way (`GIT_LITERAL_PATHSPECS` and
+//! others) are not looked at.
 //!
-//! An entry is removed only if looking for its file shows that it is not there. What cannot be read
+//! The rest of this section is about [`Prepare::add_all()`] and [`Prepare::update_tracked()`]. An
+//! entry is removed only if looking for its file shows that it is not there. What cannot be read
 //! is an error: a file, a directory, or a file with rules for ignored files. Git goes on with a
 //! warning, except for the content of a file. On Windows, an entry with a name that Windows does
 //! not allow is such an error too. An entry that is not in the worktree is removed, also one that
@@ -134,12 +137,13 @@
 //!
 //! These differ from git:
 //!
-//! - A pattern has to match a path of the index or the tree ([`Error::Unmatched`]). Git ignores
-//!   one that does not.
+//! - A pattern has to match a path of the index or the tree ([`Error::Unmatched`]), unless it names
+//!   the root. Git ignores one that does not.
 //! - Where the tree has a file and the index a directory, or the other way round, an entry may have
-//!   to go that no pattern selects, such as `d` for `d/x`. Git drops it. Here, one that is not in
-//!   `HEAD` is an error ([`Error::StagedChanges`]) unless [`Prepare::discard_staged()`] is set, and
-//!   one that is marked assume-unchanged or skip-worktree is refused.
+//!   to go that no pattern selects, such as `d` for `d/x`. Git drops it. Here, one with content
+//!   that is not in `HEAD` is an error ([`Error::StagedChanges`]) unless
+//!   [`Prepare::discard_staged()`] is set, and one that is marked assume-unchanged or skip-worktree
+//!   is refused.
 //! - An intent-to-add entry is replaced if the tree has an empty file at its path. Git leaves it.
 //! - The metadata of the entries is not refreshed, as with `git reset --no-refresh`.
 //!
@@ -199,7 +203,8 @@
 //! - what a [checkout](crate::checkout#what-is-not-supported) refuses about the configuration and
 //!   the attribute files, such as `working-tree-encoding`, `$GIT_DIR/info/attributes`,
 //!   `core.sharedRepository`, and `core.sparseCheckout`. Attribute files are only looked at where
-//!   they apply to a file that is converted.
+//!   they apply to a file that is converted, except for `$GIT_DIR/info/attributes`, which is always
+//!   refused.
 //! - a sparse index
 //! - a `post-index-change` hook, unless [`Prepare::skip_hooks()`] is set
 //! - patterns that go by attributes (`:(attr:...)`)
@@ -209,7 +214,7 @@
 
 mod entries;
 mod error;
-mod names;
+pub(crate) mod names;
 pub(crate) mod pattern;
 mod update;
 mod walk;
@@ -223,6 +228,7 @@ use gix::objs::tree::EntryKind;
 
 pub use crate::checkout::{FilterError, PathError};
 pub use error::Error;
+pub(crate) use update::Lock;
 
 /// Prepare an update of the index of `repo`. Nothing happens until [`Prepare::execute()`].
 pub fn update(repo: &gix::Repository) -> Prepare<'_> {

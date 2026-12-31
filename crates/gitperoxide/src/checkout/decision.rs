@@ -201,6 +201,21 @@ fn reset(current: Option<Current>, worktree: Worktree, target: Option<Tree>) -> 
     }
 }
 
+/// Decide what happens to a path that `git restore` restores, given its state in the worktree and
+/// its entry in what is restored (`target`). Local changes are discarded.
+///
+/// [`Worktree::Unchanged`] is a file that has what `target` has and the metadata that the index
+/// records. A file that was only touched is written again, as with git.
+pub(crate) fn restore(worktree: Worktree, target: Option<Tree>) -> Decision {
+    match (target, worktree) {
+        (Some(_), Worktree::Unchanged) => Decision::Keep,
+        (Some(_), Worktree::Blocked) => Decision::Unsupported(Unsupported::Blocked),
+        (Some(_), _) => Decision::Write,
+        // Whatever is at a parent stays, and so does a directory at the path.
+        (None, _) => Decision::Remove,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Named after the rows of the table of git 2.98's behaviour that the checkout follows,
@@ -812,5 +827,22 @@ mod tests {
             check(head, current, Blocked, target, unsupported, unsupported);
         }
         check(c(), unmerged(), Blocked, c(), unsupported, unsupported);
+    }
+
+    // Restoring files.
+
+    #[test]
+    fn restored() {
+        let unsupported = Decision::Unsupported(Unsupported::Blocked);
+        for (worktree, present, absent) in [
+            (Unchanged, Keep, Remove),
+            (Modified, Write, Remove),
+            (Missing, Write, Remove),
+            (Worktree::Directory { has_files: true }, Write, Remove),
+            (Blocked, unsupported, Remove),
+        ] {
+            assert_eq!(restore(worktree, a()), present, "{worktree:?}");
+            assert_eq!(restore(worktree, None), absent, "{worktree:?}");
+        }
     }
 }

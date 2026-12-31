@@ -4,6 +4,8 @@
 //! All checks run before the first change. The order of the changes follows git: files are
 //! removed first, then directories that became empty, then files are written, and the index last.
 
+pub(crate) mod restore;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
@@ -119,7 +121,7 @@ pub(crate) fn update(
     }
     check_gitlinks(states)?;
     let key = |path: &BStr| fs_key(path, fs.ignore_case, fs.precompose_unicode);
-    check_same_names(entry_paths(&target), "the target tree", key)?;
+    check_same_names(entry_paths(&target), "the target tree", key, |_| true)?;
     check_file_directory_changes([&target, &index, head])?;
     check_attribute_files(repo, workdir, &[&target, &index])?;
     check_attribute_links(workdir, &[&target, &index, head])?;
@@ -181,6 +183,7 @@ pub(crate) fn update(
         entry_paths(&plan.result),
         "the index after the checkout",
         key,
+        |_| true,
     )?;
     check_written_symlinks(&plan, fs.symlink)?;
     // Whatever `core.ignoreCase` says, the filesystem may take names for the same.
@@ -194,7 +197,7 @@ pub(crate) fn update(
     };
     check_global_attributes_kept(&plan, workdir, fs.symlink, &is_global)?;
     let Conversions {
-        mut converter,
+        converter,
         filtered,
         rewritten,
     } = check_conversions(&quiet, workdir, &plan, fs.symlink, &drivers, run_drivers)?;
@@ -220,112 +223,22 @@ pub(crate) fn update(
         read_driver(repo, &mut read_drivers, name.as_bstr())?;
     }
 
-    let mut outcome = Outcome::default();
-    // Converted before the first change, so that a failure changes nothing.
-    let temporary = if filtered.is_empty() {
-        None
-    } else {
-        let temporary = filter::Temporary::create(repo.git_dir())?;
-        let jobs: Vec<filter::Job<'_>> = plan
-            .writes
-            .iter()
-            .filter_map(|write| {
-                let driver = filtered.get(&write.path)?;
-                Some((write, &read_drivers[driver]))
-            })
-            .enumerate()
-            .map(|(index, (write, driver))| filter::Job {
-                path: write.path.as_bstr(),
-                blob: write.id,
-                driver,
-                output: temporary.file(index),
-            })
-            .collect();
-        let mut load = |index: usize| -> Result<std::sync::Arc<[u8]>, Error> {
-            let job = &jobs[index];
-            let blob = repo
-                .find_blob(job.blob)
-                .map_err(Error::boxed(Error::Objects))?;
-            let (data, _) = converter.convert_to_worktree(&blob.data, job.path)?;
-            Ok(data.into())
-        };
-        let mut counter = progress.add_child("Filtering content".into());
-        counter.init(Some(jobs.len()), gix::progress::count("files"));
-        let launch = Launcher {
-            metadata: &filters.metadata,
-            should_interrupt,
-        };
-        let results =
-            launch
-                .runner(repo, &mut runner)?
-                .smudge_all(&jobs, &mut load, &mut counter)?;
-        let mut outputs = HashMap::new();
-        for (job, result) in jobs.iter().zip(results) {
-            if let filter::Smudged::Unconverted(Some(failure)) = result {
-                outcome.unfiltered.push(PathError {
-                    path: job.path.to_owned(),
-                    error: std::io::Error::other(failure),
-                });
-            }
-            outputs.insert(job.path.to_owned(), job.output.clone());
-        }
-        Some((temporary, outputs))
-    };
-
-    let drivers_ran = runner.is_some();
-    if let Some(runner) = runner {
-        runner.finish()?;
-    }
-    if should_interrupt.load(Ordering::Relaxed) {
-        return Err(Error::Interrupted);
-    }
-    // Drivers ran, for as long as their downloads take: what the checkout changes must still be
-    // as it was found.
-    if let Some(recorded) = recorded.as_ref().filter(|_| drivers_ran) {
-        recorded.check(workdir, &plan)?;
-    }
-    let converted = temporary.as_ref().map(|(_, outputs)| outputs);
-
-    let mut files = progress.add_child("checkout".into());
-    files.init(
-        Some(plan.removals.len() + plan.writes.len()),
-        gix::progress::count("files"),
-    );
-
-    remove_files(workdir, &plan, &mut outcome, &mut files);
-    // A directory that cannot be emptied stops the checkout before any file is written, as git
-    // stops there; nothing after it is removed.
-    for listing in &plan.replacements {
-        if let Err(err) = empty_directory(workdir, listing) {
-            drop(lock);
-            return Err(Error::Write {
-                failed: vec![err],
-                not_removed: outcome.not_removed,
-            });
-        }
-    }
-    let how = Writing {
-        symlinks: fs.symlink,
-        replace: !is_clone,
-    };
-    let (written, failed) = write_files(
+    let (outcome, written) = Apply {
         repo,
-        &mut converter,
-        converted,
         workdir,
-        &plan,
-        how,
-        &mut files,
-    );
-    outcome.files_written = written.len();
-    if !failed.is_empty() {
-        // Dropping the lock leaves the index as it was.
-        drop(lock);
-        return Err(Error::Write {
-            failed,
-            not_removed: outcome.not_removed,
-        });
+        plan: &plan,
+        converter,
+        filtered: &filtered,
+        read_drivers: &read_drivers,
+        runner,
+        launch,
+        recorded: recorded.as_ref(),
+        how: Writing {
+            symlinks: fs.symlink,
+            replace: !is_clone,
+        },
     }
+    .run(progress)?;
 
     for (entry, path) in plan.result.entries_mut_with_paths() {
         if let Some(stat) = written.get(path) {
@@ -334,6 +247,144 @@ pub(crate) fn update(
     }
     write_index(repo, lock, plan.result, None)?;
     Ok(outcome)
+}
+
+/// The changes of a plan, which was checked, to the worktree.
+struct Apply<'a, 'repo> {
+    repo: &'a gix::Repository,
+    workdir: &'a Path,
+    plan: &'a Plan,
+    /// The converter of the files to write.
+    converter: Converter<'repo>,
+    /// The files to write that a driver converts, with its name.
+    filtered: &'a HashMap<BString, BString>,
+    /// What the configuration says about the drivers in `filtered`.
+    read_drivers: &'a HashMap<BString, Driver>,
+    /// The drivers that run already.
+    runner: Option<filter::Runner<'a>>,
+    launch: Launcher<'a>,
+    /// What was found in the worktree before anything was compared, where drivers may run.
+    recorded: Option<&'a Recorded>,
+    how: Writing,
+}
+
+impl Apply<'_, '_> {
+    /// Run the filter drivers, then change the worktree, and return the metadata of the files
+    /// written. An error other than [`Error::Write`] changed nothing. The index is left to the
+    /// caller.
+    fn run(
+        self,
+        progress: &mut dyn gix::DynNestedProgress,
+    ) -> Result<(Outcome, HashMap<BString, Stat>), Error> {
+        let Apply {
+            repo,
+            workdir,
+            plan,
+            mut converter,
+            filtered,
+            read_drivers,
+            mut runner,
+            launch,
+            recorded,
+            how,
+        } = self;
+        let mut outcome = Outcome::default();
+        // Converted before the first change, so that a failure changes nothing.
+        let temporary = if filtered.is_empty() {
+            None
+        } else {
+            let temporary = filter::Temporary::create(repo.git_dir())?;
+            let jobs: Vec<filter::Job<'_>> = plan
+                .writes
+                .iter()
+                .filter_map(|write| {
+                    let driver = filtered.get(&write.path)?;
+                    Some((write, &read_drivers[driver]))
+                })
+                .enumerate()
+                .map(|(index, (write, driver))| filter::Job {
+                    path: write.path.as_bstr(),
+                    blob: write.id,
+                    driver,
+                    output: temporary.file(index),
+                })
+                .collect();
+            let mut load = |index: usize| -> Result<std::sync::Arc<[u8]>, Error> {
+                let job = &jobs[index];
+                let blob = repo
+                    .find_blob(job.blob)
+                    .map_err(Error::boxed(Error::Objects))?;
+                let (data, _) = converter.convert_to_worktree(&blob.data, job.path)?;
+                Ok(data.into())
+            };
+            let mut counter = progress.add_child("Filtering content".into());
+            counter.init(Some(jobs.len()), gix::progress::count("files"));
+            let results =
+                launch
+                    .runner(repo, &mut runner)?
+                    .smudge_all(&jobs, &mut load, &mut counter)?;
+            let mut outputs = HashMap::new();
+            for (job, result) in jobs.iter().zip(results) {
+                if let filter::Smudged::Unconverted(Some(failure)) = result {
+                    outcome.unfiltered.push(PathError {
+                        path: job.path.to_owned(),
+                        error: std::io::Error::other(failure),
+                    });
+                }
+                outputs.insert(job.path.to_owned(), job.output.clone());
+            }
+            Some((temporary, outputs))
+        };
+
+        let drivers_ran = runner.is_some();
+        if let Some(runner) = runner {
+            runner.finish()?;
+        }
+        if launch.should_interrupt.load(Ordering::Relaxed) {
+            return Err(Error::Interrupted);
+        }
+        // Drivers ran, for as long as their downloads take: what the checkout changes must still be
+        // as it was found.
+        if let Some(recorded) = recorded.filter(|_| drivers_ran) {
+            recorded.check(workdir, plan)?;
+        }
+        let converted = temporary.as_ref().map(|(_, outputs)| outputs);
+
+        let mut files = progress.add_child("checkout".into());
+        files.init(
+            Some(plan.removals.len() + plan.writes.len()),
+            gix::progress::count("files"),
+        );
+
+        remove_files(workdir, plan, &mut outcome, &mut files);
+        // A directory that cannot be emptied stops the checkout before any file is written, as git
+        // stops there; nothing after it is removed.
+        for listing in &plan.replacements {
+            if let Err(err) = empty_directory(workdir, listing) {
+                return Err(Error::Write {
+                    failed: vec![err],
+                    not_removed: outcome.not_removed,
+                });
+            }
+        }
+        let (written, failed) = write_files(
+            repo,
+            &mut converter,
+            converted,
+            workdir,
+            plan,
+            how,
+            &mut files,
+        );
+        outcome.files_written = written.len();
+        if !failed.is_empty() {
+            return Err(Error::Write {
+                failed,
+                not_removed: outcome.not_removed,
+            });
+        }
+        Ok((outcome, written))
+    }
 }
 
 fn entry_paths(state: &gix::index::State) -> impl Iterator<Item = &BStr> {
@@ -1648,18 +1699,22 @@ fn check_written_symlinks(plan: &Plan, symlinks: bool) -> Result<(), Error> {
 }
 
 /// Refuse `paths` with two paths that the filesystem would treat as the same path (as `key`
-/// predicts it), or a file and a directory that it would treat as the same. `what` names the
-/// paths.
+/// predicts it), or a file and a directory that it would treat as the same, unless `concerns`
+/// holds for neither name. `what` names the paths.
 fn check_same_names<'a>(
     paths: impl Iterator<Item = &'a BStr>,
     what: &str,
     key: impl Fn(&BStr) -> BString,
+    concerns: impl Fn(&BStr) -> bool,
 ) -> Result<(), Error> {
     let mut names: HashMap<BString, (&BStr, bool)> = HashMap::new();
     for path in paths {
         for (name, is_dir) in path_and_parents(path) {
             match names.insert(key(name), (name, is_dir)) {
-                Some((other, other_is_dir)) if other != name || other_is_dir != is_dir => {
+                Some((other, other_is_dir))
+                    if (other != name || other_is_dir != is_dir)
+                        && (concerns(name) || concerns(other)) =>
+                {
                     return Err(Error::Unsupported(format!(
                         "{what} has both '{other}' and '{name}', which are the same path in this worktree"
                     )));
@@ -2080,6 +2135,7 @@ fn compare_converted<'a>(
                     // Unchanged as git compares it, which is all that counts here: the target
                     // has another entry, so the file is not kept.
                     reproducible: true,
+                    conclusive: true,
                 },
             ));
         }
@@ -2126,6 +2182,9 @@ struct Fresh {
     /// [`compare_converted`] sets it for files that convert to their blobs, which it looks at only
     /// where the checkout writes over them or removes them.
     reproducible: bool,
+    /// Whether the file was compared as git compares it. It was not if one of the conversions
+    /// applies that gitperoxide leaves out here ([`Converter::refusal`]).
+    conclusive: bool,
 }
 
 /// Compare the index with the worktree. Entries without changes are left out. `repo` must have
@@ -2197,6 +2256,7 @@ fn worktree_status(
                 let metadata = std::fs::symlink_metadata(&file).map_err(Error::Worktree)?;
                 // A symbolic link is compared by its target, also with `core.symlinks=false`.
                 let link_as_file = entry.mode == EntryMode::SYMLINK && !symlinks;
+                let mut conclusive = true;
                 let reproducible = if entry.mode.is_submodule()
                     || (entry.mode == EntryMode::SYMLINK && !link_as_file)
                     || (link_as_file && metadata.is_symlink())
@@ -2225,6 +2285,7 @@ fn worktree_status(
                             None => Some(converter.convert_to_worktree(&blob.data, rela_path)?.0),
                         }
                     };
+                    conclusive = expected.is_some();
                     match expected {
                         None => false,
                         Some(expected) => {
@@ -2237,6 +2298,7 @@ fn worktree_status(
                     stat,
                     racy,
                     reproducible,
+                    conclusive,
                 })
             }
             EntryStatus::Change(Change::Removed) => Seen::Removed,
@@ -2571,6 +2633,96 @@ struct Conversions<'repo> {
     rewritten: Vec<Touched>,
 }
 
+/// Refuse files to convert, `checked`, where a filesystem may give another content for a
+/// `.gitattributes` that applies to them, because of the names among `paths`.
+fn check_attribute_names<'a, I: Iterator<Item = &'a BStr>>(
+    paths: impl Fn() -> I,
+    checked: &[&BStr],
+) -> Result<(), Error> {
+    // A filesystem that ignores case reads a tracked `.GITATTRIBUTES` as `.gitattributes`, so
+    // the worktree may give its content before the checkout; such names are refused, whatever
+    // `core.ignoreCase` says.
+    let file_name = |path: &BStr| split_parent(path).1.to_owned();
+    if !checked.is_empty() {
+        if let Some(path) = paths().find(|path| {
+            let name = file_name(path);
+            name != b".gitattributes".as_slice() && may_be_gitattributes(name.as_bstr())
+        }) {
+            return Err(Error::Unsupported(format!(
+                "'{path}', which a filesystem may store as .gitattributes"
+            )));
+        }
+        // For the same reason, a written file must not be in a directory that a filesystem may
+        // store as one that holds a tracked `.gitattributes` under another name, whatever
+        // `core.ignoreCase` and `core.precomposeUnicode` say. Names with characters other than
+        // ASCII are assumed to match, as filesystems fold their case and composition in
+        // different ways.
+        let attribute_dirs: Vec<&BStr> = paths()
+            .filter(|path| file_name(path) == b".gitattributes".as_slice())
+            .map(attributes_dir)
+            .collect();
+        for path in checked {
+            let dirs = path_and_parents(path)
+                .filter(|(_, is_dir)| *is_dir)
+                .map(|(dir, _)| dir);
+            for dir in dirs {
+                if let Some(attribute_dir) = attribute_dirs.iter().find(|attribute_dir| {
+                    **attribute_dir != dir && may_be_same_dir(attribute_dir, dir)
+                }) {
+                    return Err(Error::Unsupported(format!(
+                        "'{path}' is in a directory that a filesystem may store as \
+                         '{attribute_dir}', which has a .gitattributes file"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse the files `written` that gitperoxide does not convert as git does, and `links`, which are
+/// written as files, if a conversion applies to them. Return the files that a driver converts.
+fn check_converted(
+    repo: &gix::Repository,
+    converter: &mut Converter<'_>,
+    written: &[&Write],
+    links: &[(&BStr, gix::ObjectId)],
+    drivers: &HashSet<BString>,
+    run_drivers: bool,
+) -> Result<HashMap<BString, BString>, Error> {
+    let find_blob = |id: gix::ObjectId| repo.find_blob(id).map_err(Error::boxed(Error::Objects));
+    let mut filtered = HashMap::new();
+    for write in written {
+        let path = write.path.as_bstr();
+        // The blob is read here only to find `$Id:` in what `ident` applies to.
+        let has_id = || Ok(find_blob(write.id)?.data.find(b"$Id:").is_some());
+        let (refusal, driver) = if run_drivers {
+            converter.refusal_and_driver(path, drivers, has_id)?
+        } else {
+            (converter.refusal(path, drivers, has_id)?, None)
+        };
+        if let Some(refusal) = refusal {
+            return Err(Error::Unsupported(refusal.describe(path)));
+        }
+        if let Some(driver) = driver {
+            filtered.insert(path.to_owned(), driver);
+        }
+    }
+    for (path, id) in links {
+        let converted = converter.has_conversion_attributes(path)?
+            || converter
+                .convert_to_worktree(&find_blob(*id)?.data, path)?
+                .1;
+        if converted {
+            return Err(Error::Unsupported(format!(
+                "the symbolic link '{path}' with core.symlinks=false, which would be converted \
+                 when compared with the index"
+            )));
+        }
+    }
+    Ok(filtered)
+}
+
 /// Check how the files of the checkout are converted, and return the converter that writes them.
 ///
 /// Attributes come from the index after the checkout, as git reads them from the index it checks
@@ -2625,47 +2777,11 @@ fn check_conversions<'repo>(
         .chain(links.iter().map(|(path, _)| *path))
         .chain(plan.touched.iter().map(|touched| touched.path.as_bstr()))
         .collect();
-    // A filesystem that ignores case reads a tracked `.GITATTRIBUTES` as `.gitattributes`, so
-    // the worktree may give its content before the checkout; such names are refused, whatever
-    // `core.ignoreCase` says.
-    let file_name = |path: &BStr| path.rsplit_str("/").next().unwrap_or_default().to_owned();
-    if !checked.is_empty() {
-        let paths = || {
-            entry_paths(result).chain(plan.removals.iter().map(|removal| removal.path.as_bstr()))
-        };
-        if let Some(path) = paths().find(|path| {
-            let name = file_name(path);
-            name != b".gitattributes".as_slice() && may_be_gitattributes(name.as_bstr())
-        }) {
-            return Err(Error::Unsupported(format!(
-                "'{path}', which a filesystem may store as .gitattributes"
-            )));
-        }
-        // For the same reason, a written file must not be in a directory that a filesystem may
-        // store as one that holds a tracked `.gitattributes` under another name, whatever
-        // `core.ignoreCase` and `core.precomposeUnicode` say. Names with characters other than
-        // ASCII are assumed to match, as filesystems fold their case and composition in
-        // different ways.
-        let attribute_dirs: Vec<&BStr> = paths()
-            .filter(|path| file_name(path) == b".gitattributes".as_slice())
-            .map(attributes_dir)
-            .collect();
-        for path in &checked {
-            let dirs = path_and_parents(path)
-                .filter(|(_, is_dir)| *is_dir)
-                .map(|(dir, _)| dir);
-            for dir in dirs {
-                if let Some(attribute_dir) = attribute_dirs.iter().find(|attribute_dir| {
-                    **attribute_dir != dir && may_be_same_dir(attribute_dir, dir)
-                }) {
-                    return Err(Error::Unsupported(format!(
-                        "'{path}' is in a directory that a filesystem may store as \
-                         '{attribute_dir}', which has a .gitattributes file"
-                    )));
-                }
-            }
-        }
-    }
+    check_attribute_names(
+        || entry_paths(result).chain(plan.removals.iter().map(|removal| removal.path.as_bstr())),
+        &checked,
+    )?;
+    let file_name = |path: &BStr| split_parent(path).1.to_owned();
     // A `.gitattributes` removed from the worktree applies to the files below its directory
     // until it is gone.
     for removal in &plan.removals {
@@ -2683,35 +2799,8 @@ fn check_conversions<'repo>(
 
     let mut converter = Converter::new(repo, result, Source::IdMappingThenWorktree)?;
     let find_blob = |id: gix::ObjectId| repo.find_blob(id).map_err(Error::boxed(Error::Objects));
-    let mut filtered = HashMap::new();
-    for write in &written {
-        let path = write.path.as_bstr();
-        // The blob is read here only to find `$Id:` in what `ident` applies to.
-        let has_id = || Ok(find_blob(write.id)?.data.find(b"$Id:").is_some());
-        let (refusal, driver) = if run_drivers {
-            converter.refusal_and_driver(path, drivers, has_id)?
-        } else {
-            (converter.refusal(path, drivers, has_id)?, None)
-        };
-        if let Some(refusal) = refusal {
-            return Err(Error::Unsupported(refusal.describe(path)));
-        }
-        if let Some(driver) = driver {
-            filtered.insert(path.to_owned(), driver);
-        }
-    }
-    for (path, id) in &links {
-        let converted = converter.has_conversion_attributes(path)?
-            || converter
-                .convert_to_worktree(&find_blob(*id)?.data, path)?
-                .1;
-        if converted {
-            return Err(Error::Unsupported(format!(
-                "the symbolic link '{path}' with core.symlinks=false, which would be converted \
-                 when compared with the index"
-            )));
-        }
-    }
+    let mut filtered =
+        check_converted(repo, &mut converter, &written, &links, drivers, run_drivers)?;
     let mut rewritten = Vec::new();
     for Touched { path, id, mode } in &plan.touched {
         let path = path.as_bstr();
@@ -3753,6 +3842,7 @@ mod tests {
             let context =
                 format!("reproducible={reproducible} racy={racy} {mode:?} same={same_as_target}");
             let fresh = Fresh {
+                conclusive: true,
                 stat: fresh_stat,
                 racy,
                 reproducible,

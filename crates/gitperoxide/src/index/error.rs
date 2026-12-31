@@ -52,8 +52,9 @@ pub enum Error {
         /// What is wrong with it.
         source: BoxError,
     },
-    /// The pattern matches neither a file to add nor an entry, nor a path of the tree to reset to, or it names something in another
-    /// case than the index has it in, with `core.ignoreCase`.
+    /// The pattern matches neither a file to add nor an entry, nor a path of the tree to reset to
+    /// or to restore from, or it names something in another case than the index has it in, with
+    /// `core.ignoreCase`.
     Unmatched(BString),
     /// Patterns name these paths, which are ignored: files and directories, or submodules that
     /// have moved and whose `submodule.<name>.ignore` is `all`. See

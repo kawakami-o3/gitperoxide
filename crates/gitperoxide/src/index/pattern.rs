@@ -191,7 +191,22 @@ impl Selection {
         self.patterns.select(&name, is_dir)
     }
 
-    /// Fail if a pattern matched none of the paths.
+    /// Whether `path` would be selected, which does not count as a match.
+    pub(crate) fn would_select(&self, path: &BStr, is_dir: bool) -> bool {
+        self.patterns
+            .select(&composed(path, self.precompose), is_dir)
+    }
+
+    /// Like [`Self::check_matched()`], also for a pattern that names the root, or the one that only
+    /// patterns to exclude imply.
+    pub(crate) fn check_each_matched(&self) -> Result<(), Error> {
+        match self.patterns.named().find(|(index, _)| !self.seen[*index]) {
+            Some((_, named)) => Err(Error::Unmatched(named.given.to_owned())),
+            None => Ok(()),
+        }
+    }
+
+    /// Fail if a pattern matched none of the paths, unless it names the root.
     pub(crate) fn check_matched(&self) -> Result<(), Error> {
         let unmatched = self
             .patterns
