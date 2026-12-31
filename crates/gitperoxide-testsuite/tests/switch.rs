@@ -99,6 +99,9 @@ impl Repo {
     }
 
     fn index_path(&self) -> PathBuf {
+        if let Some(dir) = git::own_git_dir(&self.path) {
+            return dir.join("index");
+        }
         let path = PathBuf::from(self.git(&["rev-parse", "--git-path", "index"]));
         if path.is_absolute() {
             path

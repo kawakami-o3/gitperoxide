@@ -830,12 +830,7 @@ fn build_paths(repo: &mut Repo, paths: &[PathSpec]) {
             }
             Staged::Item(item) => {
                 repo.write_item(spec.path, item);
-                let id = git::run_with(
-                    &repo.path,
-                    &["hash-object", "-w", "--no-filters", "--stdin"],
-                    item.bytes().as_bytes(),
-                    &[],
-                );
+                let id = git::blob(&repo.path, item.bytes().as_bytes());
                 let mode = match item.entry_kind() {
                     EntryKind::File => "100644",
                     EntryKind::Executable => "100755",

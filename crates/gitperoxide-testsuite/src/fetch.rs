@@ -41,7 +41,8 @@ impl Repo {
 
     /// Add a commit to the ref `name`, with a file called like the message, and return it.
     pub fn commit(&self, name: &str, message: &str) -> String {
-        let parent = git::rev_parse(&self.path, name);
+        let parent =
+            git::loose_ref(&self.git_dir, name).or_else(|| git::rev_parse(&self.path, name));
         let commit = self.commit_on(parent.as_deref(), message);
         self.git(&["update-ref", name, &commit]);
         commit
@@ -221,4 +222,23 @@ pub fn requests_since(server: &Server, before: usize) -> Vec<(String, String)> {
         .iter()
         .map(|Request { method, path, .. }| (method.clone(), path.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A commit has the one before as its parent, whether the ref is loose or packed.
+    #[test]
+    fn commits_follow_the_one_before() {
+        let scratch = tempfile::tempdir().expect("create temporary directory");
+        let repo = Repo::init(&scratch.path().join("repo"), Format::Sha1, true);
+        let parents = |id: &str| repo.git(&["log", "-1", "--format=%P", id]);
+        let first = repo.commit("refs/heads/main", "c1");
+        assert_eq!(parents(&first), "");
+        let second = repo.commit("refs/heads/main", "c2");
+        assert_eq!(parents(&second), first);
+        repo.git(&["pack-refs", "--all"]);
+        assert_eq!(parents(&repo.commit("refs/heads/main", "c3")), second);
+    }
 }

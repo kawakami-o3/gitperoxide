@@ -128,12 +128,7 @@ fn stage(repo: &Path, path: &str, stages: &[(u32, &str, &str)]) {
         let id = if *mode == "160000" {
             (*content).to_owned()
         } else {
-            git::run_with(
-                repo,
-                &["hash-object", "-w", "--stdin"],
-                content.as_bytes(),
-                &[],
-            )
+            git::blob(repo, content.as_bytes())
         };
         info.push_str(&format!("{mode} {id} {stage}\t{path}\n"));
     }

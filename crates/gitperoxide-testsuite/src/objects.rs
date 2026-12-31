@@ -1,4 +1,4 @@
-//! Trees and commits that git made before in this process, for writing them to other
+//! Blobs, trees and commits that git made before in this process, for writing them to other
 //! repositories without starting git again.
 //!
 //! The tests build the same repository many times: for git and for gitperoxide, and for each mode.
@@ -16,6 +16,8 @@ use crate::git::{EntryKind, Format};
 pub(crate) enum Key {
     /// The entries of a tree: kind, path and content.
     Tree(Format, Vec<(EntryKind, String, String)>),
+    /// The content of a blob.
+    Blob(Format, Vec<u8>),
     /// The arguments of `git commit-tree`, with full ids, whose length tells the format.
     Commit(Vec<String>),
 }
