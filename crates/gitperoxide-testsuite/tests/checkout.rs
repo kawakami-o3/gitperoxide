@@ -1298,6 +1298,71 @@ fn conversions_are_not_supported() {
     }
 }
 
+/// git reads the attributes of an executable `.gitattributes` in the index too, which gix leaves
+/// out.
+#[test]
+fn executable_gitattributes_apply() {
+    // Off Unix, executable files are supported only with this setting.
+    let config: &[(&str, &str)] = if cfg!(unix) {
+        &[]
+    } else {
+        &[("core.fileMode", "false")]
+    };
+    let files = [(File, "new", "new\n"), (File, "dir/new", "new\n")];
+    let root = (Executable, ".gitattributes", "* text eol=crlf\n");
+    let nested = (Executable, "dir/.gitattributes", "* text eol=crlf\n");
+    for (attributes, converted) in [
+        (vec![root], ["new\r\n", "new\r\n"]),
+        (vec![nested], ["new\n", "new\r\n"]),
+        // The deeper one wins.
+        (
+            vec![root, (Executable, "dir/.gitattributes", "* -text\n")],
+            ["new\r\n", "new\n"],
+        ),
+    ] {
+        let target = [&files, attributes.as_slice()].concat();
+        // Added with the files, and there before them. No other file is kept: those get another
+        // size in the index where attributes change.
+        let old = [(File, "old", "old\n")];
+        for head in [old.to_vec(), [&old, attributes.as_slice()].concat()] {
+            let setup = |format| Repo::configured(format, config, &head, &target);
+            compare_success(setup);
+            let repo = setup(Format::Sha1);
+            checkout_with_gitperoxide(&repo.path, &repo.target_commit, Mode::Safe, false)
+                .expect("checked out");
+            for (path, content) in ["new", "dir/new"].into_iter().zip(converted) {
+                let written = std::fs::read_to_string(repo.path.join(path)).expect("a file");
+                assert_eq!(written, content, "{path}");
+            }
+            let entry = repo.git(&["ls-files", "-s", attributes[0].1]);
+            assert!(entry.starts_with("100755 "), "the mode is kept: {entry}");
+        }
+    }
+}
+
+/// What an executable `.gitattributes` has is checked as that of any other.
+#[test]
+fn executable_gitattributes_that_name_a_driver_are_not_supported() {
+    unsupported(
+        "'new', to which the filter driver 'anything' applies",
+        |format| {
+            Repo::configured(
+                format,
+                &[
+                    ("filter.anything.smudge", "cat"),
+                    ("core.fileMode", if cfg!(unix) { "true" } else { "false" }),
+                ],
+                BASE,
+                &[
+                    (Executable, ".gitattributes", "new filter=anything\n"),
+                    (File, "a", "a\n"),
+                    (File, "new", "new\n"),
+                ],
+            )
+        },
+    );
+}
+
 /// git looks filter drivers up by their exact name, so a `filter` attribute that names a defined
 /// driver in another case applies none, and the file is written as it is.
 #[test]

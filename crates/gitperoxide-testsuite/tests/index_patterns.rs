@@ -506,6 +506,14 @@ fn rules_for_ignored_files_come_from_where_git_reads_them() {
         git::run(repo, &["update-index", "--skip-worktree", "d/.gitignore"]);
         remove(repo, "d/.gitignore");
         remove(repo, "e/.gitignore");
+        // git reads it whatever the mode of its entry is.
+        for (dir, mode) in [("x", "100755"), ("l", "120000")] {
+            let path = format!("{dir}/.gitignore");
+            let entry = format!("{mode},{},{path}", git::blob(repo, b"*.skipped\n"));
+            git::run(repo, &["update-index", "--add", "--cacheinfo", &entry]);
+            git::run(repo, &["update-index", "--skip-worktree", &path]);
+            files(repo, &[&format!("{dir}/a.skipped")]);
+        }
         files(repo, &["a.global", "a.info", "d/a.skipped", "e/a.deleted"]);
         files(repo, &["a.other"]);
     };
@@ -517,7 +525,7 @@ fn rules_for_ignored_files_come_from_where_git_reads_them() {
     same(config, setup, all(&[]));
     assert_eq!(
         listed(config, setup, all(&[])),
-        "a.other d/.gitignore e/a.deleted rules"
+        "a.other d/.gitignore e/a.deleted l/.gitignore rules x/.gitignore"
     );
 }
 

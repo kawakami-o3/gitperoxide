@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gix::bstr::{BStr, BString, ByteSlice};
+use gix::index::entry::Mode as EntryMode;
 
 use super::Error;
 use crate::git_config::boolean;
@@ -364,6 +365,35 @@ impl Refusal {
     }
 }
 
+/// Whether `path` is that of a `.gitattributes`.
+pub(crate) fn is_attribute_file(path: &BStr) -> bool {
+    path.rsplit_str("/").next() == Some(b".gitattributes")
+}
+
+/// The mode that lets gix read the blob of an entry with `mode` as an attribute or ignore file.
+///
+/// gix 0.91 looks only at entries of regular files that are not executable, where git reads the
+/// blob whatever the mode is.
+pub(crate) fn mode_to_read(mode: EntryMode) -> EntryMode {
+    match mode {
+        EntryMode::FILE_EXECUTABLE | EntryMode::SYMLINK => EntryMode::FILE,
+        other => other,
+    }
+}
+
+/// The attribute files of `index`, with modes for gix to read them ([`mode_to_read`]).
+fn attribute_files(index: &gix::index::State) -> gix::index::State {
+    let mut files = gix::index::State::new(index.object_hash());
+    for entry in index.entries() {
+        let path = entry.path(index);
+        if is_attribute_file(path) {
+            let mode = mode_to_read(entry.mode);
+            files.dangerously_push_entry(entry.stat, entry.id, entry.flags, mode, path);
+        }
+    }
+    files
+}
+
 /// The filter pipeline of gix without drivers, with the attributes of an index.
 pub(crate) struct Converter<'repo> {
     repo: &'repo gix::Repository,
@@ -387,7 +417,7 @@ impl<'repo> Converter<'repo> {
         let pipeline =
             gix::filter::plumbing::Pipeline::new(Default::default(), repo.object_hash(), options);
         let stack = repo
-            .attributes_only(index, source)
+            .attributes_only(&attribute_files(index), source)
             .map_err(Error::boxed(Error::Attributes))?
             .detach();
         let selected =

@@ -1494,8 +1494,8 @@ pub(crate) fn check_attribute_files(
                     .filter(|(_, is_dir)| *is_dir)
                     .map(|(dir, _)| dir),
             );
-            let regular = matches!(entry.mode, EntryMode::FILE | EntryMode::FILE_EXECUTABLE);
-            if regular && split_parent(path).1 == ".gitattributes" {
+            let is_blob = convert::mode_to_read(entry.mode) == EntryMode::FILE;
+            if is_blob && split_parent(path).1 == ".gitattributes" {
                 blobs.entry(path).or_default().insert(entry.id);
             }
         }
@@ -2108,7 +2108,8 @@ struct Fresh {
 /// `drivers` are the names of the drivers of the configuration.
 ///
 /// gix-status skips entries marked assume-unchanged, so it looks at a copy of the index without
-/// that mark.
+/// that mark. In the copy, a `.gitattributes` that is not in the worktree has a mode with which gix
+/// reads its attributes ([`convert::mode_to_read`]); it is found to be removed whatever its mode.
 fn worktree_status(
     repo: &gix::Repository,
     index: &gix::index::State,
@@ -2119,9 +2120,18 @@ fn worktree_status(
     use gix::status::plumbing::index_as_worktree::{Change, EntryStatus, traits::FastEq};
     use gix::status::plumbing::index_as_worktree_with_renames::{Entry, Recorder};
 
+    let workdir = repo.workdir().ok_or(Error::NoWorktree)?;
     let mut examined = index.clone();
-    for entry in examined.entries_mut() {
+    for (entry, path) in examined.entries_mut_with_paths() {
         entry.flags.remove(Flags::ASSUME_VALID);
+        let mode = convert::mode_to_read(entry.mode);
+        if mode != entry.mode && convert::is_attribute_file(path) {
+            match std::fs::symlink_metadata(worktree_path(workdir, path)?) {
+                Ok(_) => {}
+                Err(err) if is_absent(&err) => entry.mode = mode,
+                Err(err) => return Err(Error::Worktree(err)),
+            }
+        }
     }
     let mut recorder = Recorder::default();
     repo.index_worktree_status(
@@ -2139,7 +2149,6 @@ fn worktree_status(
         return Err(Error::Interrupted);
     }
 
-    let workdir = repo.workdir().ok_or(Error::NoWorktree)?;
     let stat_options = repo.stat_options().map_err(Error::boxed(Error::Status))?;
     // With the attributes gix-status used: the worktree's `.gitattributes` first.
     let mut converter: Option<Converter<'_>> = None;

@@ -1654,6 +1654,37 @@ fn files_that_convert_to_their_blobs_are_unchanged() {
     }
 }
 
+/// A file is compared with the attributes of the index where the worktree has no `.gitattributes`,
+/// whatever the mode of the entry is.
+#[test]
+fn files_are_compared_with_the_attributes_of_an_executable_file_of_the_index() {
+    for dir in ["", "dir/"] {
+        let (attributes, file) = (format!("{dir}.gitattributes"), format!("{dir}f"));
+        let setup = |format| {
+            let repo = basic(format);
+            repo.git(&["config", "core.autocrlf", "false"]);
+            if !dir.is_empty() {
+                std::fs::create_dir(repo.path.join(dir)).expect("create a directory");
+            }
+            repo.write(&file, "a\nb\n");
+            repo.write(&attributes, "f text eol=lf\n");
+            repo.git(&["add", "."]);
+            repo.git(&["update-index", "--chmod=+x", &attributes]);
+            repo.git(&["commit", "--quiet", "-m", "main"]);
+            repo.git(&["switch", "--quiet", "--create", "target"]);
+            repo.write(&file, "other\n");
+            repo.git(&["add", &file]);
+            repo.git(&["commit", "--quiet", "-m", "target"]);
+            repo.git(&["switch", "--quiet", "--force", "main"]);
+            std::fs::remove_file(repo.path.join(&attributes)).expect("remove the file");
+            repo.write(&file, "a\r\nb\r\n");
+            set_modified(&repo, &file, LONG_AGO);
+            repo
+        };
+        check(setup, switch("target"), &[], both_ok(), both_ok());
+    }
+}
+
 /// git compares files marked assume-unchanged by their metadata alone, with Force too.
 #[test]
 fn assumed_unchanged_files_that_convert_to_their_blobs_are_refused() {

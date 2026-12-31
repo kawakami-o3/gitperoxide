@@ -579,15 +579,18 @@ fn compare_line_endings(config: Config<'_>) {
             },
             &ops,
         );
-        // The attributes of the index count where the worktree has none.
-        same(
-            config,
-            |repo| {
-                setup(repo);
-                stage(repo, ".gitattributes", &[(0, "100644", attributes)]);
-            },
-            &ops,
-        );
+        // The attributes of the index count where the worktree has none, whatever the mode of the
+        // entry is.
+        for mode in ["100644", "100755", "120000"] {
+            same(
+                config,
+                |repo| {
+                    setup(repo);
+                    stage(repo, ".gitattributes", &[(0, mode, attributes)]);
+                },
+                &ops,
+            );
+        }
     }
 }
 

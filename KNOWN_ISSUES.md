@@ -689,6 +689,17 @@ otherwise.
 - **Scenarios:** `co6_long_line_2048`, `co6_attributes_nul`, `co6_attributes_bom`,
   `co6_worktree_attributes_long_line`
 
+### Executable `.gitattributes` files in the index
+
+gix-worktree 0.60 reads attribute and ignore files from an index only if their entries have the mode
+of a regular file that is not executable. git reads them whatever their mode is.
+
+- **Affects:** Checkout, clone and index updates where the index or the target tree has an executable
+  `.gitattributes`, or a `.gitignore` with another mode that is marked skip-worktree.
+- **Handling:** gitperoxide gives gix a copy of those entries with the mode it reads. The modes in
+  the index and in the worktree stay as they are.
+- **Category:** Worked around
+
 ### The system attribute file
 
 gix-path 0.14 takes `/etc/gitattributes` as the system attribute file off Windows. git reads
