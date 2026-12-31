@@ -1326,13 +1326,21 @@ fn filter_names_in_another_case_name_no_driver() {
 /// Settings that git reads in another way than gix are checked by scenarios (`co6_*`).
 #[test]
 fn conversion_settings_that_git_fails_on_are_not_supported() {
-    for key in ["autocrlf", "safecrlf"] {
+    for (setting, shown) in [
+        ("autocrlf = bogus", "core.autocrlf=bogus"),
+        ("safecrlf = bogus", "core.safecrlf=bogus"),
+        ("attributesFile", "core.attributesFile without a value"),
+        (
+            "attributesFile = ~no-such-user-here/x\n\tattributesFile = x",
+            "core.attributesFile=~no-such-user-here/x",
+        ),
+    ] {
         for format in Format::ALL {
             for mode in Mode::ALL {
                 let repo = Repo::new(format, BASE, &[(File, "a", "a\nchanged\n")]);
                 let mut config = std::fs::read_to_string(repo.path.join(".git/config"))
                     .expect("read the configuration");
-                config.push_str(&format!("[core]\n\t{key} = bogus\n"));
+                config.push_str(&format!("[core]\n\t{setting}\n"));
                 std::fs::write(repo.path.join(".git/config"), config)
                     .expect("write the configuration");
                 // git fails to read the configuration from now on.
@@ -1346,23 +1354,23 @@ fn conversion_settings_that_git_fails_on_are_not_supported() {
                 let git = git::output(&repo.path, args);
                 assert!(
                     !git.status.success(),
-                    "{key} {format:?} {mode:?}: git succeeded"
+                    "{shown} {format:?} {mode:?}: git succeeded"
                 );
                 let ours = checkout_with_gitperoxide(&repo.path, &repo.target_commit, mode, false);
                 assert!(
                     matches!(&ours, Err(checkout::Error::Unsupported(message))
-                        if message.contains(&format!("core.{key}=bogus"))),
-                    "{key} {format:?} {mode:?}: {ours:?}"
+                        if message.contains(shown)),
+                    "{shown} {format:?} {mode:?}: {ours:?}"
                 );
                 assert_eq!(
                     std::fs::read(&index_path).ok(),
                     Some(index_before),
-                    "{key} {format:?} {mode:?}: the index changed"
+                    "{shown} {format:?} {mode:?}: the index changed"
                 );
                 assert_eq!(
                     snapshot::worktree(&repo.path),
                     worktree_before,
-                    "{key} {format:?} {mode:?}: the worktree changed"
+                    "{shown} {format:?} {mode:?}: the worktree changed"
                 );
             }
         }
@@ -1864,10 +1872,12 @@ fn run_scenario(driver: &dyn Driver, id: &str, format: Format, mode: Mode) -> Ru
 }
 
 impl Run {
-    /// Whether the checkout wrote, removed or replaced a `.gitattributes` in the index or the
-    /// worktree. Kept entries are then smudged more than git smudges them.
+    /// Whether the checkout wrote, removed or replaced a `.gitattributes`, or `attrs`, the global
+    /// attribute file of some scenarios, in the index or the worktree. Kept entries are then
+    /// smudged more than git smudges them.
     fn changes_attributes(&self) -> bool {
-        let is_attributes = |path: &str| path.rsplit('/').next() == Some(".gitattributes");
+        let is_attributes =
+            |path: &str| path == "attrs" || path.rsplit('/').next() == Some(".gitattributes");
         let entries = |snapshot: &Snapshot| -> Vec<String> {
             snapshot
                 .index
@@ -2320,12 +2330,40 @@ scenarios! {
     co6_worktree_attributes_long_line: "co6_worktree_attributes_long_line" =>
         ours_unsupported(), ours_unsupported();
     co6_attr_tree: "co6_attr_tree" => ours_unsupported(), ours_unsupported();
-    co6_attributes_file: "co6_attributes_file" => ours_unsupported(), ours_unsupported();
-    co6_attributes_file_macro_definition: "co6_attributes_file_macro_definition" =>
-        ours_unsupported(), ours_unsupported();
-    co6_attributes_file_macro_use: "co6_attributes_file_macro_use" =>
-        ours_unsupported(), ours_unsupported();
+    co6_attributes_file: "co6_attributes_file" => ok(), ok();
+    co6_attributes_file_macro_definition: "co6_attributes_file_macro_definition" => ok(), ok();
+    co6_attributes_file_macro_use: "co6_attributes_file_macro_use" => ok(), ok();
     co6_attributes_file_astextplain: "co6_attributes_file_astextplain" => ok(), ok();
+    co6_attributes_file_relative: "co6_attributes_file_relative" => ok(), ok();
+    co6_attributes_file_empty: "co6_attributes_file_empty" => ok(), ok();
+    co6_attributes_file_optional: "co6_attributes_file_optional" => ok(), ok();
+    co6_attributes_file_prefix: "co6_attributes_file_prefix" =>
+        ours_unsupported(), ours_unsupported();
+    co6_attributes_file_bom: "co6_attributes_file_bom" => ok(), ok();
+    co6_attributes_file_nul: "co6_attributes_file_nul" => ours_unsupported(), ours_unsupported();
+    co6_attributes_file_long_line: "co6_attributes_file_long_line" =>
+        ours_unsupported(), ours_unsupported();
+    co6_attributes_file_quoted_macro: "co6_attributes_file_quoted_macro" =>
+        ours_unsupported(), ours_unsupported();
+    co6_attributes_file_overridden: "co6_attributes_file_overridden" => ok(), ok();
+    co6_attributes_file_macro_again: "co6_attributes_file_macro_again" => ok(), ok();
+    co6_attributes_file_unchanged: "co6_attributes_file_unchanged" => ok(), ok();
+    co6_attributes_file_modified: "co6_attributes_file_modified" =>
+        both_refuse(NotUpToDate, "a"), ok();
+    co6_attributes_file_ident: "co6_attributes_file_ident" => ok(), ok();
+    co6_attributes_file_filter_undefined: "co6_attributes_file_filter_undefined" => ok(), ok();
+    co6_attributes_file_filter: "co6_attributes_file_filter" =>
+        ours_unsupported(), ours_unsupported();
+    co6_attributes_file_encoding: "co6_attributes_file_encoding" =>
+        ours_unsupported(), ours_unsupported();
+    co6_attributes_file_tracked: "co6_attributes_file_tracked" => ok(), ok();
+    co6_attributes_file_added: "co6_attributes_file_added" => ok(), ok();
+    co6_attributes_file_removed: "co6_attributes_file_removed" =>
+        ours_unsupported(), ours_unsupported();
+    co6_attributes_file_removed_alone: "co6_attributes_file_removed_alone" => ok(), ok();
+    co6_attributes_file_changed: "co6_attributes_file_changed" =>
+        ours_unsupported(), ours_unsupported();
+    co6_attributes_file_touched: "co6_attributes_file_touched" => ok(), ours_unsupported();
     // 1. Worktree-only modification.
     row_1a: "1a" => ok(), ok();
     row_1b: "1b" => both_refuse(NotUpToDate, "f"), ok();
@@ -2592,6 +2630,12 @@ scenarios! {
     executable_bits_of_others: "executable_bits_of_others" => ok(), ok();
     #[cfg(unix)]
     executable_bits_of_others_racy: "executable_bits_of_others_racy" => ok(), ok();
+    #[cfg(unix)]
+    co6_attributes_file_link_added: "co6_attributes_file_link_added" =>
+        ours_unsupported(), ours_unsupported();
+    #[cfg(unix)]
+    co6_attributes_file_below_link_added: "co6_attributes_file_below_link_added" =>
+        ours_unsupported(), ours_unsupported();
     #[cfg(unix)]
     executable_bit_added_hard_link: "executable_bit_added_hard_link" => ok(), ok();
     #[cfg(unix)]
@@ -3473,5 +3517,167 @@ fn racy_edits_that_change_the_status_change_time_stay_shown_as_changed() {
             after.lines().any(|line| line == " M k"),
             "{format:?}: {after}"
         );
+    }
+}
+
+/// Run the test `name`, which does nothing otherwise, in a process with the environment `env`.
+fn in_child(name: &str, env: &[(&str, &Path)]) {
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("the test binary"));
+    git::isolate(&mut cmd);
+    // The options decide whether system attribute files are read; this one leaves them out.
+    let out = cmd
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .args(["--exact", name, "--nocapture"])
+        .envs(env.iter().copied())
+        .output()
+        .expect("run the test binary");
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Lines of the global attribute file that git cannot read are ignored, and the others apply. No
+/// scenario, as git names the file, which is in a temporary directory, in warnings.
+#[test]
+fn invalid_lines_of_the_global_attribute_file_are_ignored() {
+    let lines = "!a -text\na a/b\n[attr]b/c text\na builtin_x -text\n* text eol=crlf\n\
+                 a -text c/d\n";
+    let target = [(File, "a", "x\n")];
+    let repos = [(); 2].map(|()| {
+        let repo = Repo::new(Format::Sha1, BASE, &target);
+        std::fs::write(repo.path.join(".git/attrs"), lines).expect("write attributes");
+        repo.git(&["config", "core.attributesFile", ".git/attrs"]);
+        repo
+    });
+    let [theirs, ours] = &repos;
+    theirs.git(&["read-tree", "-m", "-u", "HEAD", &theirs.target_commit]);
+    checkout_with_gitperoxide(&ours.path, &ours.target_commit, Mode::Safe, false)
+        .expect("checked out");
+    for repo in &repos {
+        let content = std::fs::read_to_string(repo.path.join("a")).expect("read a file");
+        assert_eq!(content, "x\r\n");
+    }
+}
+
+/// The global attribute file is recognized in the worktree whatever the case of its name, also
+/// where `core.ignoreCase` does not tell that the filesystem folds case, and through a symbolic
+/// link to the worktree.
+#[test]
+fn a_global_attribute_file_that_is_removed_is_recognized_by_other_names() {
+    let head = [(File, "a", "a\n"), (File, "attrs", "* text eol=crlf\n")];
+    let target = [(File, "a", "a\nchanged\n")];
+    let check = |repo: &Repo, value: &str| {
+        repo.git(&["config", "core.attributesFile", value]);
+        for mode in Mode::ALL {
+            let result = checkout_with_gitperoxide(&repo.path, &repo.target_commit, mode, false);
+            assert!(
+                matches!(&result, Err(checkout::Error::Unsupported(message))
+                    if message.contains("the global attribute file")),
+                "{value} {mode:?}: {result:?}"
+            );
+        }
+    };
+    let repo = Repo::new(Format::Sha1, &head, &target);
+    repo.git(&["config", "core.ignoreCase", "false"]);
+    check(&repo, "ATTRS");
+    #[cfg(unix)]
+    {
+        let link = repo._dir.path().join("link");
+        std::os::unix::fs::symlink(&repo.path, &link).expect("create a symbolic link");
+        check(&repo, link.join("attrs").to_str().expect("UTF-8"));
+    }
+}
+
+/// Without `core.symlinks`, a checkout that only removes the global attribute file converts
+/// nothing if the index has no symbolic link.
+#[test]
+fn a_global_attribute_file_is_removed_without_symbolic_links() {
+    let head = [(File, "a", "a\n"), (File, "attrs", "* text eol=crlf\n")];
+    let repo = Repo::new(Format::Sha1, &head, &[(File, "a", "a\n")]);
+    repo.git(&["config", "core.symlinks", "false"]);
+    repo.git(&["config", "core.attributesFile", "attrs"]);
+    checkout_with_gitperoxide(&repo.path, &repo.target_commit, Mode::Safe, false)
+        .expect("checked out");
+    assert!(!repo.path.join("attrs").exists());
+}
+
+const CHILD_REPOSITORY: &str = "GITPEROXIDE_TEST_REPOSITORY";
+const CHILD_ISOLATED: &str = "GITPEROXIDE_TEST_ISOLATED";
+
+/// Checks out `target` with gix's default options, or isolated ones, in the process of
+/// [`in_child()`].
+#[test]
+fn child_checkout() {
+    use gitperoxide::gix;
+
+    let Some(path) = std::env::var_os(CHILD_REPOSITORY) else {
+        return;
+    };
+    let options = if std::env::var_os(CHILD_ISOLATED).is_some() {
+        gix::open::Options::isolated()
+    } else {
+        gix::open::Options::default()
+    };
+    let repo = gix::open_opts(Path::new(&path), options).expect("open");
+    let target = repo.rev_parse_single("target").expect("target").detach();
+    let interrupt = std::sync::atomic::AtomicBool::new(false);
+    checkout::tree(&repo, target, checkout::Mode::Safe)
+        .execute(&mut gix::progress::Discard, &interrupt)
+        .expect("checked out");
+}
+
+/// Without `core.attributesFile`, the file in the configuration directory of the user applies as
+/// with git, which takes an empty `XDG_CONFIG_HOME` as none. Isolated options leave it out, as
+/// they leave out the global configuration.
+#[test]
+fn the_default_global_attribute_file_applies() {
+    let dirs = tempfile::tempdir().expect("create temporary directory");
+    let (home, xdg) = (dirs.path().join("home"), dirs.path().join("xdg"));
+    for (dir, line) in [
+        (home.join(".config"), "a text eol=crlf\n"),
+        (xdg.clone(), "b text eol=crlf\n"),
+    ] {
+        std::fs::create_dir_all(dir.join("git")).expect("create directory");
+        std::fs::write(dir.join("git").join("attributes"), line).expect("write attributes");
+    }
+    let empty = Path::new("");
+    for (config_home, isolated, expected) in [
+        (xdg.as_path(), false, ["x\n", "x\r\n"]),
+        (empty, false, ["x\r\n", "x\n"]),
+        (xdg.as_path(), true, ["x\n", "x\n"]),
+        (empty, true, ["x\n", "x\n"]),
+    ] {
+        let target = [(File, "a", "x\n"), (File, "b", "x\n")];
+        let env = [("HOME", home.as_path()), ("XDG_CONFIG_HOME", config_home)];
+        let read = |repo: &Repo| {
+            ["a", "b"]
+                .map(|name| std::fs::read_to_string(repo.path.join(name)).expect("read a file"))
+        };
+        let ours = Repo::new(Format::Sha1, BASE, &target);
+        ours.git(&["tag", "target", &ours.target_commit]);
+        let path = ours.path.clone();
+        let mut child = env.to_vec();
+        child.push((CHILD_REPOSITORY, &path));
+        if isolated {
+            child.push((CHILD_ISOLATED, empty));
+        }
+        in_child("child_checkout", &child);
+        assert_eq!(read(&ours), expected, "{config_home:?} isolated={isolated}");
+        if !isolated {
+            let theirs = Repo::new(Format::Sha1, BASE, &target);
+            let mut cmd = std::process::Command::new("git");
+            git::isolate(&mut cmd);
+            let out = cmd
+                .current_dir(&theirs.path)
+                .envs(env)
+                .args(["read-tree", "-m", "-u", "HEAD", &theirs.target_commit])
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(read(&theirs), expected, "git with {config_home:?}");
+        }
     }
 }

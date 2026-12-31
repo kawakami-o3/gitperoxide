@@ -117,15 +117,18 @@
 //! `filter.lfs` there, such as the ones of Git for Windows, and writes files as git would
 //! without them.
 //!
-//! System and global attribute files are checked as follows (see below for what is refused):
-//! every file that `core.attributesFile` names in the configuration, and
-//! `$XDG_CONFIG_HOME/git/attributes` (or `~/.config/git/attributes`), whatever the options. Off
-//! Windows, `/etc/gitattributes`, `/usr/local/etc/gitattributes` and
-//! `/opt/homebrew/etc/gitattributes` are checked whatever the options and `GIT_ATTR_NOSYSTEM`.
-//! On Windows, the system attribute file of Git for Windows is checked only where gix reads it:
-//! with options that let it read system attributes, and without `GIT_ATTR_NOSYSTEM` in the
-//! environment. A repository opened with isolated options skips it, as it skips the system
-//! configuration; git honours `GIT_ATTR_NOSYSTEM` too. gitperoxide does not run git to find it.
+//! The global attribute file applies as with git: the one that `core.attributesFile` names, where
+//! a relative path is one from the root of the worktree and an empty value means none, and
+//! otherwise `$XDG_CONFIG_HOME/git/attributes` (or `~/.config/git/attributes`), if the options that
+//! the repository was opened with let gix read the attributes of the user.
+//!
+//! The system attribute file is in the directory that git is installed in, and gitperoxide does not
+//! run git to find it. On Windows, that of Git for Windows applies where gix reads it: with options
+//! that let it read system attributes, and without `GIT_ATTR_NOSYSTEM` in the environment.
+//! Elsewhere, no system file applies: `/etc/gitattributes`, `/usr/local/etc/gitattributes` and
+//! `/opt/homebrew/etc/gitattributes` are refused if they may change what is written (see below).
+//! A repository opened with isolated options uses neither these files nor the default global one,
+//! and does not check them.
 //!
 //! No filter driver runs unless the caller allows it with [`Prepare::run_filters()`] (see
 //! [Filter drivers](#filter-drivers)), and the checkout runs no other program: gix-status and
@@ -387,13 +390,24 @@
 //!   `bogus`, on which git fails, or `INPUT`), in any file of the configuration
 //! - a `.gitattributes` that git reads in another way than gix, among the blobs of the index and
 //!   the target tree and the files of the worktree in the root and the directories of the
-//!   checkout's paths: one with a line of 2048 bytes or more, of 100 MiB or more, with a NUL, or
-//!   starting with a byte order mark
-//! - a system or global attribute file that assigns attributes other than `diff`, `merge`,
-//!   `whitespace`, `conflict-marker-size`, `delta`, `export-ignore`, `export-subst` and
-//!   `linguist-*` ones, assigns them in another form than `name=value` or `-name` (a macro of
-//!   the repository may have their name), defines a macro, or that git reads in another way as
-//!   above, among the files listed under Conversions; git may have its system file elsewhere
+//!   checkout's paths: one with a line of 2048 bytes or more, of 100 MiB or more, with a NUL,
+//!   starting with a byte order mark, defining a macro in quotes (`"[attr]name" ...`), or with an
+//!   octal escape of an ASCII character in a pattern in quotes
+//! - a global attribute file, or that of Git for Windows, that git reads in another way than gix,
+//!   as above, except that git removes the byte order mark of UTF-8 from files; one that cannot be
+//!   read is an error, where git warns and goes on without it
+//! - a `core.attributesFile` without a value or that cannot be expanded, on which git fails, or
+//!   that starts with `%(prefix)/`, as the prefix of git is not known
+//! - a checkout that removes, writes or replaces the global attribute file, or a symbolic link that
+//!   leads to it, and writes any regular file, since what git does then depends on the order of
+//!   the paths; names that differ only in case count as the same. Adding it as a regular file is
+//!   supported, and it does not apply to that checkout, as with git
+//! - a system attribute file that git may read, but gix does not, or the other way round, if it
+//!   assigns attributes other than `diff`, `merge`, `whitespace`, `conflict-marker-size`, `delta`,
+//!   `export-ignore`, `export-subst` and `linguist-*` ones, assigns them in another form than
+//!   `name=value` or `-name` (a macro of the repository may have their name), or defines a macro:
+//!   off Windows, those listed under Conversions; git may have its system file elsewhere
+//! - a `GIT_ATTR_NOSYSTEM` that is not a boolean, on which git fails
 //! - `attr.tree` in the configuration, or `GIT_ATTR_SOURCE` in the environment of the process,
 //!   with which git reads the attributes from a tree, and gix does not
 //! - an `info/attributes` file, since gix gives it lower precedence than git does
@@ -505,6 +519,7 @@ mod decision;
 pub(crate) mod engine;
 mod error;
 pub(crate) mod filter;
+pub(crate) mod global_attributes;
 mod switch;
 
 use std::path::Path;

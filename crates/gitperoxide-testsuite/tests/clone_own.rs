@@ -904,6 +904,42 @@ fn settings_of_files_are_followed() {
     assert_eq!(own, of_git);
 }
 
+/// The files of a clone are written with the global attribute file, as with git.
+#[test]
+fn the_global_attribute_file_applies() {
+    let f = Fixture::new(Format::Sha1);
+    let url = f.url();
+    let config_home = f.dir.path().join("config-home");
+    std::fs::create_dir_all(config_home.join("git")).expect("create directory");
+    std::fs::write(config_home.join("git/attributes"), "* text eol=crlf\n")
+        .expect("write attributes");
+    let mut cmd = Command::new("git");
+    git::isolate(&mut cmd);
+    let out = cmd
+        .current_dir(f.dir.path())
+        .env("XDG_CONFIG_HOME", &config_home)
+        .args(["clone", "--quiet", &url, "of-git"])
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "{out:?}");
+    in_child(
+        "child_clone",
+        f.dir.path(),
+        &[
+            (CHILD_URL, Path::new(&url)),
+            (CHILD_DIRECTORY, &f.path()),
+            ("XDG_CONFIG_HOME", &config_home),
+        ],
+    );
+    let own = snapshot::worktree(&f.path());
+    assert_eq!(own, snapshot::worktree(&f.dir.path().join("of-git")));
+    let crlf = own.iter().any(|item| match &item.kind {
+        snapshot::ItemKind::File { content, .. } => content.ends_with(b"\r\n"),
+        _ => false,
+    });
+    assert!(crlf, "nothing was converted: {own:?}");
+}
+
 #[test]
 fn an_empty_template_directory_means_none() {
     let f = Fixture::new(Format::Sha1);

@@ -8,7 +8,6 @@
 //! attribute files that git reads in another way than gix.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 
 use gix::bstr::{BStr, BString, ByteSlice};
 
@@ -21,8 +20,8 @@ const MAX_ATTRIBUTE_FILE_SIZE: u64 = 100 * 1024 * 1024;
 /// git ignores lines of attribute files of this length or more (`attr.c`, `ATTR_MAX_LINE_LENGTH`).
 const MAX_ATTRIBUTE_LINE_LENGTH: usize = 2048;
 
-/// The attributes that do not change what a checkout writes, which the system and global
-/// attribute files may assign. Names starting with `linguist-` are accepted too.
+/// The attributes that do not change what a checkout writes, which every system attribute file may
+/// assign. Names starting with `linguist-` are accepted too.
 const UNCONVERTING_ATTRIBUTES: &[&str] = &[
     "diff",
     "merge",
@@ -33,13 +32,17 @@ const UNCONVERTING_ATTRIBUTES: &[&str] = &[
     "export-subst",
 ];
 
-/// Attribute files that git may read where gix does not look: the system attribute files of
-/// git installed with other prefixes than `/`. gix reads `/etc/gitattributes`.
-#[cfg(not(windows))]
-const OTHER_SYSTEM_ATTRIBUTE_FILES: &[&str] = &[
-    "/etc/gitattributes",
-    "/usr/local/etc/gitattributes",
-    "/opt/homebrew/etc/gitattributes",
+/// The byte order marks other than that of UTF-8 that gix removes from attribute files.
+const OTHER_BYTE_ORDER_MARKS: &[&[u8]] = &[
+    b"\xfe\xff",
+    b"\xff\xfe",
+    b"\x00\x00\xfe\xff",
+    b"\x84\x31\x95\x33",
+    b"\x0e\xfe\xff",
+    b"\x2b\x2f\x76",
+    b"\xdd\x73\x66\x73",
+    b"\xf7\x64\x4c",
+    b"\xfb\xee\x28",
 ];
 
 /// Refuse a repository that gix does not fully trust, such as one owned by another user that
@@ -151,8 +154,10 @@ pub(crate) fn size_problem(size: u64) -> Option<&'static str> {
 
 /// Why git may read the attribute file or blob `data` in another way than gix, if it may: a line
 /// of 2048 bytes or more (counting a carriage return before the newline), which git ignores; a
-/// NUL byte, at which git stops reading a blob; or a UTF-8 byte order mark at the start, which
-/// git removes from files but not from blobs.
+/// NUL byte, at which git stops reading a blob, or a line of a file; a byte order mark at the
+/// start, of which git removes only the one of UTF-8, and only from files; or a pattern in quotes
+/// that defines a macro, which gix ignores, or that may do so or have a NUL once its octal
+/// escapes are resolved.
 pub(crate) fn content_problem(data: &[u8]) -> Option<&'static str> {
     if let Some(problem) = size_problem(data.len() as u64) {
         return Some(problem);
@@ -160,8 +165,14 @@ pub(crate) fn content_problem(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(b"\xef\xbb\xbf") {
         return Some("starts with a byte order mark, which git removes from files only");
     }
+    if OTHER_BYTE_ORDER_MARKS
+        .iter()
+        .any(|mark| data.starts_with(mark))
+    {
+        return Some("starts with a byte order mark other than that of UTF-8, which git keeps");
+    }
     if data.contains(&0) {
-        return Some("has a NUL byte, at which git stops reading blobs");
+        return Some("has a NUL byte, at which git stops reading");
     }
     if data
         .split(|&byte| byte == b'\n')
@@ -169,10 +180,37 @@ pub(crate) fn content_problem(data: &[u8]) -> Option<&'static str> {
     {
         return Some("has a line of 2048 bytes or more, which git ignores");
     }
+    if data.split(|&byte| byte == b'\n').any(quotes_a_macro_or_nul) {
+        return Some(
+            "has a pattern in quotes that defines a macro or has an octal escape of an ASCII \
+             character, which gix may read in another way than git",
+        );
+    }
     None
 }
 
-/// Why the system or global attribute file `data` may make git convert what gix does not, if it
+/// Whether git may read the pattern of `line`, which is in quotes, in another way than gix: git
+/// resolves escapes first, and then takes a pattern that starts with `[attr]` for a macro
+/// definition and ends it at a NUL. Escapes that stand for one of these characters are octal, so
+/// any octal escape of an ASCII character counts.
+fn quotes_a_macro_or_nul(line: &[u8]) -> bool {
+    let Some(quoted) = line.trim_start().strip_prefix(b"\"") else {
+        return false;
+    };
+    if quoted.starts_with(b"[attr]") {
+        return true;
+    }
+    let mut rest = quoted;
+    loop {
+        rest = match rest {
+            [] | [b'"', ..] => return false,
+            [b'\\', b'0' | b'1', b'0'..=b'7', b'0'..=b'7', ..] => return true,
+            [b'\\', _, rest @ ..] | [_, rest @ ..] => rest,
+        };
+    }
+}
+
+/// Why the system attribute file `data` may make git convert what gix does not, if it
 /// may: a macro definition, or an attribute other than those that do not change what is written
 /// ([`UNCONVERTING_ATTRIBUTES`] and `linguist-*`). Those are accepted with a value or unset only
 /// (`diff=astextplain`, `-diff`): set (`diff`) or unspecified (`!diff`), they may stand for a
@@ -210,80 +248,6 @@ pub(crate) fn global_attribute_problem(data: &[u8]) -> Option<String> {
         }
     }
     None
-}
-
-/// Refuse system and global attribute files that may make git convert files that gix does not,
-/// or the other way round: those of [`global_attribute_problem`], and those that git reads in
-/// another way than gix ([`content_problem`]).
-///
-/// The files checked are those gix reads for `repo` (as the options it was opened with allow),
-/// the files of `core.attributesFile` in every part of the configuration, the default global
-/// file in the XDG configuration directory, and off Windows, the system files of git installed
-/// with the prefixes `/`, `/usr/local` and `/opt/homebrew`, whatever `GIT_ATTR_NOSYSTEM` says.
-/// Files that do not exist are skipped. Finding git's own prefix would mean running git, so a
-/// system file of git installed elsewhere is not found.
-pub(crate) fn check_global_attribute_files(repo: &gix::Repository) -> Result<(), Error> {
-    let mut paths: Vec<PathBuf> = repo
-        .attribute_global_paths()
-        .map_err(Error::boxed(Error::Attributes))?;
-    #[cfg(not(windows))]
-    paths.extend(OTHER_SYSTEM_ATTRIBUTE_FILES.iter().map(PathBuf::from));
-    if let Some(path) = gix::path::env::xdg_config("attributes", &mut gix::path::env::var) {
-        paths.push(path);
-    }
-    for value in configured_attribute_files(&repo.config_snapshot()) {
-        let path = gix::config::Path::from(std::borrow::Cow::Owned(value.clone()))
-            .interpolate(gix::config::path::interpolate::Context {
-                home_dir: gix::path::env::home_dir().as_deref(),
-                ..Default::default()
-            })
-            .map_err(|_| {
-                Error::Unsupported(format!(
-                    "core.attributesFile={value}, which gitperoxide cannot locate"
-                ))
-            })?;
-        paths.push(repo.current_dir().join(path));
-    }
-    for path in paths {
-        if let Some(problem) = global_attribute_file_problem(&path)? {
-            return Err(Error::Unsupported(format!(
-                "the attribute file {} {problem}",
-                path.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The values of `core.attributesFile`, in every part of the configuration.
-fn configured_attribute_files(config: &gix::config::Snapshot<'_>) -> Vec<BString> {
-    config
-        .plumbing()
-        .sections_by_name("core")
-        .into_iter()
-        .flatten()
-        .filter(|section| section.header().subsection_name().is_none())
-        .flat_map(|section| section.body().values("attributesFile"))
-        .collect()
-}
-
-fn global_attribute_file_problem(path: &Path) -> Result<Option<String>, Error> {
-    // git follows symbolic links to these files.
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(Error::Worktree(err)),
-    };
-    if !metadata.is_file() {
-        return Ok(None);
-    }
-    if let Some(problem) = size_problem(metadata.len()) {
-        return Ok(Some(problem.into()));
-    }
-    let data = std::fs::read(path).map_err(Error::Worktree)?;
-    Ok(content_problem(&data)
-        .map(String::from)
-        .or_else(|| global_attribute_problem(&data)))
 }
 
 /// Remove the filter drivers from the configuration of `repo`, and set `core.safecrlf` to false,
@@ -390,8 +354,15 @@ impl<'repo> Converter<'repo> {
             .attributes_only(index, source)
             .map_err(Error::boxed(Error::Attributes))?
             .detach();
-        let selected =
-            stack.selected_attribute_matches(["filter", "ident", "working-tree-encoding"]);
+        // Made before any attribute is known, as gix's pipeline does: macros are looked up again
+        // only when the number of known names changes, so that with the names of the global file
+        // known, a macro that the root `.gitattributes` defines again would keep its first
+        // definition.
+        let mut selected = gix::attrs::search::Outcome::default();
+        selected.initialize_with_selection(
+            &Default::default(),
+            ["filter", "ident", "working-tree-encoding"],
+        );
         Ok(Converter {
             repo,
             pipeline,
@@ -612,12 +583,34 @@ mod tests {
         assert!(content_problem(&comment).is_some(), "a long comment");
         assert!(content_problem(b"#x\0\n* text\n").is_some(), "NUL");
         assert!(content_problem(b"\xef\xbb\xbf* text\n").is_some(), "BOM");
+        assert!(content_problem(b"\x84\x31\x95\x33* text\n").is_some());
+        for quoted in [
+            r#""[attr]m z" text"#,
+            "a b\n \"\\133attr]m\" text\r\n",
+            r#""[\141ttr]m z" text"#,
+            r#""[attr\135m z" text"#,
+            r#""\133attr\135m z" text"#,
+            r#""a\000z" text"#,
+            r#""\\\101" text"#,
+        ] {
+            assert!(content_problem(quoted.as_bytes()).is_some(), "{quoted}");
+        }
+        for quoted in [
+            r#""a [attr] b" text"#,
+            r#""\343\201\202[[]1].txt" text"#,
+            r#""\\101" text"#,
+            r#""a" text\101"#,
+            r#""a\"#,
+        ] {
+            assert_eq!(content_problem(quoted.as_bytes()), None, "{quoted}");
+        }
+        assert_eq!(content_problem(b"[attr]m text\n\"a\\tb\" m\n"), None);
         assert_eq!(size_problem(100 * 1024 * 1024 - 1), None);
         assert!(size_problem(100 * 1024 * 1024).is_some());
     }
 
     #[test]
-    fn system_and_global_attribute_files_may_assign_unconverting_attributes() {
+    fn system_attribute_files_may_assign_unconverting_attributes() {
         for accepted in [
             "*.doc diff=astextplain\n*.DOC diff=astextplain\n",
             "a -diff merge=union -delta whitespace=fix conflict-marker-size=10\n",

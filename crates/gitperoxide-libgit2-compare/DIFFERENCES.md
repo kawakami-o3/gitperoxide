@@ -184,7 +184,14 @@ attribute files that git reads in another way than gix).
 | `co6_eol_bogus`, `co6_eol_without_value` (both modes) | `core.eol` is `bogus`, or has no value. | Ignores it and writes LF. gitperoxide refuses it as unsupported. | Writes CRLF. |
 | `co6_attributes_bom`, `co6_index_attributes_bom` (both modes) | The `.gitattributes` blob starts with a byte order mark before `* text eol=crlf`. | Ignores the first line, which starts with the mark, and writes LF. gitperoxide refuses it as unsupported. | Applies it and writes CRLF. |
 | `co6_attr_tree` (both modes) | `attr.tree` names a tree whose `.gitattributes` has `* text eol=crlf`; the index and the target have none. | Reads the attributes from that tree and writes CRLF. gitperoxide refuses it as unsupported. | Writes LF. |
-| `co6_attributes_file_macro_use` (both modes) | `core.attributesFile` names a file whose line uses a macro that the root `.gitattributes` of the target defines. | Applies the macro and writes CRLF. gitperoxide refuses it as unsupported. | Writes LF. |
+| `co6_attributes_file_macro_use` (both modes) | `core.attributesFile` names a file whose line uses a macro that the root `.gitattributes` of the target defines. | Applies the macro and writes CRLF. gitperoxide does the same. | Writes LF. |
+| `co6_attributes_file_nul` (both modes) | The global attribute file has a NUL in a comment line before `* text eol=crlf`. | Applies the line after it and writes CRLF. gitperoxide refuses it as unsupported. | Writes LF. |
+| `co6_attributes_file_long_line` (both modes) | The global attribute file assigns `text eol=crlf` in a line of more than 2048 bytes. | Ignores the line and writes LF. gitperoxide refuses it as unsupported. | Applies it and writes CRLF. |
+| `co6_attributes_file_quoted_macro` (both modes) | The global attribute file defines a macro in quotes, `"[attr]mine z" text eol=crlf`, and uses it. | Accepts the definition and writes CRLF. gitperoxide refuses it as unsupported. | Writes LF. |
+| `co6_attributes_file_macro_again` (both modes) | The root `.gitattributes` of the target defines a macro of the global attribute file again, with `eol=lf` for `eol=crlf`. | Uses the definition of the root and writes LF. gitperoxide does the same. | Uses that of the global file and writes CRLF. |
+| `co6_attributes_file_modified` (safe) | The global attribute file has `* text eol=crlf`, and the changed worktree file is what the target converts to. | Refuses, as the file has local changes. gitperoxide does the same. | Succeeds. |
+| `co6_attributes_file_encoding` (both modes) | The global attribute file has `* working-tree-encoding=UTF-16`. | Writes UTF-16. gitperoxide refuses it as unsupported. | Writes the blob as it is. |
+| `co6_attributes_file_touched` (force) | The global attribute file is tracked, has `* text eol=crlf` and only its modification time changed. | Writes it again, with CRLF. gitperoxide refuses it as unsupported. | Leaves it as it is. |
 
 ## Differences that depend on the platform
 
