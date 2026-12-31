@@ -591,7 +591,46 @@ fn compare_line_endings(config: Config<'_>) {
                 &ops,
             );
         }
+        // A directory in its place counts as an empty file.
+        if content == "a\r\nb\r\n" {
+            same(
+                config,
+                |repo| {
+                    setup(repo);
+                    stage(repo, ".gitattributes", &[(0, "100644", attributes)]);
+                    std::fs::create_dir(repo.join(".gitattributes")).expect("create a directory");
+                },
+                &ops,
+            );
+        }
     }
+}
+
+/// A `.gitattributes` that does not apply to the file need not be readable.
+#[cfg(unix)]
+#[test]
+fn attributes_elsewhere_need_not_be_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("create temporary directory");
+    let [theirs, ours] = ["theirs", "ours"].map(|name| {
+        let repo = repository(dir.path(), name, Format::Sha1, NONE);
+        stage(&repo, "locked/.gitattributes", &[(0, "100644", "* text\n")]);
+        write(&repo, "new", "new\n");
+        std::fs::create_dir(repo.join("locked")).expect("create a directory");
+        repo
+    });
+    let set_mode = |mode| {
+        for repo in [&theirs, &ours] {
+            std::fs::set_permissions(repo.join("locked"), PermissionsExt::from_mode(mode))
+                .expect("set permissions");
+        }
+    };
+    set_mode(0o000);
+    run_git(&theirs, &[Add("new")]);
+    let result = run_ours(&ours, &[Add("new")]);
+    set_mode(0o755);
+    result.expect("updated");
+    assert_eq!(Snapshot::take(&ours), Snapshot::take(&theirs));
 }
 
 // One test per setting, to run at the same time.

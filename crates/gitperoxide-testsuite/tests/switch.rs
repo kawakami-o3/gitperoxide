@@ -1676,12 +1676,95 @@ fn files_are_compared_with_the_attributes_of_an_executable_file_of_the_index() {
             repo.git(&["add", &file]);
             repo.git(&["commit", "--quiet", "-m", "target"]);
             repo.git(&["switch", "--quiet", "--force", "main"]);
+            // With Force, which writes the attributes, kept files get another size in the index if
+            // they are as new as the index.
+            for kept in ["a", "b"] {
+                set_modified(&repo, kept, LONG_AGO);
+            }
+            repo.git(&["update-index", "--refresh"]);
             std::fs::remove_file(repo.path.join(&attributes)).expect("remove the file");
             repo.write(&file, "a\r\nb\r\n");
             set_modified(&repo, &file, LONG_AGO);
             repo
         };
         check(setup, switch("target"), &[], both_ok(), both_ok());
+    }
+}
+
+/// `f`, whose blob has LF, was written with the CRLF that the `.gitattributes` of the index asks
+/// for, whose mode is `mode`. That file is not in the worktree, and `f` was touched since. `target`
+/// changes another file.
+#[cfg(unix)]
+fn touched_without_gitattributes(mode: &str) -> Repo {
+    let repo = basic(Format::Sha1);
+    repo.git(&["config", "core.autocrlf", "false"]);
+    repo.write("f", "a\nb\n");
+    repo.write("other", "main\n");
+    repo.write(".gitattributes", "f text eol=crlf\n");
+    repo.git(&["add", "."]);
+    repo.git(&["update-index", mode, ".gitattributes"]);
+    repo.git(&["commit", "--quiet", "-m", "main"]);
+    repo.git(&["switch", "--quiet", "--create", "target"]);
+    repo.write("other", "target\n");
+    repo.git(&["commit", "--quiet", "-m", "target", "other"]);
+    repo.git(&["switch", "--quiet", "--force", "main"]);
+    std::fs::remove_file(repo.path.join("f")).expect("remove the file");
+    repo.git(&["checkout", "--quiet", "--", "f"]);
+    std::fs::remove_file(repo.path.join(".gitattributes")).expect("remove the file");
+    set_modified(&repo, "f", LONG_AGO);
+    repo
+}
+
+#[cfg(unix)]
+fn switch_to_target(repo: &Repo) -> Result<checkout::Outcome, checkout::Error> {
+    let opened = gix::open_opts(&repo.path, gix::open::Options::isolated()).expect("open");
+    let name = "refs/heads/target".try_into().expect("a ref name");
+    checkout::switch(&opened, name, checkout::Mode::Safe)
+        .execute(&mut gix::progress::Discard, &AtomicBool::new(false))
+}
+
+/// An unchanged file that was touched gets its new metadata in the index, as with git.
+#[cfg(unix)]
+#[test]
+fn touched_files_are_found_unchanged_with_an_executable_gitattributes_of_the_index() {
+    for mode in ["--chmod=-x", "--chmod=+x"] {
+        let git = touched_without_gitattributes(mode);
+        git.git(&["switch", "--quiet", "target"]);
+        let ours = touched_without_gitattributes(mode);
+        switch_to_target(&ours).expect("switched");
+        for repo in [&git, &ours] {
+            let stale = snapshot::stat_mismatches(&repo.path);
+            assert_eq!(stale.len(), 1, "{mode}: {stale:?}");
+            assert!(stale[0].starts_with(".gitattributes"), "{mode}: {stale:?}");
+        }
+    }
+}
+
+/// git takes a directory at the path of a `.gitattributes` for an empty file, and does not look in
+/// the index.
+#[cfg(unix)]
+#[test]
+fn a_directory_in_place_of_gitattributes_has_no_attributes() {
+    for mode in ["--chmod=-x", "--chmod=+x"] {
+        let setup = || {
+            let edit = ["a\nb\n", "a\r\nb\r\n"];
+            let repo = edited("f text eol=lf\n", edit, false)(Format::Sha1);
+            repo.git(&["update-index", mode, ".gitattributes"]);
+            std::fs::remove_file(repo.path.join(".gitattributes")).expect("remove the file");
+            std::fs::create_dir(repo.path.join(".gitattributes")).expect("create a directory");
+            repo
+        };
+        let git = setup();
+        let out = git::output(&git.path, &["switch", "--quiet", "target"]);
+        assert_eq!(out.status.code(), Some(1), "{mode}: git refuses");
+        let ours = setup();
+        let before = Snapshot::take(&ours.path);
+        let result = switch_to_target(&ours);
+        assert!(
+            matches!(&result, Err(checkout::Error::LocalChanges(changes)) if changes.len() == 1),
+            "{mode}: {result:?}"
+        );
+        assert_eq!(Snapshot::take(&ours.path), before, "{mode}");
     }
 }
 

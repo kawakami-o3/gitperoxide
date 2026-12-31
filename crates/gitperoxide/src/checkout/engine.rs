@@ -2108,8 +2108,8 @@ struct Fresh {
 /// `drivers` are the names of the drivers of the configuration.
 ///
 /// gix-status skips entries marked assume-unchanged, so it looks at a copy of the index without
-/// that mark. In the copy, a `.gitattributes` that is not in the worktree has a mode with which gix
-/// reads its attributes ([`convert::mode_to_read`]); it is found to be removed whatever its mode.
+/// that mark. In the copy, a `.gitattributes` whose file is gone or a directory has the mode of
+/// [`convert::mode_to_read_after_worktree`]; it is found to be removed whatever its mode.
 fn worktree_status(
     repo: &gix::Repository,
     index: &gix::index::State,
@@ -2124,12 +2124,14 @@ fn worktree_status(
     let mut examined = index.clone();
     for (entry, path) in examined.entries_mut_with_paths() {
         entry.flags.remove(Flags::ASSUME_VALID);
-        let mode = convert::mode_to_read(entry.mode);
-        if mode != entry.mode && convert::is_attribute_file(path) {
-            match std::fs::symlink_metadata(worktree_path(workdir, path)?) {
-                Ok(_) => {}
-                Err(err) if is_absent(&err) => entry.mode = mode,
+        if convert::is_attribute_file(path) {
+            let is_removed = match std::fs::symlink_metadata(worktree_path(workdir, path)?) {
+                Ok(metadata) => metadata.is_dir(),
+                Err(err) if is_absent(&err) => true,
                 Err(err) => return Err(Error::Worktree(err)),
+            };
+            if is_removed {
+                entry.mode = convert::mode_to_read_after_worktree(workdir, path, entry.mode)?;
             }
         }
     }
