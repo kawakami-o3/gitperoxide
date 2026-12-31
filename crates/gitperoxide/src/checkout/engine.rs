@@ -1304,23 +1304,17 @@ pub(crate) fn check_before(
 /// does not fully trust, conversion settings and system or global attribute files that git reads
 /// in another way than gix, and states of the repository that are not supported.
 pub(crate) fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
-    convert::check_trust(repo)?;
+    check_permissions_and_format(repo)?;
     let config = repo.config_snapshot();
     convert::check_conversion_settings(&config)?;
     convert::check_attribute_tree(&config)?;
     convert::check_attribute_source_variable(std::env::var_os("GIT_ATTR_SOURCE").as_deref())?;
     global_attributes::check(repo)?;
-    if config.string("extensions.compatObjectFormat").is_some() {
-        return Err(Error::Unsupported(
-            "repositories with extensions.compatObjectFormat".into(),
-        ));
-    }
     if config.boolean("core.sparseCheckout").unwrap_or(false) {
         return Err(Error::Unsupported(
             "sparse checkout (core.sparseCheckout)".into(),
         ));
     }
-    crate::git_config::check_shared_repository(&config).map_err(Error::Unsupported)?;
     // Linked worktrees use the file of the repository they belong to, as git does.
     let info_attributes = repo.common_dir().join("info").join("attributes");
     match std::fs::symlink_metadata(&info_attributes) {
@@ -1335,6 +1329,20 @@ pub(crate) fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
         Err(err) => return Err(Error::Worktree(err)),
     }
     Ok(())
+}
+
+/// The part of [`check_repository()`] that matters for whatever is written into the git directory:
+/// a repository that gix does not fully trust, files with other permissions than the umask gives,
+/// and objects in two formats.
+pub(crate) fn check_permissions_and_format(repo: &gix::Repository) -> Result<(), Error> {
+    convert::check_trust(repo)?;
+    let config = repo.config_snapshot();
+    if config.string("extensions.compatObjectFormat").is_some() {
+        return Err(Error::Unsupported(
+            "repositories with extensions.compatObjectFormat".into(),
+        ));
+    }
+    crate::git_config::check_shared_repository(&config).map_err(Error::Unsupported)
 }
 
 /// Refuse entries the checkout does not handle. `what` names the index. `executable_bit` is

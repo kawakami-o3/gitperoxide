@@ -745,7 +745,8 @@ pub(crate) fn fresh(
 }
 
 pub(crate) use switch::{
-    BRANCH_STATE, check_operations, commit_and_tree, exists, head_tree as tree_of_head, read_head,
+    BRANCH_STATE, Head, check_operations, commit_and_tree, exists, head_tree as tree_of_head,
+    read_head,
 };
 
 /// Refuse what the engine refuses whatever the target tree is, before anything is changed or
@@ -764,12 +765,13 @@ pub(crate) fn check_before(
     engine::check_before(repo, &index, &head, mode)
 }
 
-/// Check out the tree `target_tree` of `commit` over `head_tree`, without changing `HEAD`, as
-/// git's merge and reset do it: a filter process gets the commit and no ref.
+/// Check out `target_tree` over `head_tree`, without changing `HEAD`, as git's merge and reset do
+/// it: a filter process gets the ref and the commit `for_filters`.
 pub(crate) fn commit_over(
     repo: &gix::Repository,
     head_tree: gix::ObjectId,
-    (commit, target_tree): (gix::ObjectId, gix::ObjectId),
+    target_tree: gix::ObjectId,
+    for_filters: (Option<&gix::bstr::BStr>, Option<gix::ObjectId>),
     (mode, run_filters): (Mode, bool),
     progress: &mut dyn gix::DynNestedProgress,
     should_interrupt: &AtomicBool,
@@ -778,8 +780,8 @@ pub(crate) fn commit_over(
     let filters = engine::Filters {
         run: run_filters,
         metadata: filter::Metadata {
-            ref_name: None,
-            treeish: Some(commit),
+            ref_name: for_filters.0.map(ToOwned::to_owned),
+            treeish: for_filters.1,
         },
     };
     run_engine(
@@ -826,14 +828,7 @@ fn run_engine(
     let head = repo
         .index_from_tree(&head_tree)
         .map_err(Error::boxed(Error::Objects))?;
-    let target = repo.index_from_tree(&target_tree).map_err(|err| {
-        if err.is_validation() {
-            Error::InvalidPath(err.into())
-        } else {
-            Error::Objects(err.into())
-        }
-    })?;
-    check_symlinked_gitmodules(&target)?;
+    let target = index_of_tree(repo, target_tree)?;
 
     engine::update(
         engine::Update {
@@ -845,13 +840,29 @@ fn run_engine(
                 Mode::Safe => engine::Rule::TwoWayMerge { head: head.into() },
                 Mode::Force => engine::Rule::Reset { head: head.into() },
             },
-            target: target.into(),
+            target,
             is_clone,
             filters,
         },
         progress,
         should_interrupt,
     )
+}
+
+/// The index that has what `tree` has, if git allows its names in an index.
+pub(crate) fn index_of_tree(
+    repo: &gix::Repository,
+    tree: gix::ObjectId,
+) -> Result<gix::index::State, Error> {
+    let index = repo.index_from_tree(&tree).map_err(|err| {
+        if err.is_validation() {
+            Error::InvalidPath(err.into())
+        } else {
+            Error::Objects(err.into())
+        }
+    })?;
+    check_symlinked_gitmodules(&index)?;
+    Ok(index.into())
 }
 
 /// Refuse a symbolic link of the target tree whose name a filesystem may take for `.gitmodules`,

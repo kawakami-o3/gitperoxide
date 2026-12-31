@@ -262,6 +262,22 @@ enum Operation {
     RemoveFile(BString),
     AddAll(Vec<BString>),
     UpdateTracked(Vec<BString>),
+    /// Make the index have what this index of a tree has.
+    Reset(Box<gix::index::State>),
+}
+
+/// Make the index of `repo` have what `target` has, the index of a tree, as
+/// `git reset --mixed --no-refresh` does. Hooks are not looked for.
+pub(crate) fn reset(
+    repo: &gix::Repository,
+    target: gix::index::State,
+    progress: &mut dyn gix::DynNestedProgress,
+    should_interrupt: &AtomicBool,
+) -> Result<(), Error> {
+    let mut prepare = update(repo).skip_hooks(true);
+    prepare.operations.push(Operation::Reset(Box::new(target)));
+    prepare.execute(progress, should_interrupt)?;
+    Ok(())
 }
 
 /// What an update did.
