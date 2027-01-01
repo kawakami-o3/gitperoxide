@@ -1,11 +1,11 @@
 //! An HTTP and SOCKS proxy that records what it is asked for.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::server::base64;
 use crate::tls::{ServerOptions, TestCa};
@@ -76,23 +76,11 @@ impl Proxy {
                     let tls = tls.clone();
                     std::thread::spawn(move || {
                         stream.set_read_timeout(Some(IDLE)).ok();
-                        let Ok(socket) = stream.try_clone() else {
-                            return;
+                        let stream = match tls {
+                            Some(tls) => without_tls(tls, stream).ok(),
+                            None => Some(stream),
                         };
-                        match tls.map(rustls::ServerConnection::new) {
-                            Some(Ok(tls)) => {
-                                serve(
-                                    &shared,
-                                    rustls::StreamOwned::new(tls, stream),
-                                    &socket,
-                                    true,
-                                );
-                            }
-                            Some(Err(_)) => {}
-                            None => {
-                                serve(&shared, stream, &socket, false);
-                            }
-                        }
+                        stream.and_then(|stream| serve(&shared, stream));
                     });
                 }
             }
@@ -149,13 +137,72 @@ fn text(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Serve one connection, of which `socket` is the one below any TLS.
-fn serve(
-    shared: &Shared,
-    mut client: impl Read + Write,
-    socket: &TcpStream,
-    is_tls: bool,
-) -> Option<()> {
+/// A connection with what comes over TLS through `client`, and to which to write what goes there.
+///
+/// Each direction has a thread that waits for data, without a time after which it looks at the
+/// other one: on Windows, a socket may not wait as briefly as it is told.
+fn without_tls(
+    config: Arc<rustls::ServerConfig>,
+    mut client: TcpStream,
+) -> std::io::Result<TcpStream> {
+    let tls = rustls::ServerConnection::new(config).map_err(std::io::Error::other)?;
+    let tls = Arc::new(Mutex::new(tls));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let plain = TcpStream::connect(listener.local_addr()?)?;
+    plain.set_read_timeout(Some(IDLE))?;
+    let (mut inner, _) = listener.accept()?;
+    inner.set_read_timeout(Some(IDLE))?;
+
+    let (mut from, mut to) = (inner.try_clone()?, client.try_clone()?);
+    std::thread::spawn({
+        let tls = Arc::clone(&tls);
+        move || -> std::io::Result<()> {
+            let mut buffer = [0; 16 * 1024];
+            loop {
+                let count = from.read(&mut buffer).unwrap_or(0);
+                let mut tls = tls.lock().expect("TLS connection");
+                tls.writer().write_all(&buffer[..count])?;
+                if count == 0 {
+                    tls.send_close_notify();
+                }
+                while tls.wants_write() {
+                    tls.write_tls(&mut to)?;
+                }
+                if count == 0 {
+                    return to.shutdown(Shutdown::Write);
+                }
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        let mut buffer = [0; 16 * 1024];
+        let mut pass_on = || -> std::io::Result<bool> {
+            let count = client.read(&mut buffer)?;
+            let mut read = &buffer[..count];
+            let mut data = Vec::new();
+            let mut tls = tls.lock().expect("TLS connection");
+            while !read.is_empty() {
+                tls.read_tls(&mut read)?;
+                let state = tls.process_new_packets().map_err(std::io::Error::other)?;
+                let start = data.len();
+                data.resize(start + state.plaintext_bytes_to_read(), 0);
+                tls.reader().read_exact(&mut data[start..])?;
+            }
+            while tls.wants_write() {
+                tls.write_tls(&mut client)?;
+            }
+            drop(tls);
+            inner.write_all(&data)?;
+            Ok(count != 0)
+        };
+        while pass_on().unwrap_or(false) {}
+        inner.shutdown(Shutdown::Write).ok();
+    });
+    Ok(plain)
+}
+
+/// Serve one connection.
+fn serve(shared: &Shared, mut client: TcpStream) -> Option<()> {
     let log = |what: String, login: Option<String>| {
         let mut asked = shared.asked.lock().expect("proxy log");
         asked.push(Asked { what, login });
@@ -287,45 +334,12 @@ fn serve(
         .ok()?;
     let mut server = server;
     server.write_all(&first).ok()?;
-    if !is_tls {
-        server.set_read_timeout(Some(IDLE)).ok()?;
-        let (mut from, mut to) = (socket.try_clone().ok()?, server.try_clone().ok()?);
-        std::thread::spawn(move || {
-            std::io::copy(&mut from, &mut to).ok();
-            to.shutdown(Shutdown::Write).ok();
-        });
-        std::io::copy(&mut server, &mut client).ok();
-        return socket.shutdown(Shutdown::Write).ok();
-    }
-    // In one thread, as a connection over TLS cannot be shared.
-    let pause = Some(Duration::from_millis(2));
-    socket.set_read_timeout(pause).ok()?;
-    server.set_read_timeout(pause).ok()?;
-    let mut buffer = [0; 16 * 1024];
-    let mut last = Instant::now();
-    while last.elapsed() < IDLE {
-        if let Some(count) = some(client.read(&mut buffer))? {
-            server.write_all(&buffer[..count]).ok()?;
-            last = Instant::now();
-        }
-        if let Some(count) = some(server.read(&mut buffer))? {
-            client.write_all(&buffer[..count]).ok()?;
-            client.flush().ok()?;
-            last = Instant::now();
-        }
-    }
-    None
-}
-
-/// How much was read: `Some(None)` if there is nothing at the moment, `None` at the end.
-fn some(read: std::io::Result<usize>) -> Option<Option<usize>> {
-    match read {
-        Ok(0) => None,
-        Ok(count) => Some(Some(count)),
-        Err(err) => matches!(
-            err.kind(),
-            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-        )
-        .then_some(None),
-    }
+    server.set_read_timeout(Some(IDLE)).ok()?;
+    let (mut from, mut to) = (client.try_clone().ok()?, server.try_clone().ok()?);
+    std::thread::spawn(move || {
+        std::io::copy(&mut from, &mut to).ok();
+        to.shutdown(Shutdown::Write).ok();
+    });
+    std::io::copy(&mut server, &mut client).ok();
+    client.shutdown(Shutdown::Write).ok()
 }
