@@ -866,7 +866,7 @@ fn error_response(message: &str) -> Response {
 }
 
 /// Standard base64 with padding, for comparing Basic credentials.
-fn base64(input: &str) -> String {
+pub(crate) fn base64(input: &str) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in input.as_bytes().chunks(3) {

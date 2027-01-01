@@ -51,6 +51,18 @@ pub(crate) struct Remote {
     pub(crate) server_options: bool,
     /// Whether the remote may leave out objects (`promisor` or `partialCloneFilter`).
     pub(crate) partial: bool,
+    pub(crate) proxy: Option<Proxy>,
+    pub(crate) proxy_auth_method: Option<BString>,
+}
+
+/// The value of `remote.<name>.proxy`, which may have a password.
+#[derive(Clone)]
+pub(crate) struct Proxy(pub(crate) BString);
+
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("…")
+    }
 }
 
 /// Which tags a fetch gets in addition to what the refspecs name.
@@ -306,6 +318,8 @@ impl Remote {
             follow_head: None,
             server_options: false,
             partial: false,
+            proxy: None,
+            proxy_auth_method: None,
         }
     }
 
@@ -357,6 +371,8 @@ impl Remote {
                     "url" => add_url(&mut self.urls, value),
                     "pushurl" => add_url(&mut self.push_urls, value),
                     "vcs" => self.vcs = true,
+                    "proxy" => self.proxy = Some(Proxy(value)),
+                    "proxyauthmethod" => self.proxy_auth_method = Some(value),
                     "followremotehead" => {
                         if let Some(follow) = FollowHead::parse(value.as_bstr()) {
                             self.follow_head = Some(follow);

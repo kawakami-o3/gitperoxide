@@ -208,6 +208,7 @@ pub fn fast_forward(repo: &gix::Repository, mode: Mode) -> Prepare<'_> {
         configure_client: None,
         skip_hooks: false,
         skip_tls_settings: false,
+        skip_proxy_settings: false,
         run_filters: false,
     }
 }
@@ -220,6 +221,7 @@ pub struct Prepare<'repo> {
     configure_client: Option<Box<ConfigureClientFn>>,
     skip_hooks: bool,
     skip_tls_settings: bool,
+    skip_proxy_settings: bool,
     run_filters: bool,
 }
 
@@ -253,6 +255,13 @@ impl Prepare<'_> {
         self
     }
 
+    /// Neither follow nor refuse git's settings of proxies, as
+    /// [`fetch::Prepare::skip_proxy_settings()`](crate::fetch::Prepare::skip_proxy_settings) does.
+    pub fn skip_proxy_settings(mut self, skip: bool) -> Self {
+        self.skip_proxy_settings = skip;
+        self
+    }
+
     /// Go on without running the hooks git would run, instead of failing if there are any.
     pub fn skip_hooks(mut self, skip: bool) -> Self {
         self.skip_hooks = skip;
@@ -281,6 +290,7 @@ impl Prepare<'_> {
             configure_client,
             skip_hooks,
             skip_tls_settings,
+            skip_proxy_settings,
             run_filters,
         } = self;
         let before = check(repo, mode, skip_hooks)?;
@@ -295,6 +305,7 @@ impl Prepare<'_> {
         let mut fetch = fetch::prepare(repo, remote.name.as_bstr())
             .skip_hooks(skip_hooks)
             .skip_tls_settings(skip_tls_settings)
+            .skip_proxy_settings(skip_proxy_settings)
             .reflog_action(match mode {
                 Mode::Safe => ACTION,
                 Mode::Force => "fetch",
