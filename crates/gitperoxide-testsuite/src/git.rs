@@ -55,6 +55,21 @@ const REMOVED_VARS: &[&str] = &[
     "all_proxy",
     "NO_PROXY",
     "no_proxy",
+    "GIT_SSL_NO_VERIFY",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "GIT_SSL_CERT",
+    "GIT_SSL_CERT_TYPE",
+    "GIT_SSL_CERT_PASSWORD_PROTECTED",
+    "GIT_SSL_KEY",
+    "GIT_SSL_KEY_TYPE",
+    "GIT_SSL_VERSION",
+    "GIT_SSL_CIPHER_LIST",
+    "GIT_PROXY_SSL_CAINFO",
+    "GIT_PROXY_SSL_CERT",
+    "GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED",
+    "GIT_PROXY_SSL_KEY",
+    "GIT_HTTP_PROXY_AUTHMETHOD",
 ];
 
 /// Make `cmd` independent of system and global configuration and of the caller's environment.

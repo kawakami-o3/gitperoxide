@@ -204,6 +204,7 @@ pub fn fast_forward(repo: &gix::Repository, mode: Mode) -> Prepare<'_> {
         credentials: Credentials::None,
         configure_client: None,
         skip_hooks: false,
+        skip_tls_settings: false,
         run_filters: false,
     }
 }
@@ -215,6 +216,7 @@ pub struct Prepare<'repo> {
     credentials: Credentials,
     configure_client: Option<Box<ConfigureClientFn>>,
     skip_hooks: bool,
+    skip_tls_settings: bool,
     run_filters: bool,
 }
 
@@ -238,6 +240,13 @@ impl Prepare<'_> {
     /// [`fetch::Prepare::with_http_client()`](crate::fetch::Prepare::with_http_client()) does.
     pub fn with_http_client(mut self, configure: Box<ConfigureClientFn>) -> Self {
         self.configure_client = Some(configure);
+        self
+    }
+
+    /// Pass over git's settings of TLS, as
+    /// [`fetch::Prepare::skip_tls_settings()`](crate::fetch::Prepare::skip_tls_settings) does.
+    pub fn skip_tls_settings(mut self, skip: bool) -> Self {
+        self.skip_tls_settings = skip;
         self
     }
 
@@ -268,6 +277,7 @@ impl Prepare<'_> {
             credentials,
             configure_client,
             skip_hooks,
+            skip_tls_settings,
             run_filters,
         } = self;
         let before = check(repo, mode, skip_hooks)?;
@@ -281,6 +291,7 @@ impl Prepare<'_> {
         };
         let mut fetch = fetch::prepare(repo, remote.name.as_bstr())
             .skip_hooks(skip_hooks)
+            .skip_tls_settings(skip_tls_settings)
             .reflog_action(match mode {
                 Mode::Safe => ACTION,
                 Mode::Force => "fetch",

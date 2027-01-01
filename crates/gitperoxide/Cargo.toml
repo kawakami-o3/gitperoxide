@@ -24,10 +24,12 @@ reqwest.workspace = true
 whoami.workspace = true
 
 [features]
-# No TLS implementation is enabled by default: choose one, or enable reqwest's `rustls-no-provider`
-# in your own dependency and install a rustls crypto provider before pushing.
+# No TLS implementation is enabled by default: choose one. They also make gitperoxide follow git's
+# settings of TLS (`http.ssl*`), which it refuses without one of them.
 default = []
 # TLS through rustls with the aws-lc-rs crypto provider and the platform's certificate verifier.
 rustls = ["gix/blocking-http-transport-reqwest-rust-tls"]
+# TLS through rustls with the crypto provider that the application installs before connecting.
+rustls-no-provider = ["reqwest/rustls-no-provider"]
 # TLS through the platform's native TLS library (OpenSSL, Security.framework, SChannel).
 native-tls = ["gix/blocking-http-transport-reqwest-native-tls"]

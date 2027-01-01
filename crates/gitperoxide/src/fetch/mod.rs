@@ -20,7 +20,8 @@
 //! `followRemoteHEAD`, `fetch.prune`, `fetch.pruneTags`, `fetch.followRemoteHEAD` and
 //! `fetch.negotiationAlgorithm`, `feature.experimental` for that, `protocol.version`,
 //! `branch.<name>.remote` and `merge` for what `FETCH_HEAD` marks as to be merged, and
-//! `core.logAllRefUpdates`.
+//! `core.logAllRefUpdates`, and those of the HTTP client as
+//! [`push`](crate::push#settings-of-the-http-client) follows them.
 //!
 //! A fetch fails with [`Error::Unsupported`], before anything is sent or changed, if
 //!
@@ -70,6 +71,8 @@
 //! - Tags that match a negative refspec are never fetched. git fetches those it finds only after
 //!   receiving the objects they point to.
 //! - `fetch.showForcedUpdates=false` is not followed. With it, git rewinds refs without `+`.
+//! - `http.sslCAInfo` takes the place of the certificates of the system everywhere, as explained
+//!   for [`push`](crate::push#differences-from-git).
 //! - `http.followRedirects=true` is taken as `initial`: only the first request is redirected, so
 //!   that credentials are not sent to another host.
 //! - A value of `http.extraHeader` or `credential.username` that is not UTF-8 is an
@@ -103,6 +106,7 @@ use gix::refs::FullName;
 pub use crate::connection::ConfigureClientFn;
 use crate::connection::{self, Connection, Credentials, Purpose, Target, check_object_format};
 use crate::hooks;
+use crate::http_settings::Context;
 use crate::ref_update::{Refs, Writer, without_replacements};
 use crate::remote_config::{self, Remote, Remotes};
 
@@ -236,6 +240,7 @@ pub fn prepare<'repo>(repo: &'repo gix::Repository, name: &BStr) -> Prepare<'rep
         configure_client: None,
         prune: None,
         skip_hooks: false,
+        skip_tls_settings: false,
         action: "fetch",
     }
 }
@@ -248,6 +253,7 @@ pub struct Prepare<'repo> {
     configure_client: Option<Box<ConfigureClientFn>>,
     prune: Option<bool>,
     skip_hooks: bool,
+    skip_tls_settings: bool,
     /// What the reflog lines of updated refs start with.
     action: &'static str,
 }
@@ -290,9 +296,19 @@ impl Prepare<'_> {
     /// Adjust the HTTP client before it is built.
     ///
     /// The client starts with reqwest's timeout of 30 seconds without receiving anything.
-    /// `configure` can set another one (`builder.timeout(..)`). This is also where to add root
-    /// certificates or a client certificate: git's `http.ssl*` settings are not read. Use the
-    /// `reqwest` re-exported as [`crate::reqwest`].
+    /// `configure` can set another one (`builder.timeout(..)`). Use the `reqwest` re-exported as
+    /// [`crate::reqwest`].
+    ///
+    /// # Certificates
+    ///
+    /// git's settings of TLS (see [Settings of the HTTP
+    /// client](crate::push#settings-of-the-http-client)) are applied before `configure`
+    /// runs. **Certificates added here add to those of the settings, and nothing here takes those
+    /// away**, so an application that decides itself which ones to trust also needs
+    /// [`Prepare::skip_tls_settings()`]. So does one that chooses another TLS implementation here,
+    /// as a client certificate of the settings does not fit it, and one that gives a configuration
+    /// of the implementation, with which reqwest ignores all the settings. Turning the
+    /// verification on again (`tls_danger_accept_invalid_certs(false)`) works here.
     ///
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
     /// runs. `http.followRedirects=false` (or `http.<url>.followRedirects=false` for a URL that
@@ -301,6 +317,19 @@ impl Prepare<'_> {
     /// credentials in them.
     pub fn with_http_client(mut self, configure: Box<ConfigureClientFn>) -> Self {
         self.configure_client = Some(configure);
+        self
+    }
+
+    /// Neither follow nor refuse the settings of git that say how the remote is verified and how
+    /// the client identifies itself: `http.ssl*`, `http.pinnedPubkey` and the variables that take
+    /// their place. The client then verifies as reqwest does by default, or as
+    /// [`Prepare::with_http_client()`] says.
+    ///
+    /// Use this where the application decides which certificates to trust, such as only its own.
+    /// Without it, those that git's settings name are trusted too, and `http.sslVerify=false` or
+    /// `GIT_SSL_NO_VERIFY` turns verification off.
+    pub fn skip_tls_settings(mut self, skip: bool) -> Self {
+        self.skip_tls_settings = skip;
         self
     }
 
@@ -333,14 +362,20 @@ impl Prepare<'_> {
             configure_client,
             prune,
             skip_hooks,
+            skip_tls_settings,
             action,
         } = self;
         let Plan {
             remote,
-            target,
+            url,
             settings,
             mut updater,
         } = plan(repo, name.as_bstr(), prune, skip_hooks)?;
+        let context = Context {
+            base: repo.workdir(),
+            skip_tls: skip_tls_settings,
+        };
+        let target = target(repo, url, &context)?;
         updater.action = action;
         check_interrupt(should_interrupt)?;
 
@@ -484,7 +519,8 @@ pub(crate) fn check_interrupt(should_interrupt: &AtomicBool) -> Result<(), Error
 /// What is known before connecting.
 pub(crate) struct Plan<'repo> {
     pub(crate) remote: Remote,
-    pub(crate) target: Target,
+    /// The URL to fetch from, as rewritten.
+    pub(crate) url: BString,
     pub(crate) settings: Settings,
     pub(crate) updater: Updater<'repo>,
 }
@@ -514,7 +550,6 @@ pub(crate) fn plan<'repo>(
     let urls = remotes.fetch_urls(remote);
     remote_config::check_credentials_in_urls(config, &urls).map_err(Error::Unsupported)?;
     let url = urls.into_iter().next().ok_or(Error::NoUrl)?;
-    let target = connection::target(Purpose::Fetch, config, url)?;
 
     crate::git_config::check_shared_repository(&snapshot).map_err(Error::Unsupported)?;
     if !skip_hooks && hooks::exists(repo, "reference-transaction").map_err(Error::Unsupported)? {
@@ -532,7 +567,7 @@ pub(crate) fn plan<'repo>(
     let writer = Writer::new(repo).map_err(Error::Unsupported)?;
     Ok(Plan {
         remote: remote.clone(),
-        target,
+        url,
         settings,
         updater: Updater {
             repo,
@@ -542,6 +577,22 @@ pub(crate) fn plan<'repo>(
             action: "fetch",
         },
     })
+}
+
+/// Read and check what connecting to the URL of a [`Plan`] needs, which reads the files of
+/// certificates.
+pub(crate) fn target(
+    repo: &gix::Repository,
+    url: BString,
+    context: &Context<'_>,
+) -> Result<Target, Error> {
+    let snapshot = repo.config_snapshot();
+    Ok(connection::target(
+        Purpose::Fetch,
+        snapshot.plumbing(),
+        url,
+        context,
+    )?)
 }
 
 /// Gets objects from the remote and checks that they are complete.

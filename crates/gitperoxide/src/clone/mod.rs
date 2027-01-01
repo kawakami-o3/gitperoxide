@@ -129,6 +129,7 @@ pub use crate::connection::ConfigureClientFn;
 use crate::connection::{self, Credentials, Purpose};
 use crate::fetch::map::{self, Mapping};
 use crate::fetch::{self, Plan, Receiver, check_interrupt, connected, receive};
+use crate::http_settings::Context;
 use crate::ref_update::{Resolved, Writer, without_replacements, write_new_packed_refs};
 use crate::remote_config::Tags;
 use crate::{checkout, hooks};
@@ -197,6 +198,7 @@ pub fn prepare(url: &BStr, directory: impl Into<PathBuf>) -> Prepare {
         configure_client: None,
         options: gix::open::Options::default(),
         skip_hooks: false,
+        skip_tls_settings: false,
         run_filters: false,
     }
 }
@@ -209,6 +211,7 @@ pub struct Prepare {
     configure_client: Option<Box<ConfigureClientFn>>,
     options: gix::open::Options,
     skip_hooks: bool,
+    skip_tls_settings: bool,
     run_filters: bool,
 }
 
@@ -239,6 +242,13 @@ impl Prepare {
     /// its timeout of 30 seconds without receiving anything.
     pub fn with_http_client(mut self, configure: Box<ConfigureClientFn>) -> Self {
         self.configure_client = Some(configure);
+        self
+    }
+
+    /// Pass over git's settings of TLS, as
+    /// [`fetch::Prepare::skip_tls_settings()`](crate::fetch::Prepare::skip_tls_settings) does.
+    pub fn skip_tls_settings(mut self, skip: bool) -> Self {
+        self.skip_tls_settings = skip;
         self
     }
 
@@ -305,6 +315,7 @@ impl Prepare {
             configure_client,
             options,
             skip_hooks,
+            skip_tls_settings,
             run_filters,
         } = self;
         let url = url.as_bstr();
@@ -328,8 +339,16 @@ impl Prepare {
         let rebase = create::sets_up_rebase(repo.config_snapshot().plumbing())?;
         let default_branch = head::default_branch(repo.config_snapshot().plumbing());
         let Plan {
-            target, settings, ..
+            url: fetch_url,
+            settings,
+            ..
         } = fetch::plan(&repo, name, None, skip_hooks)?;
+        // git is still in the directory it was started in when it reads the files of certificates.
+        let context = Context {
+            base: None,
+            skip_tls: skip_tls_settings,
+        };
+        let target = fetch::target(&repo, fetch_url, &context)?;
         check_interrupt(should_interrupt)?;
 
         let fetched_from = target.written.clone();

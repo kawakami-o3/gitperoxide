@@ -8,15 +8,17 @@ license.workspace = true
 publish = false
 
 [dependencies]
-gitperoxide = { path = "../gitperoxide" }
+# TLS with ring rather than aws-lc, which rustls' default features would add.
+gitperoxide = { path = "../gitperoxide", features = ["rustls-no-provider"] }
 tempfile = "3"
-# TLS through reqwest's `rustls-no-provider` and ring rather than gitperoxide's TLS features, so
-# that the suite checks the configuration without aws-lc (rustls' default features would add it).
-reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 # The progress tree collects the remote's messages for comparison.
 gix = { workspace = true, features = ["progress-tree"] }
+
+[dev-dependencies]
+# Operations are called from within a runtime, as an application may.
+tokio = { version = "1", default-features = false, features = ["rt"] }
 
 # The umask is set through libc in the test binary that checks out under one.
 [target.'cfg(unix)'.dev-dependencies]

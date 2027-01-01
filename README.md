@@ -184,10 +184,19 @@ No TLS implementation is enabled by default; choose one to push, fetch or clone 
 |---|---|
 | `rustls` | rustls with the aws-lc-rs crypto provider and the platform's certificate verifier |
 | `native-tls` | The platform's TLS library |
+| `rustls-no-provider` | rustls with the crypto provider that the application installs |
 
-To use another rustls crypto provider (such as ring), enable none of these. Instead, depend on
-reqwest 0.13 with its `rustls-no-provider` feature and install the provider with
-`install_default()` before pushing, fetching or cloning.
+With `rustls-no-provider`, install the provider (such as ring's) with `install_default()` before
+pushing, fetching or cloning.
+
+With any of these features, git's settings for certificates are followed: `http.sslCAInfo`,
+`http.sslCAPath`, `http.sslVerify`, `http.sslCert`, `http.sslKey` and `http.sslVersion`, also per
+URL, and the variables such as `GIT_SSL_CAINFO` and `GIT_SSL_NO_VERIFY`. Without one, they are
+refused.
+
+**An application that trusts only certificates of its own choice must call
+`skip_tls_settings(true)`**, as the settings of the user may otherwise add others or turn the
+verification off. The documentation of the `push` module lists what is followed and what is refused.
 
 ## Conversions on checkout
 

@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::git;
-use crate::tls::TestCa;
+use crate::tls::{ServerOptions, TestCa};
 
 /// The user name passed to `git http-backend` as `REMOTE_USER` for requests that need no
 /// credentials or whose credentials were accepted.
@@ -163,7 +163,12 @@ impl Server {
 
     /// Serve the repositories below `root` over HTTPS with a certificate of `ca`.
     pub fn start_tls(root: &Path, ca: &TestCa) -> Server {
-        Server::spawn(root, Some(ca.server_config()))
+        Server::start_tls_with(root, ca, &ServerOptions::default())
+    }
+
+    /// Like [`Server::start_tls()`], with `options`.
+    pub fn start_tls_with(root: &Path, ca: &TestCa, options: &ServerOptions) -> Server {
+        Server::spawn(root, Some(ca.server_config(options)))
     }
 
     fn spawn(root: &Path, tls: Option<Arc<rustls::ServerConfig>>) -> Server {
