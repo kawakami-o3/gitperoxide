@@ -35,7 +35,7 @@
 //!
 //! There is nothing like the options `--refmap`, `--tags`, `--no-tags`, `--append`, `--atomic` and
 //! `--dry-run` of git, and [`pull`](crate::pull) takes no refspecs. The refspec
-//! `refs/tags/*:refs/tags/*` fetches all tags.
+//! `refs/tags/*:refs/tags/*` fetches all tags, and `remote.<name>.tagOpt` is followed.
 //!
 //! # Settings
 //!
@@ -80,7 +80,9 @@
 //!
 //! - Refs are pruned after objects were received, not before, so that a failed fetch removes
 //!   nothing. The branch that `HEAD` of a bare repository points to, and those that worktrees use,
-//!   are not pruned.
+//!   are not pruned. If one ref cannot be removed, the others are. git may remove none.
+//! - A tag that pruning removes and the remote still has is fetched again, as by git, but also if
+//!   another ref could not be updated. If fetching it fails, it is not removed.
 //! - A ref that a refspec stores is not pruned. git may remove a remote-tracking ref that it is
 //!   to update, if a refspec of the caller has a destination there.
 //! - With pruning, a ref that a refspec with a short source names (`main:refs/remotes/o/main`) is
@@ -107,8 +109,9 @@
 //!   case is not stored, as both would be the same file ([`Rejection::CaseConflict`]).
 //! - Fetching into a branch that is checked out is also refused if the refspec names a symbolic
 //!   ref to it.
-//! - Tags that match a negative refspec are never fetched, by those of the caller if there are any.
-//!   git fetches those it finds only after receiving the objects they point to.
+//! - Tags that match a negative refspec are never fetched, and not fetched again after pruning
+//!   removed them. Only the refspecs of the caller count if there are any. git fetches such tags if
+//!   it finds them only after receiving the objects they point to, or after pruning.
 //! - `refs/remotes/<name>/HEAD` is also recorded if another ref could not be updated.
 //! - `fetch.showForcedUpdates=false` is not followed. With it, git rewinds refs without `+`.
 //! - `http.sslCAInfo` takes the place of the certificates of the system everywhere, as explained
@@ -215,6 +218,9 @@ pub struct RefOutcome {
 }
 
 /// A ref that was to be removed, as the remote no longer has what it was fetched from.
+///
+/// A tag that the remote has under its own name may be in [`Outcome::refs`] too, if it was fetched
+/// again after that.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PrunedRef {
@@ -588,7 +594,12 @@ impl Prepare<'_> {
         std::fs::write(&fetch_head, content).map_err(Error::FetchHead)?;
 
         let pruned = if settings.prune {
-            updater.prune(&settings, &map)
+            // A tag that could not be fetched again stays.
+            let mut kept = map.clone();
+            if tags_error.is_some() {
+                kept.extend(tags.iter().cloned());
+            }
+            updater.prune(&settings, &kept)
         } else {
             Vec::new()
         };

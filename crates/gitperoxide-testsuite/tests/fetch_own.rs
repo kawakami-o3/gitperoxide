@@ -630,6 +630,32 @@ fn tags_whose_own_request_fails_leave_the_rest() {
 }
 
 #[test]
+fn tags_that_cannot_be_fetched_again_are_not_pruned() {
+    for format in Format::ALL {
+        let f = Fixture::with(
+            format,
+            false,
+            "fetch = refs/heads/*:refs/tags/*\nprune = true\n",
+        );
+        f.client.git(&["tag", "v1", "main"]);
+        f.srv.git(&["tag", "-a", "-m", "v1", "v1", "topic"]);
+        let (srv, tag) = (f.srv.git_dir.clone(), f.srv.id("refs/tags/v1"));
+        f.server.on_fetch(OnFetch::Call(Box::new(move || {
+            let path = srv.join("objects").join(&tag[..2]).join(&tag[2..]);
+            std::fs::remove_file(path).ok();
+        })));
+        let before = f.client.id("refs/tags/v1");
+        let outcome = f.fetch().expect("the branches are fetched");
+        assert!(
+            matches!(status(&outcome, "refs/tags/v1"), Status::Failed(_)),
+            "{outcome:#?}"
+        );
+        assert!(outcome.pruned.is_empty(), "{outcome:#?}");
+        assert_eq!(f.client.id("refs/tags/v1"), before);
+    }
+}
+
+#[test]
 fn a_shallow_remote_does_not_make_the_repository_shallow() {
     for format in Format::ALL {
         let f = Fixture::new(format);
