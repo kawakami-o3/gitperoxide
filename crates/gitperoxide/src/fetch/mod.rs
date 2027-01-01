@@ -342,8 +342,9 @@ impl Prepare<'_> {
     /// Fetch what `refspecs` say instead of what the configuration says, like
     /// `git fetch <name> <refspec>...`. See [Refspecs](self#refspecs) for what that changes.
     ///
-    /// They are written as for git: `main` only records the branch in `FETCH_HEAD`,
-    /// `main:refs/x/main` stores it too, `+` before it allows updates that are not fast-forwards,
+    /// They are written as for git: `main` names no place to store the branch, so it is recorded in
+    /// `FETCH_HEAD` and updates its remote-tracking ref, if the settings have one.
+    /// `main:refs/x/main` stores it there too, `+` before it allows updates that are not fast-forwards,
     /// `refs/heads/*:refs/x/*` is for all that match, and `^refs/heads/topic` leaves one out. For
     /// `tag v1` on the command line of git, write `refs/tags/v1:refs/tags/v1`.
     ///
@@ -608,7 +609,11 @@ impl Prepare<'_> {
         for index in updater.order(&mappings) {
             let mapping = mappings[index];
             let (old, status) = match &tags_error {
-                Some(err) if index >= map.len() => (None, Status::Failed(err.clone())),
+                Some(err) if index >= map.len() => {
+                    let local = mapping.local.as_ref();
+                    let old = local.and_then(|name| updater.refs.resolve(name).ok()?.value);
+                    (old, Status::Failed(err.clone()))
+                }
                 _ => updater.update(mapping),
             };
             refs[index] = Some(outcome(repo, mapping, old, status));

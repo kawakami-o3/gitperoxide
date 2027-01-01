@@ -652,6 +652,9 @@ fn tags_that_cannot_be_fetched_again_are_not_pruned() {
         );
         assert!(outcome.pruned.is_empty(), "{outcome:#?}");
         assert_eq!(f.client.id("refs/tags/v1"), before);
+        let tag = outcome.refs.iter().find(|r| r.remote_ref == "refs/tags/v1");
+        let old = tag.and_then(|tag| tag.old).map(|id| id.to_string());
+        assert_eq!(old, Some(before));
     }
 }
 
