@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::tls::{Backend, blocks, check};
+use super::tls::{Backend, certificates, check};
 use super::*;
 
 const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
@@ -109,7 +109,10 @@ fn files(name: &str) -> Dir {
             ("dir/0123abcd.0", CERTIFICATE),
             ("dir/0123abcd.1", CERTIFICATE),
             ("dir/0123abcd.r0", CERTIFICATE),
-            ("dir/0123ABCD.2", CERTIFICATE),
+            ("dir/FEDCBA98.0", CERTIFICATE),
+            // Not found, as OpenSSL counts from 0 without leading zeros.
+            ("dir/89abcdef.1", CERTIFICATE),
+            ("dir/01234567.00", CERTIFICATE),
             ("dir/ca.pem", CERTIFICATE),
             ("none/ca.pem", CERTIFICATE),
         ],
@@ -186,6 +189,16 @@ fn settings_are_followed_as_git_follows_them() {
     }
 }
 
+/// Only a missing file is one that an optional path may name.
+#[test]
+#[cfg(unix)]
+fn optional_paths_that_cannot_be_read_fail() {
+    let dir = files("optional");
+    let config = config("[http]\nsslCAInfo = ca.crt\nsslCAInfo = :(optional)text/x\n");
+    let result = material_with(&config, &[], &dir.0, false);
+    assert_eq!(show(result), "configure");
+}
+
 #[test]
 fn variables_count_more_than_settings() {
     let dir = files("variables");
@@ -195,7 +208,11 @@ fn variables_count_more_than_settings() {
         let config = with(config(text), made_from_variables, Source::EnvOverride);
         show(material_with(&config, variables, &dir.0, false))
     };
-    let both: &[_] = &[("GIT_SSL_CERT", "both")];
+    let both: &[_] = &[
+        ("GIT_SSL_CERT", "both"),
+        ("GIT_SSL_CAINFO", "ca.crt"),
+        ("GIT_SSL_VERSION", ""),
+    ];
     assert_eq!(
         run(url, "[http]\nsslCAInfo = ca.crt\nsslVersion = ", both),
         "http.sslCAInfo http.sslCert only 2"
@@ -229,9 +246,16 @@ fn variables_count_more_than_settings() {
         assert_eq!(run("", "", variables), expected, "{variables:?}");
     }
     // Not expanded either.
+    let optional = [("GIT_SSL_CAINFO", ":(optional)ca.crt")];
     assert_eq!(
-        run("", "[http]\nsslCAInfo = :(optional)ca.crt", &[]),
+        run("", "[http]\nsslCAInfo = :(optional)ca.crt", &optional),
         "configure"
+    );
+    // What a caller wrote to the section of the variables is configuration.
+    let other = [("GIT_SSL_CAINFO", "missing")];
+    assert_eq!(
+        run("", "[http]\nsslCAInfo = ca.crt", &other),
+        "http.sslCAInfo only 2"
     );
     // What `GIT_CONFIG_COUNT` sets is configuration.
     let config = with(config(url), "[http]\nsslCAInfo = ca.crt", Source::Env);
@@ -244,32 +268,62 @@ fn variables_count_more_than_settings() {
 #[test]
 fn verification_is_turned_off_by_the_variable_but_not_by_files() {
     let setting = |value: &str| format!("[gitoxide \"http\"]\nsslNoVerify{value}\n");
-    let run = |sections: &[(&str, Source)]| {
+    let run = |sections: &[(&str, Source)], variable: Option<&str>| {
         let mut all = config("");
         for (value, source) in sections {
             all = with(all, &setting(value), *source);
         }
-        show(material_with(&all, &[], Path::new("."), false))
+        let variables: Vec<_> = variable
+            .map(|v| ("GIT_SSL_NO_VERIFY", v))
+            .into_iter()
+            .collect();
+        show(material_with(&all, &variables, Path::new("."), false))
     };
     let off = "http.sslVerify";
-    for value in ["", " = ", " = false", " = true"] {
-        assert_eq!(run(&[(value, Source::EnvOverride)]), off, "{value}");
-        assert_eq!(run(&[(value, Source::Local)]), "", "{value}");
-    }
-    // An override is a boolean, and counts more than the variable, which gix puts after it.
-    for source in [Source::Api, Source::Cli] {
-        assert_eq!(run(&[(" = true", source)]), off);
-        assert_eq!(run(&[(" = false", source)]), "");
+    for value in ["", "false", "true"] {
+        let text = format!(" = {value}");
         assert_eq!(
-            run(&[(" = false", source), (" = 1", Source::EnvOverride)]),
-            ""
+            run(&[(&text, Source::EnvOverride)], Some(value)),
+            off,
+            "{value}"
         );
-        assert_eq!(run(&[(" = maybe", source)]), "configure");
+        assert_eq!(run(&[(&text, Source::Local)], None), "", "{value}");
     }
-    assert_eq!(
-        run(&[(" = true", Source::Cli), (" = false", Source::Api)]),
-        ""
-    );
+    // An override is a boolean, and counts more than the variable, which gix puts after it. So does
+    // what a caller wrote to the section of the variables, whether this one is set or not.
+    let variable = (" = 1", Source::EnvOverride);
+    for source in [Source::Api, Source::Cli, Source::EnvOverride] {
+        assert_eq!(run(&[(" = true", source)], None), off);
+        assert_eq!(run(&[(" = false", source)], None), "");
+        assert_eq!(run(&[(" = false", source)], Some("1")), "");
+        assert_eq!(run(&[(" = maybe", source)], None), "configure");
+    }
+    for source in [Source::Api, Source::Cli] {
+        assert_eq!(run(&[(" = false", source), variable], Some("1")), "");
+    }
+    let both = [(" = true", Source::Cli), (" = false", Source::Api)];
+    assert_eq!(run(&both, None), "");
+}
+
+#[test]
+fn proxies_over_https_are_refused_with_settings() {
+    let material = Material {
+        settings: vec!["http.sslVerify"],
+        ..Default::default()
+    };
+    for (name, value, allowed) in [
+        ("https_proxy", "https://u:secret@h", false),
+        ("ALL_PROXY", "HTTPS://h", false),
+        ("http_proxy", "http://h", true),
+        ("https_proxy", "h:1", true),
+        ("https_proxy", "", true),
+    ] {
+        let result = check_proxies(&material, &|other| (other == name).then(|| value.into()));
+        assert_eq!(result.is_ok(), allowed, "{name} {value}");
+        if let Err(err) = result {
+            assert!(err.message().contains(name) && !err.message().contains("secret"));
+        }
+    }
 }
 
 #[test]
@@ -283,6 +337,7 @@ fn schannel_has_its_own_certificates_unless_told_otherwise() {
             "http.sslCAInfo only 2",
         ),
         ("sslCAInfo = missing", true, ""),
+        ("sslCert = both", true, "unsupported"),
     ] {
         let config = config(&format!("[http]\nsslBackend = schannel\n{text}\n"));
         assert_eq!(
@@ -330,12 +385,18 @@ fn implementations_refuse_what_they_cannot_do() {
 
 #[test]
 fn blocks_of_pem_are_found_among_other_text() {
-    let text = format!(
-        "# comment\r\n{}junk\n{KEY}-----BEGIN CERTIFICATE-----\ncut off",
-        { CERTIFICATE.replace('\n', "\r\n") }
-    );
-    let found = blocks(text.as_bytes(), tls::is_certificate);
-    assert_eq!(found, [CERTIFICATE.as_bytes()]);
+    let windows = CERTIFICATE.replace('\n', "\r\n");
+    let old = CERTIFICATE.replace("CERTIFICATE", "X509 CERTIFICATE");
+    let text = format!("# comment\r\n{windows}junk\n{KEY}{old}");
+    let found = certificates(text.as_bytes()).expect("nothing is cut off");
+    assert_eq!(found, [CERTIFICATE.as_bytes(); 2]);
+    for end in [
+        "-----BEGIN CERTIFICATE-----\nAAAA",
+        "-----BEGIN CERTIFICATE-----\nAAAA\n",
+    ] {
+        assert!(certificates(format!("{text}{end}").as_bytes()).is_none());
+        assert!(certificates(format!("{end}\n{text}").as_bytes()).is_none());
+    }
     assert!(Key::find(text.as_bytes()) == Some(Key::Pkcs8(KEY.into())));
     assert!(Key::find(CERTIFICATE.as_bytes()).is_none());
     // OpenSSL writes the parameters of a curve before the key.

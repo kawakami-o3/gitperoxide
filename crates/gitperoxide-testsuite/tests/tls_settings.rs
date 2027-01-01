@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
-use gitperoxide::{fetch, gix, push};
-use gitperoxide_testsuite::clone::{clone, git_clone};
+use gitperoxide::{clone, fetch, gix, push};
+use gitperoxide_testsuite::clone::{clone as clone_to, git_clone};
 use gitperoxide_testsuite::driver::{Mode, Remote, run_gitperoxide};
 use gitperoxide_testsuite::fetch::{Repo, fetch, git_fetch};
 use gitperoxide_testsuite::git::{self, Format};
@@ -178,7 +178,7 @@ fn write_files(dir: &Path) -> TestCa {
 
 const CHILD: &str = "GITPEROXIDE_TEST_FETCH";
 
-/// Not a test of its own: what [`Fixture::in_process()`] runs, which fails if the fetch does.
+/// Not a test of its own: what [`Fixture::in_process()`] runs, which fails if the operation does.
 #[test]
 fn fetch_in_a_process() {
     let Some(kind) = std::env::var_os(CHILD) else {
@@ -187,12 +187,32 @@ fn fetch_in_a_process() {
     if kind != "no provider" {
         tls::install_crypto_provider();
     }
-    let repo = gix::open(".").expect("open repository");
+    let interrupt = AtomicBool::new(false);
+    if let Ok(url) = std::env::var(CLONE_URL) {
+        clone::prepare(url.as_str().into(), "cloned")
+            .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
+            .execute(&mut gix::progress::Discard, &interrupt)
+            .expect("clone");
+        return;
+    }
+    let mut repo = gix::open(".").expect("open repository");
+    if let Ok(setting) = std::env::var(WRITTEN) {
+        let (key, value) = setting.split_once('=').expect("a key and a value");
+        repo.config_snapshot_mut()
+            .set_raw_value(key, value)
+            .expect("write to the snapshot");
+    }
     fetch::prepare(&repo, "origin".into())
         .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
-        .execute(&mut gix::progress::Discard, &AtomicBool::new(false))
+        .execute(&mut gix::progress::Discard, &interrupt)
         .expect("fetch");
 }
+
+/// For [`fetch_in_a_process()`]: the URL to clone to `cloned`, instead of fetching.
+const CLONE_URL: &str = "GITPEROXIDE_TEST_CLONE";
+
+/// For [`fetch_in_a_process()`]: a `<key>=<value>` to write to the snapshot of the configuration.
+const WRITTEN: &str = "GITPEROXIDE_TEST_WRITTEN";
 
 /// The fixtures of several cases, one for each kind of server.
 #[derive(Default)]
@@ -376,7 +396,8 @@ fn variables_count_more_than_settings() {
         ("GIT_CONFIG_KEY_0", "http.sslCAInfo"),
         ("GIT_CONFIG_VALUE_0", "tls/ca.crt"),
     ];
-    let cases: &[(Kind, &str, &[(&str, &str)], bool)] = &[
+    type Case<'a> = (Kind, &'a str, &'a [(&'a str, &'a str)], bool);
+    let cases: &[Case<'_>] = &[
         (Kind::Usual, bad, &[("GIT_SSL_CAINFO", "tls/ca.crt")], true),
         (
             Kind::Usual,
@@ -703,7 +724,146 @@ fn pushes_check_the_settings_of_every_url_first() {
         "{failure:?}"
     );
     assert_eq!(f.server.requests().len(), 0);
-    push(|prepare| prepare.skip_tls_settings(true)).expect_err("no CA is trusted");
+}
+
+#[test]
+fn pushes_can_skip_the_settings() {
+    let f = Fixture::new(Kind::Usual);
+    f.configure("[http]\nsslCAInfo = tls/missing");
+    let id = f.client.commit("refs/heads/main", "c2");
+    let own = tls::client_trusting(f.ca.ca_file());
+    run_gitperoxide(
+        &f.client.path,
+        &Remote::Named("origin".into()),
+        vec![update(&id)],
+        |prepare| prepare.skip_tls_settings(true).with_http_client(own),
+        &mut gix::progress::Discard,
+    )
+    .expect("push");
+}
+
+#[test]
+fn pushes_identify_the_client() {
+    for (config, expected) in [("", false), ("sslCert = tls/client.both", true)] {
+        let f = Fixture::new(Kind::ClientCertificates);
+        f.configure(&format!("[http]\nsslCAInfo = tls/ca.crt\n{config}"));
+        let id = f.client.commit("refs/heads/main", "c2");
+        let origin = Remote::Named("origin".into());
+        let discard = &mut gix::progress::Discard;
+        let result = run_gitperoxide(&f.client.path, &origin, vec![update(&id)], |p| p, discard);
+        assert_eq!(result.is_ok(), expected, "{result:?}");
+    }
+}
+
+/// What the application writes to the snapshot counts, whether gix made a section for variables,
+/// to which it is written then, or not.
+#[test]
+fn settings_written_to_the_snapshot_count_with_any_variable() {
+    let good = "[http]\nsslCAInfo = tls/ca.crt";
+    let agent = ("GIT_HTTP_USER_AGENT", "x");
+    let none = ("GITPEROXIDE_TEST_NOTHING", "");
+    let mut fixtures = Fixtures::default();
+    for (kind, config, written, variables, expected) in [
+        (
+            Kind::OtherName,
+            "",
+            "http.sslVerify=false",
+            [none, agent],
+            true,
+        ),
+        (
+            Kind::Usual,
+            good,
+            "http.curloptResolve=h.example:443:127.0.0.1",
+            [none, agent],
+            false,
+        ),
+        (
+            Kind::Usual,
+            "",
+            "http.sslCAInfo=tls/ca.crt",
+            [none, ("GIT_SSL_CAINFO", "tls/other.crt")],
+            true,
+        ),
+        (
+            Kind::OtherName,
+            "",
+            "gitoxide.http.sslNoVerify=false",
+            [("no_proxy", "x"), ("GIT_SSL_NO_VERIFY", "1")],
+            false,
+        ),
+    ] {
+        for variable in variables {
+            let env = [(WRITTEN, written), variable];
+            let f = fixtures.get(kind);
+            let success = f.with(config, |f| f.in_process(true, &env));
+            assert_eq!(success, expected, "{written} {variable:?}");
+        }
+    }
+}
+
+/// The client would take the settings for the proxy too. The test turns proxies off itself, so that
+/// only the refusal makes it fail.
+#[test]
+fn settings_are_refused_with_a_proxy_over_https() {
+    let config = "[http]\nsslCAInfo = tls/ca.crt";
+    let f = Fixture::new(Kind::Usual);
+    for (proxy, expected) in [("https://127.0.0.1:1", false), ("http://127.0.0.1:1", true)] {
+        let env = [("https_proxy", proxy)];
+        let success = f.with(config, |f| f.in_process(true, &env));
+        assert_eq!(success, expected, "{proxy}");
+    }
+}
+
+/// In a clone and in a bare repository, relative paths start at the current directory.
+#[test]
+fn relative_paths_start_where_git_is_without_a_worktree() {
+    let f = Fixture::new(Kind::Usual);
+    let url = f.server.url("srv.git");
+    let count = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "http.sslCAInfo"),
+        ("GIT_CONFIG_VALUE_0", "tls/ca.crt"),
+    ];
+    for own in [false, true] {
+        // The repository is not where the files are.
+        let bare = f.dir.path().join(format!("bare{own}.git"));
+        Repo::init(&bare, Format::Sha1, true).configure(&format!(
+            "[remote \"origin\"]\nurl = {url}\nfetch = +refs/heads/*:refs/remotes/origin/*\n"
+        ));
+        for clone in [false, true] {
+            let mut cmd = if own {
+                let mut cmd = Command::new(std::env::current_exe().expect("this program"));
+                cmd.args(["--exact", "fetch_in_a_process", "--nocapture"]);
+                cmd.env(CHILD, "1");
+                cmd
+            } else {
+                let mut cmd = Command::new("git");
+                if cfg!(windows) {
+                    cmd.args(["-c", "http.sslBackend=openssl"]);
+                }
+                match clone {
+                    true => cmd.args(["clone", "--quiet", &url, "cloned"]),
+                    false => cmd.args(["fetch", "--quiet", "origin"]),
+                };
+                cmd
+            };
+            git::isolate(&mut cmd);
+            cmd.env_remove("GIT_COMMITTER_DATE").envs(count);
+            let dir = f.dir.path().join(format!("{own}{clone}"));
+            std::fs::create_dir(&dir).expect("create directory");
+            match clone {
+                true => cmd.env(CLONE_URL, &url),
+                false => cmd.env("GIT_DIR", &bare),
+            };
+            for (from, expected) in [(&dir, false), (&f.client.path, true)] {
+                let out = cmd.current_dir(from).output().expect("run the process");
+                let text = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.success(), expected, "{own} {clone}: {text}");
+            }
+            std::fs::remove_dir_all(f.client.path.join("cloned")).ok();
+        }
+    }
 }
 
 #[test]
@@ -747,11 +907,11 @@ fn clones_follow_the_settings() {
         let out = git_clone(f.dir.path(), &for_git, &url, &format!("git{i}"));
         assert_eq!(out.status.success(), expected, "git: {ca:?}");
         let own = f.dir.path().join(format!("own{i}"));
-        let result = clone(&url, &own, &settings, |prepare| prepare);
+        let result = clone_to(&url, &own, &settings, |prepare| prepare);
         assert_eq!(result.is_ok(), expected, "{ca:?}: {result:?}");
         assert_eq!(own.exists(), expected);
     }
-    let skipped = clone(
+    let skipped = clone_to(
         &url,
         &f.dir.path().join("skipped"),
         &[("http.sslCAInfo", &good)],
@@ -766,7 +926,7 @@ fn clones_follow_the_settings() {
     f.server.on_fetch(OnFetch::Call(Box::new(move || {
         std::fs::remove_file(&gone).ok();
     })));
-    clone(
+    clone_to(
         &url,
         &f.dir.path().join("gone"),
         &[("http.sslCAInfo", &setting)],

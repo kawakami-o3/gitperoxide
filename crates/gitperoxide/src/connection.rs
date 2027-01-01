@@ -10,7 +10,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::protocol::transport::client::blocking_io::{Transport, http};
 use gix::protocol::transport::{Protocol, Service};
 
-use crate::http_settings::{Collected, Context, Failure, tls};
+use crate::http_settings::{self, Collected, Context, Failure, tls};
 use crate::{git_config, redact, remote_config, url_match};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -214,12 +214,13 @@ fn tls_client(
     if context.skip_tls {
         return Ok(None);
     }
-    tls.overlay(config, &|name| std::env::var_os(name))
-        .map_err(Failure::Configure)?;
+    let var = |name: &str| std::env::var_os(name);
+    tls.overlay(config, &var).map_err(Failure::Configure)?;
     let material = tls.material(context.base, cfg!(windows))?;
     if material.is_empty() {
         return Ok(None);
     }
+    http_settings::check_proxies(&material, &var)?;
     tls::Client::new(material).map(Some)
 }
 
@@ -232,7 +233,8 @@ struct HttpOptions {
 
 /// The settings `http.*` for the URL `written`, chosen among the `[http]` and `[http "<url>"]`
 /// sections as git chooses them (`urlmatch_config_entry` in `http_init`): a value counts only if
-/// its section matches the URL at least as closely as the one before it for the same key. Values git passes over are not checked, as git does not read them.
+/// its section matches the URL at least as closely as the one before it for the same key. Values
+/// git passes over are not checked, as git does not read them.
 fn http_options(
     config: &gix::config::File,
     written: &BStr,
@@ -291,6 +293,7 @@ fn http_options(
                         "version" => http1_only = value == Some("HTTP/1.1".into()),
                         // An empty value takes back those before it.
                         "curloptresolve" => resolves = value.is_some_and(|value| !value.is_empty()),
+                        "cookiefile" => http_settings::check_path(key, value, context.base)?,
                         _ if !context.skip_tls => tls.set(key, value, context.base)?,
                         _ => {}
                     }
@@ -926,6 +929,22 @@ mod tests {
         base: None,
         skip_tls: false,
     };
+
+    #[test]
+    fn the_last_http_version_counts() {
+        for (text, expected) in [
+            ("", false),
+            ("version = HTTP/1.1", true),
+            ("version = HTTP/2", false),
+            ("version = HTTP/1.1\nversion = HTTP/2", false),
+            ("version = http/1.1", false),
+        ] {
+            let config = gix::config::File::try_from(format!("[http]\n{text}\n").as_str())
+                .expect("valid configuration");
+            let read = http_options(&config, "https://h.example/r.git".into(), &CONTEXT);
+            assert_eq!(read.expect("read").http1_only, expected, "{text}");
+        }
+    }
 
     #[test]
     fn credentials_come_from_the_written_url_until_a_redirect_leads_elsewhere() {

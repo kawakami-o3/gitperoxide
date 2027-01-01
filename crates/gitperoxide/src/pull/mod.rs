@@ -14,6 +14,9 @@
 //! refspec stores; without it, the first ref of the first refspec if that is no pattern; and the
 //! remote's `HEAD` if there are no refspecs either.
 //!
+//! The settings of the HTTP client are followed as a
+//! [`push`](crate::push#settings-of-the-http-client) follows them.
+//!
 //! Exactly one ref must be marked: none fails with [`Error::NoMergeCandidates`], more than one
 //! with [`Error::MultipleMergeHeads`]. Its commit (through tags) is merged:
 //!

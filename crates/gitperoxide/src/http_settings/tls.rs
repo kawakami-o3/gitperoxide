@@ -1,5 +1,7 @@
 //! Giving certificates, keys and the like to the TLS implementation of the HTTP client.
 
+use gix::bstr::ByteSlice;
+
 use super::Failure;
 
 /// What the settings of TLS ask for, read from the files they name.
@@ -38,7 +40,7 @@ pub(crate) enum Key {
 impl Key {
     /// The first key in `content`, which is the one OpenSSL reads.
     pub(crate) fn find(content: &[u8]) -> Option<Key> {
-        let block = blocks(content, |label| label.ends_with("PRIVATE KEY"))
+        let block = blocks(content, |label| label.ends_with("PRIVATE KEY"))?
             .into_iter()
             .next()?;
         let text = String::from_utf8_lossy(&block);
@@ -55,18 +57,27 @@ impl Key {
     }
 }
 
-pub(crate) fn is_certificate(label: &str) -> bool {
-    label == "CERTIFICATE"
+/// The certificates in `content`, or `None` if it ends within one.
+pub(crate) fn certificates(content: &[u8]) -> Option<Vec<Vec<u8>>> {
+    // OpenSSL also reads the older label, which reqwest does not.
+    let found = blocks(content, |label| {
+        matches!(label, "CERTIFICATE" | "X509 CERTIFICATE")
+    })?;
+    let rename = |pem: Vec<u8>| pem.replace("X509 CERTIFICATE", "CERTIFICATE");
+    Some(found.into_iter().map(rename).collect())
 }
 
 /// The blocks of PEM in `content` with a label that `wanted` accepts, each from its `BEGIN` line
-/// to its `END` line. What is around them is a comment.
-pub(crate) fn blocks(content: &[u8], wanted: impl Fn(&str) -> bool) -> Vec<Vec<u8>> {
+/// to its `END` line, or `None` if one has no end. What is around them is a comment.
+fn blocks(content: &[u8], wanted: impl Fn(&str) -> bool) -> Option<Vec<Vec<u8>>> {
     let mut found = Vec::new();
     let mut open: Option<(String, Vec<u8>)> = None;
     for line in content.split(|byte| *byte == b'\n') {
         let line = line.trim_ascii_end();
         if let Some(label) = boundary(line, "-----BEGIN ") {
+            if open.is_some() {
+                return None;
+            }
             open = wanted(label).then(|| (format!("-----END {label}-----"), Vec::new()));
         }
         let Some((end, block)) = &mut open else {
@@ -78,7 +89,7 @@ pub(crate) fn blocks(content: &[u8], wanted: impl Fn(&str) -> bool) -> Vec<Vec<u
             found.extend(open.take().map(|(_, block)| block));
         }
     }
-    found
+    open.is_none().then_some(found)
 }
 
 fn boundary<'a>(line: &'a [u8], start: &str) -> Option<&'a str> {

@@ -67,6 +67,10 @@
 //! `branch.autoSetupRebase`, `core.logAllRefUpdates`, and `init.templateDir` and
 //! `GIT_TEMPLATE_DIR`, whose files are copied into the repository.
 //!
+//! Those of the HTTP client are followed as a [`push`](crate::push#settings-of-the-http-client)
+//! follows them. What `git -c` passes to the programs it runs (`GIT_CONFIG_PARAMETERS`) is not
+//! read.
+//!
 //! A clone fails with [`Error::Unsupported`] for what makes a fetch fail that way, and if one of
 //! these applies. That is before anything is sent, except for an identity that cannot be used for
 //! the reflog, which is known once the refs are listed, before anything is received:

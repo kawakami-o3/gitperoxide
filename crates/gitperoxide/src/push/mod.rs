@@ -92,7 +92,7 @@
 //! - `http.sslCAInfo` (`GIT_SSL_CAINFO`): trust the certificates in this file, and not those of the
 //!   system.
 //! - `http.sslCAPath` (`GIT_SSL_CAPATH`): trust those in the files of this directory that are named
-//!   by a hash (`<8 hexadecimal digits>.<number>`), too.
+//!   by a hash (`<8 hexadecimal digits>.0`, `.1` and so on), too.
 //! - `http.sslVerify=false` (`GIT_SSL_NO_VERIFY`, whatever its value is): **verify neither the
 //!   certificate nor the name of the remote**.
 //! - `http.sslCert` and `http.sslKey` (`GIT_SSL_CERT` and `GIT_SSL_KEY`): send this client
@@ -114,6 +114,8 @@
 //!   `http.sslCertType` or `http.sslKeyType` other than `PEM`, and paths below `%(prefix)/`,
 //! - with `native-tls`, keys that are not in PKCS #8 (`BEGIN PRIVATE KEY`), and `tlsv1.3` on macOS.
 //!   There, it reads RSA keys only, and others are an [`Error::Configure`],
+//! - settings of TLS together with a proxy over https that a variable such as `https_proxy` names,
+//!   as the client would use them for the proxy too, where git has others,
 //! - `http.curloptResolve`. An empty `http.<url>.curloptResolve` for the URL takes it back, and
 //!   the client can be given the address in [`Prepare::with_http_client()`].
 //!
@@ -129,8 +131,9 @@
 //! - `http.sslCipherList` and `http.schannelCheckRevoke`. Where they restrict what git accepts,
 //!   this client is less strict,
 //! - `http.sslBackend`, as a feature chooses the implementation. git's rules for `schannel` apply:
-//!   on Windows, `http.sslCAInfo` is used with it only if `http.schannelUseSSLCAInfo` is true, and
-//!   elsewhere it is an [`Error::Configure`],
+//!   on Windows, `http.sslCAInfo` is used with it only if `http.schannelUseSSLCAInfo` is true,
+//!   `http.sslCAPath` is not used, and `http.sslCert` is refused. Elsewhere it is an
+//!   [`Error::Configure`],
 //! - `http.lowSpeedLimit` and `http.lowSpeedTime`, `http.userAgent`, `http.cookieFile`,
 //!   `http.saveCookies`, `http.emptyAuth`, `http.delegation`, `http.proactiveAuth`, `~/.netrc`, and
 //!   settings of sizes, retries and connections,
@@ -139,8 +142,13 @@
 //! The variables without an equal in gix, `GIT_SSL_CERT`, `GIT_SSL_KEY`, `GIT_SSL_CAPATH`,
 //! `GIT_SSL_CERT_TYPE`, `GIT_SSL_KEY_TYPE` and `GIT_SSL_CERT_PASSWORD_PROTECTED`, are read from the
 //! environment of the process, also if the repository was opened without permission to read it.
-//! An override of `gitoxide.http.sslNoVerify` by the caller counts more than `GIT_SSL_NO_VERIFY`,
-//! and with `false` leaves the decision to `http.sslVerify`.
+//! A `gitoxide.http.sslNoVerify` that the caller gives, as an override at the opening of the
+//! repository or with `config_snapshot_mut()`, counts more than `GIT_SSL_NO_VERIFY`, and with
+//! `false` leaves the decision to `http.sslVerify`. So does an `http.sslCAInfo` or
+//! `http.sslVersion` written with `config_snapshot_mut()` count more than its variable.
+//!
+//! On Linux, `rustls` and `rustls-no-provider` take the certificates of the system from the
+//! variables `SSL_CERT_FILE` and `SSL_CERT_DIR` if they are set.
 //!
 //! # Submodules
 //!
@@ -530,7 +538,13 @@ impl<'repo> Prepare<'repo> {
     /// [`Prepare::skip_tls_settings()`]. So does one that chooses another TLS implementation here,
     /// as a client certificate of the settings does not fit it, and one that gives a configuration
     /// of the implementation, with which reqwest ignores all the settings. Turning the
-    /// verification on again (`tls_danger_accept_invalid_certs(false)`) works here.
+    /// verification on again (`tls_danger_accept_invalid_certs(false)`) works here, but then the
+    /// certificates of the system are trusted, as `http.sslCAInfo` is not read where verification
+    /// is off.
+    ///
+    /// The settings also apply to a proxy over https that is added here: with
+    /// `http.sslVerify=false`, **the proxy is not verified either**, and is sent its credentials.
+    /// Use [`Prepare::skip_tls_settings()`] with such a proxy.
     ///
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
     /// runs. Use git's `http.followRedirects` setting instead (also per URL, as

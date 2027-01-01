@@ -308,7 +308,13 @@ impl Prepare<'_> {
     /// [`Prepare::skip_tls_settings()`]. So does one that chooses another TLS implementation here,
     /// as a client certificate of the settings does not fit it, and one that gives a configuration
     /// of the implementation, with which reqwest ignores all the settings. Turning the
-    /// verification on again (`tls_danger_accept_invalid_certs(false)`) works here.
+    /// verification on again (`tls_danger_accept_invalid_certs(false)`) works here, but then the
+    /// certificates of the system are trusted, as `http.sslCAInfo` is not read where verification
+    /// is off.
+    ///
+    /// The settings also apply to a proxy over https that is added here: with
+    /// `http.sslVerify=false`, **the proxy is not verified either**, and is sent its credentials.
+    /// Use [`Prepare::skip_tls_settings()`] with such a proxy.
     ///
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
     /// runs. `http.followRedirects=false` (or `http.<url>.followRedirects=false` for a URL that

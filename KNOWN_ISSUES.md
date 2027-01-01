@@ -256,6 +256,11 @@ The reqwest backend of gix 0.91 does not read git's `http.sslCAInfo`, `http.sslV
     also compares the hash with the certificate.
   - rustls refuses a remote whose certificate is that of a CA itself (self-signed with `CA:TRUE`),
     also if `http.sslCAInfo` names it. Use a certificate that is not one of a CA, or `native-tls`.
+  - Where `http.sslCAInfo` names the certificate of the remote itself, and another CA signed it,
+    rustls does not trust it. Name the certificate of that CA.
+  - rustls does not accept a certificate that has the name of the remote in its common name only,
+    without a subject alternative name.
+  - A certificate in the form `BEGIN TRUSTED CERTIFICATE` of OpenSSL is not read.
   - Settings that are not followed and not refused, such as `http.sslCipherList` and
     `http.schannelCheckRevoke`, may make git stricter.
 - **Category:** Worked around
@@ -267,7 +272,10 @@ The reqwest backend of gix 0.91 ignores `http.proxy` (#3015). gitperoxide does n
 `http.proxy`, `http.<url>.proxy` or `remote.<name>.proxy` either, and does not check their values.
 
 - **Affects:** Pushes, fetches and clones that need a proxy configured in git.
-- **Handling:** Set the proxy through `Prepare::with_http_client()`.
+- **Handling:** Set the proxy through `Prepare::with_http_client()`. The settings of TLS that are
+  followed then apply to a proxy over https too, also `http.sslVerify=false`; skip them with
+  `Prepare::skip_tls_settings()`. With such a proxy from a variable like `https_proxy`, which
+  reqwest reads, they are refused.
 - **Category:** Deferred
 - **Scenarios:** none
 

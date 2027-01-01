@@ -510,7 +510,7 @@ pub(crate) type Collect<'a> = dyn FnMut(&str, Option<&BStr>) -> Result<(), Strin
 /// `[http "<url>"]` both values of a key are passed on, in the other order only the second.
 ///
 /// Sections that `gix::config::section::is_trusted` rejects are skipped, as gix skips them for
-/// `http.extraHeader` and `credential.*`, and so are those that gix makes from variables such as
+/// `http.extraHeader` and `credential.*`, and so are values that gix takes from variables such as
 /// `GIT_SSL_CAINFO`, which are no configuration for git. The first error of `collect`
 /// stops the scan.
 pub(crate) fn scan(
@@ -527,7 +527,6 @@ pub(crate) fn scan(
         let header = found.header();
         if !header.name().eq_ignore_ascii_case(section.as_bytes())
             || !gix::config::section::is_trusted(found.meta())
-            || found.meta().source == gix::config::Source::EnvOverride
         {
             continue;
         }
@@ -554,6 +553,11 @@ pub(crate) fn scan(
             },
         };
         for Entry { key, value } in entries(&found)? {
+            if crate::http_settings::is_variable(found.meta(), &key, value.as_ref(), &|name| {
+                std::env::var_os(name)
+            }) {
+                continue;
+            }
             let matched = match pattern {
                 Pattern::None => Specificity::default(),
                 Pattern::Normalized(specificity) => specificity,
