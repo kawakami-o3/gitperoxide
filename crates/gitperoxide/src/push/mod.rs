@@ -197,8 +197,8 @@
 //! To choose the proxy in the application, open the repository with an override
 //! (`gix::open::Options::config_overrides()`): `remote.<name>.proxy=<value>` for a remote with a
 //! name, and `http.<url>.proxy=<value>` with the URL after rewriting where a URL is given, for
-//! which the former would make a remote of that name. An empty `gitoxide.http.noProxy` takes the place of
-//! `no_proxy`. Or leave it to the client with [`Prepare::skip_proxy_settings()`].
+//! which the former would make a remote of that name. An empty `gitoxide.http.noProxy` takes the
+//! place of `no_proxy`. Or leave it to the client with [`Prepare::skip_proxy_settings()`].
 //!
 //! # Submodules
 //!

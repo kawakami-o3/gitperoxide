@@ -201,7 +201,11 @@ scenarios! {
         refspecs: &["refs/heads/*:refs/x/*"],
         server: |s| { s.git(&["tag", "v1", "main"]); },
     }
-    patterns_for_everything: { refspecs: &["*:*"] }
+    patterns_for_everything: {
+        refspecs: &["*:*"],
+        server: |s| { s.git(&["tag", "v1", "main"]); },
+        client: |c| { c.git(&["symbolic-ref", "HEAD", "refs/heads/work"]); },
+    }
     negative_refspecs: { refspecs: &["refs/heads/*:refs/x/*", "^refs/heads/topic"] }
     negative_refspecs_alone: { refspecs: &["^refs/heads/topic"], fetched: true }
     negative_refspecs_come_before_clashes: {
@@ -284,12 +288,31 @@ scenarios! {
         fetched: true,
         client: |c| { c.git(&["update-ref", "refs/x/a", "origin/topic"]); },
     }
+    directories_of_tags: {
+        refspecs: &["main:refs/tags/v"],
+        server: |s| { s.git(&["tag", "v/1", "main"]); },
+    }
     directories_of_tags_received_later: {
         refspecs: &["main:refs/tags/v"],
+        // The remote sends the commit, so that this tag is found only after that.
+        server: |s| { s.git(&["tag", "-a", "-m", "v", "v/1", "main~1"]); },
+    }
+    directories_where_the_deepest_is_no_commit: {
+        refspecs: &[
+            "main:refs/heads/a", "topic:refs/heads/a/b", "refs/blob:refs/heads/a/b/c",
+        ],
         server: |s| {
-            s.git(&["tag", "-a", "-m", "v", "v/1", "topic"]);
-            s.git(&["update-ref", "refs/heads/main", "topic"]);
+            let blob = s.git(&["rev-parse", "main:dir/file"]);
+            s.git(&["update-ref", "refs/blob", blob.trim()]);
         },
+    }
+    directories_in_another_case: {
+        refspecs: &["main:refs/x/A", "topic:refs/x/a/b"],
+        config: "[core]\nignoreCase = true\n",
+    }
+    directories_of_what_symbolic_refs_lead_to: {
+        refspecs: &["main:refs/x/link", "topic:refs/x/t/b"],
+        client: |c| { c.git(&["symbolic-ref", "refs/x/link", "refs/x/t"]); },
     }
     directories_of_what_is_no_commit: {
         refspecs: &["main:refs/heads/a", "refs/blob:refs/heads/a/b"],
@@ -319,6 +342,18 @@ scenarios! {
         fetched: true,
         client: |c| for name in ["refs/remotes/origin/gone", "refs/x/gone"] {
             c.git(&["update-ref", name, "origin/main"]);
+        },
+    }
+    pruned_tags_that_the_remote_has: {
+        refspecs: &["refs/heads/*:refs/tags/*"],
+        prune: true,
+        server: |s| for (tag, rev) in [("v1", "main"), ("v2", "main"), ("v3", "topic")] {
+            s.git(&["tag", tag, rev]);
+        },
+        fetched: true,
+        later: |s| {
+            s.git(&["tag", "--delete", "v3"]);
+            s.git(&["tag", "--force", "v2", "topic"]);
         },
     }
     prune_tags_is_not_used: {

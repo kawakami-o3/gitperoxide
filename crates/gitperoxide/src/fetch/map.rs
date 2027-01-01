@@ -174,7 +174,7 @@ pub(crate) fn build(
         add(&mut map, remote_refs, &all_tags(object_hash), refs)?;
     } else if settings.follows_tags() {
         let fetched: HashSet<gix::ObjectId> = map.iter().map(|mapping| mapping.id).collect();
-        let tags = following_tags(remote_refs, settings, refs, &map, has_object, &fetched);
+        let tags = following_tags(remote_refs, settings, refs, &map, has_object, &fetched, &[]);
         map.extend(tags);
     }
     // After all others, which have precedence where two are stored as the same ref.
@@ -187,7 +187,7 @@ pub(crate) fn build(
 
 /// The remote's tags that are not in `map` and point, directly or in the end, to an object that is
 /// there, as `has_object` tells, or is in `fetched`. Sorted by name. Those that exist are left out,
-/// unless their object is missing.
+/// unless their object is missing or they are among `pruned`, which are to be removed.
 pub(crate) fn following_tags(
     remote_refs: &[RemoteRef],
     settings: &Settings,
@@ -195,14 +195,18 @@ pub(crate) fn following_tags(
     map: &[Mapping],
     has_object: &dyn Fn(&gix::oid) -> bool,
     fetched: &HashSet<gix::ObjectId>,
+    pruned: &[(FullName, gix::ObjectId)],
 ) -> Vec<Mapping> {
+    let pruned: HashSet<&BStr> = pruned.iter().map(|(name, _)| name.as_bstr()).collect();
     let mapped: HashSet<&BStr> = map
         .iter()
         .filter_map(|mapping| mapping.local.as_ref().map(FullName::as_bstr))
         .collect();
     let exists = |name: &BStr| {
-        refs.get(name)
-            .is_some_and(|target| target.try_id().is_none_or(has_object))
+        !pruned.contains(name)
+            && refs
+                .get(name)
+                .is_some_and(|target| target.try_id().is_none_or(has_object))
     };
     let is_there = |id: &gix::oid| fetched.contains(id) || has_object(id);
     let mut tags: BTreeMap<&BStr, Mapping> = BTreeMap::new();
