@@ -1,10 +1,12 @@
 //! The settings of git that say how the HTTP client verifies the remote and identifies itself:
-//! `http.ssl*`, `http.pinnedPubkey` and the environment variables that take their place.
+//! `http.ssl*`, `http.pinnedPubkey` and the environment variables that take their place. Those of
+//! proxies are in [`proxy`].
 //!
 //! [`Collected`] takes the values as they are chosen by URL. [`Collected::material()`] lays the
 //! environment over them and reads the files, as git's `http_init` and `get_curl_handle` do, and
 //! [`tls`] gives the result to the client.
 
+pub(crate) mod proxy;
 pub(crate) mod tls;
 
 use std::ffi::OsString;
@@ -14,6 +16,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::config::Source;
 
 use crate::git_config;
+use crate::remote_config::Remote;
 use tls::{Key, Material};
 
 /// What the operation says about how the settings apply.
@@ -23,6 +26,10 @@ pub(crate) struct Context<'a> {
     pub(crate) base: Option<&'a Path>,
     /// Neither follow nor refuse the settings of TLS.
     pub(crate) skip_tls: bool,
+    /// Neither follow nor refuse the settings of proxies, and leave those of the client alone.
+    pub(crate) skip_proxy: bool,
+    /// The remote that has the given name, which may be a URL as it was given.
+    pub(crate) remote: Option<&'a Remote>,
 }
 
 /// Why settings cannot be followed. The message names the setting and a path, never the content
@@ -118,7 +125,7 @@ impl Collected {
                 .map_err(|_| "a path in the environment that is not UTF-8".to_owned())
         };
         let from_variable = |key| -> Result<Option<Value>, String> {
-            let all = values(config, ("http", None), key, Source::EnvOverride, var)?;
+            let all = values(config, HTTP, key, Source::EnvOverride, var)?;
             let mut variables = all.into_iter().filter(|(_, variable)| *variable);
             Ok(variables.next_back().map(|(value, _)| value))
         };
@@ -414,15 +421,28 @@ fn hashed(
     Ok(found)
 }
 
+/// The name of a section and of its subsection.
+type Section<'a> = (&'a str, Option<&'a str>);
+
+const HTTP: Section<'_> = ("http", None);
+
 /// The variables that gix writes to sections of its own in the configuration, by section and key.
-const VARIABLES: &[(&str, &str, &str)] = &[
-    ("http", "lowspeedlimit", "GIT_HTTP_LOW_SPEED_LIMIT"),
-    ("http", "lowspeedtime", "GIT_HTTP_LOW_SPEED_TIME"),
-    ("http", "useragent", "GIT_HTTP_USER_AGENT"),
-    ("http", "sslcainfo", "GIT_SSL_CAINFO"),
-    ("http", "sslversion", "GIT_SSL_VERSION"),
-    ("gitoxide", "sslnoverify", "GIT_SSL_NO_VERIFY"),
+const VARIABLES: &[(Section<'_>, &str, &[&str])] = &[
+    (HTTP, "lowspeedlimit", &["GIT_HTTP_LOW_SPEED_LIMIT"]),
+    (HTTP, "lowspeedtime", &["GIT_HTTP_LOW_SPEED_TIME"]),
+    (HTTP, "useragent", &["GIT_HTTP_USER_AGENT"]),
+    (HTTP, "sslcainfo", &["GIT_SSL_CAINFO"]),
+    (HTTP, "sslversion", &["GIT_SSL_VERSION"]),
+    (GIX_HTTP, "sslnoverify", &["GIT_SSL_NO_VERIFY"]),
+    (GIX_HTTP, "proxy", &["http_proxy"]),
+    (GIX_HTTP, "allproxy", &["ALL_PROXY", "all_proxy"]),
+    (GIX_HTTP, "noproxy", &["NO_PROXY", "no_proxy"]),
+    (GIX_HTTP, "proxyauthmethod", &["GIT_HTTP_PROXY_AUTHMETHOD"]),
+    (GIX_HTTPS, "proxy", &["HTTPS_PROXY", "https_proxy"]),
 ];
+
+const GIX_HTTP: Section<'_> = ("gitoxide", Some("http"));
+const GIX_HTTPS: Section<'_> = ("gitoxide", Some("https"));
 
 /// Whether the value of a key in a section with `meta` is that of a variable, as gix read it.
 ///
@@ -431,6 +451,7 @@ const VARIABLES: &[(&str, &str, &str)] = &[
 /// configuration, whether variables are set or not.
 pub(crate) fn is_variable(
     meta: &gix::config::file::Metadata,
+    section: Section<'_>,
     key: &str,
     value: Option<&BString>,
     var: &dyn Fn(&str) -> Option<OsString>,
@@ -438,8 +459,9 @@ pub(crate) fn is_variable(
     meta.source == Source::EnvOverride
         && VARIABLES
             .iter()
-            .filter(|(_, other, _)| *other == key)
-            .any(|(_, _, name)| {
+            .filter(|(other, other_key, _)| *other == section && *other_key == key)
+            .flat_map(|(_, _, names)| *names)
+            .any(|name| {
                 var(name)
                     .and_then(|set| gix::path::os_string_into_bstring(set).ok())
                     .is_some_and(|set| Some(&set) == value)
@@ -453,21 +475,21 @@ type Value = Option<BString>;
 /// whether each is from a variable.
 fn values(
     config: &gix::config::File,
-    (section, subsection): (&str, Option<&str>),
+    section: Section<'_>,
     key: &str,
     source: Source,
     var: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Vec<(Value, bool)>, String> {
     let mut found = Vec::new();
-    for part in config.sections_by_name(section).into_iter().flatten() {
+    for part in config.sections_by_name(section.0).into_iter().flatten() {
         if part.meta().source != source
-            || part.header().subsection_name() != subsection.map(Into::into)
+            || part.header().subsection_name() != section.1.map(Into::into)
         {
             continue;
         }
         for entry in git_config::entries(&part)? {
             if entry.key == key {
-                let variable = is_variable(part.meta(), key, entry.value.as_ref(), var);
+                let variable = is_variable(part.meta(), section, key, entry.value.as_ref(), var);
                 found.push((entry.value, variable));
             }
         }
@@ -475,33 +497,52 @@ fn values(
     Ok(found)
 }
 
+/// What a setting of gix says that takes the place of variables.
+enum Given {
+    /// The value that the caller gives, which is not that of a variable.
+    Caller(Value),
+    /// The values of the variables that are set, of which the last one counts.
+    Variables(Vec<Value>),
+}
+
+/// The value of `gitoxide.<subsection>.<key>`, which gix reads from variables.
+///
+/// What the caller gives counts more than variables: first what is written to the snapshot of an
+/// open repository, then overrides at its opening. git does not know the setting, so one in a file
+/// is not read.
+fn given(
+    config: &gix::config::File,
+    subsection: &str,
+    key: &str,
+    var: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Given, String> {
+    let all = |source| values(config, ("gitoxide", Some(subsection)), key, source, var);
+    let mut variables = all(Source::EnvOverride)?;
+    if let Some((value, _)) = variables.pop_if(|(_, variable)| !*variable) {
+        return Ok(Given::Caller(value));
+    }
+    for source in [Source::Api, Source::Cli] {
+        if let Some((value, _)) = all(source)?.pop() {
+            return Ok(Given::Caller(value));
+        }
+    }
+    let variables = variables.into_iter().map(|(value, _)| value);
+    Ok(Given::Variables(variables.collect()))
+}
+
 /// Whether `GIT_SSL_NO_VERIFY` turns verification off, which gix has as
 /// `gitoxide.http.sslNoVerify`.
 ///
 /// For git, the variable counts whatever its value is. A value that the caller gives is the boolean
-/// it says it is, and counts more than the variable: first one written to the snapshot of an open
-/// repository, then overrides at its opening. git does not know the setting, so one in a file is
-/// not read.
+/// it says it is.
 fn no_verify(
     config: &gix::config::File,
     var: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<bool, String> {
-    let all = |source| {
-        let section = ("gitoxide", Some("http"));
-        values(config, section, "sslnoverify", source, var)
-    };
-    let last = all(Source::EnvOverride)?.pop();
-    let given = match &last {
-        Some((value, false)) => Some(value.clone()),
-        _ => match all(Source::Api)?.pop() {
-            Some((value, _)) => Some(value),
-            None => all(Source::Cli)?.pop().map(|(value, _)| value),
-        },
-    };
-    match given {
-        Some(value) => git_config::git_bool(value.as_ref().map(|value| value.as_bstr()))
+    match given(config, "http", "sslnoverify", var)? {
+        Given::Caller(value) => git_config::git_bool(value.as_ref().map(|value| value.as_bstr()))
             .ok_or_else(|| "a gitoxide.http.sslNoVerify that is not a boolean".into()),
-        None => Ok(last.is_some()),
+        Given::Variables(values) => Ok(!values.is_empty()),
     }
 }
 
@@ -514,7 +555,8 @@ pub(crate) fn check_path(
     value.map_or(Ok(()), |value| locate(key, value, base).map(drop))
 }
 
-/// Refuse settings together with a proxy over https from the environment.
+/// Refuse settings together with a proxy over https from the environment, where the choice of the
+/// proxy is left to reqwest.
 ///
 /// reqwest uses what it is given for the remote for the proxy too, and would send the credentials
 /// of the proxy without verifying it where `http.sslVerify` is false. git has other settings for

@@ -241,6 +241,7 @@ pub fn prepare<'repo>(repo: &'repo gix::Repository, name: &BStr) -> Prepare<'rep
         prune: None,
         skip_hooks: false,
         skip_tls_settings: false,
+        skip_proxy_settings: false,
         action: "fetch",
     }
 }
@@ -254,6 +255,7 @@ pub struct Prepare<'repo> {
     prune: Option<bool>,
     skip_hooks: bool,
     skip_tls_settings: bool,
+    skip_proxy_settings: bool,
     /// What the reflog lines of updated refs start with.
     action: &'static str,
 }
@@ -316,6 +318,11 @@ impl Prepare<'_> {
     /// `http.sslVerify=false`, **the proxy is not verified either**, and is sent its credentials.
     /// Use [`Prepare::skip_tls_settings()`] with such a proxy.
     ///
+    /// # Proxies
+    ///
+    /// The client already has the proxy of [git's settings](crate::push#proxies). To set one here,
+    /// use [`Prepare::skip_proxy_settings()`]: without it, that of the settings comes first.
+    ///
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
     /// runs. `http.followRedirects=false` (or `http.<url>.followRedirects=false` for a URL that
     /// matches) turns them off. Headers added here (with
@@ -336,6 +343,20 @@ impl Prepare<'_> {
     /// `GIT_SSL_NO_VERIFY` turns verification off.
     pub fn skip_tls_settings(mut self, skip: bool) -> Self {
         self.skip_tls_settings = skip;
+        self
+    }
+
+    /// Neither follow nor refuse git's settings of proxies. Off by default.
+    ///
+    /// The HTTP client then chooses the proxy by itself: what [`Prepare::with_http_client()`]
+    /// sets, or what reqwest finds in variables like `https_proxy` and, with its feature
+    /// `system-proxy`, in the settings of the system.
+    ///
+    /// Settings of TLS that are followed are then refused if any of these variables names a proxy
+    /// over https, also if `no_proxy` has the host of the remote, as the client would use them for
+    /// the proxy too.
+    pub fn skip_proxy_settings(mut self, skip: bool) -> Self {
+        self.skip_proxy_settings = skip;
         self
     }
 
@@ -369,6 +390,7 @@ impl Prepare<'_> {
             prune,
             skip_hooks,
             skip_tls_settings,
+            skip_proxy_settings,
             action,
         } = self;
         let Plan {
@@ -380,6 +402,8 @@ impl Prepare<'_> {
         let context = Context {
             base: repo.workdir(),
             skip_tls: skip_tls_settings,
+            skip_proxy: skip_proxy_settings,
+            remote: Some(&remote),
         };
         let target = target(repo, url, &context)?;
         updater.action = action;

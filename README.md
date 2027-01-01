@@ -198,6 +198,13 @@ refused.
 `skip_tls_settings(true)`**, as the settings of the user may otherwise add others or turn the
 verification off. The documentation of the `push` module lists what is followed and what is refused.
 
+## Proxies
+
+The proxy is the one that git would use: that of `remote.<name>.proxy`, `http.proxy` or the
+variables `https_proxy`, `http_proxy` and `all_proxy`, less the hosts of `no_proxy`. To choose
+another one in the application, see the documentation of the `push` module. With
+`skip_proxy_settings(true)`, the HTTP client chooses by itself.
+
 ## Conversions on checkout
 
 Checkout writes files with the line-ending and `ident` conversions of git (`text`, `eol`,

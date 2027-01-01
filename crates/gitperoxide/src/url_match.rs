@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use gix::bstr::{BStr, BString, ByteSlice};
 
 use crate::git_config::{Entry, entries};
+use crate::http_settings::is_variable;
 
 const URL_ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const URL_DIGIT: &[u8] = b"0123456789";
@@ -553,9 +554,11 @@ pub(crate) fn scan(
             },
         };
         for Entry { key, value } in entries(&found)? {
-            if crate::http_settings::is_variable(found.meta(), &key, value.as_ref(), &|name| {
-                std::env::var_os(name)
-            }) {
+            // gix writes variables to sections without a pattern only.
+            let var = |name: &str| std::env::var_os(name);
+            if header.subsection_name().is_none()
+                && is_variable(found.meta(), (section, None), &key, value.as_ref(), &var)
+            {
                 continue;
             }
             let matched = match pattern {
@@ -588,12 +591,15 @@ pub(crate) fn scan(
 
 /// The fields of a credential read from a URL that may be partial: git's
 /// `credential_from_potentially_partial_url`. A missing part is `None`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// There is no `Debug`, as it has a password.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PartialCredential {
     pub(crate) protocol: Option<BString>,
     pub(crate) host: Option<BString>,
     pub(crate) path: Option<BString>,
     pub(crate) username: Option<BString>,
+    pub(crate) password: Option<BString>,
 }
 
 /// Percent-decode `url`: git's `url_decode_mem`.
@@ -672,7 +678,6 @@ pub(crate) fn percent_encode(out: &mut BString, src: &[u8], encode: Encode) {
 pub(crate) fn partial_credential(url: &BStr) -> Option<PartialCredential> {
     let url = c_str(url);
     let mut out = PartialCredential::default();
-    let mut password = None;
 
     // One of `proto://<host>/...`, `proto://<user>@<host>/...` and
     // `proto://<user>:<pass>@<host>/...`, where every part may be missing.
@@ -688,7 +693,7 @@ pub(crate) fn partial_credential(url: &BStr) -> Option<PartialCredential> {
             match colon {
                 Some(colon) if colon < at => {
                     out.username = Some(url_decode_mem(&url[cp..colon]));
-                    password = Some(url_decode_mem(&url[colon + 1..at]));
+                    out.password = Some(url_decode_mem(&url[colon + 1..at]));
                 }
                 _ => out.username = Some(url_decode_mem(&url[cp..at])),
             }
@@ -718,7 +723,7 @@ pub(crate) fn partial_credential(url: &BStr) -> Option<PartialCredential> {
     // git's `check_url_component`.
     let components = [
         &out.username,
-        &password,
+        &out.password,
         &out.protocol,
         &out.host,
         &out.path,
@@ -1455,86 +1460,96 @@ mod tests {
             host: host.map(Into::into),
             path: path.map(Into::into),
             username: username.map(Into::into),
+            password: None,
         }
+    }
+
+    /// `found` may have a password, which is not compared.
+    #[track_caller]
+    fn same(found: Option<PartialCredential>, expected: Option<PartialCredential>) {
+        let fields = |found: Option<PartialCredential>| {
+            found.map(|found| (found.protocol, found.host, found.path, found.username))
+        };
+        assert_eq!(fields(found), fields(expected));
     }
 
     #[test]
     fn partial_credential_fields() {
-        assert_eq!(
+        same(
             partial("h.example:8080"),
-            Some(cred(None, Some("h.example:8080"), None, None))
+            Some(cred(None, Some("h.example:8080"), None, None)),
         );
-        assert_eq!(
+        same(
             partial("alice@h.example"),
-            Some(cred(None, Some("h.example"), None, Some("alice")))
+            Some(cred(None, Some("h.example"), None, Some("alice"))),
         );
-        assert_eq!(
+        same(
             partial("https://h.example/grp/r.git/"),
             Some(cred(
                 Some("https"),
                 Some("h.example"),
                 Some("grp/r.git"),
-                None
-            ))
+                None,
+            )),
         );
-        assert_eq!(
+        same(
             partial("https://"),
-            Some(cred(Some("https"), None, None, None))
+            Some(cred(Some("https"), None, None, None)),
         );
-        assert_eq!(partial("/git"), Some(cred(None, None, Some("git"), None)));
-        assert_eq!(partial(""), Some(PartialCredential::default()));
-        assert_eq!(
+        same(partial("/git"), Some(cred(None, None, Some("git"), None)));
+        same(partial(""), Some(PartialCredential::default()));
+        same(
             partial("cert:///p/c.pem"),
-            Some(cred(Some("cert"), None, Some("p/c.pem"), None))
+            Some(cred(Some("cert"), None, Some("p/c.pem"), None)),
         );
-        assert_eq!(
+        same(
             partial("https://a%40b:pw@h.example//x//"),
             Some(cred(
                 Some("https"),
                 Some("h.example"),
                 Some("x"),
-                Some("a@b")
-            ))
+                Some("a@b"),
+            )),
         );
-        assert_eq!(
+        same(
             partial("@h.example"),
-            Some(cred(None, Some("h.example"), None, Some("")))
+            Some(cred(None, Some("h.example"), None, Some(""))),
         );
-        assert_eq!(
+        same(
             partial("://h.example"),
-            Some(cred(None, Some("h.example"), None, None))
+            Some(cred(None, Some("h.example"), None, None)),
         );
     }
 
     #[test]
     fn partial_credential_decoding_as_git() {
         // Before the first `:`, `url_decode_mem` copies without decoding.
-        assert_eq!(
+        same(
             partial("h%41:1%32"),
-            Some(cred(None, Some("h%41:12"), None, None))
+            Some(cred(None, Some("h%41:12"), None, None)),
         );
-        assert_eq!(partial("h%41"), Some(cred(None, Some("hA"), None, None)));
+        same(partial("h%41"), Some(cred(None, Some("hA"), None, None)));
         // `%00` and invalid escapes stay as they are.
-        assert_eq!(
+        same(
             partial("/a%00%zz%4"),
-            Some(cred(None, None, Some("a%00%zz%4"), None))
+            Some(cred(None, None, Some("a%00%zz%4"), None)),
         );
         // The `@` and `:` are found anywhere after the protocol; an `@` after the host ends
         // nothing.
-        assert_eq!(
+        same(
             partial("h.example/a@b"),
-            Some(cred(None, Some("h.example"), Some("a@b"), None))
+            Some(cred(None, Some("h.example"), Some("a@b"), None)),
         );
-        assert_eq!(
+        same(
             partial("a@h.example:1"),
-            Some(cred(None, Some("h.example:1"), None, Some("a")))
+            Some(cred(None, Some("h.example:1"), None, Some("a"))),
         );
     }
 
     #[test]
     fn partial_credential_rejects_newlines() {
-        assert_eq!(partial("h.example/a%0ab"), None);
-        assert_eq!(partial("alice:p%0a@h.example"), None);
-        assert_eq!(partial("a%0a@h.example"), None);
+        same(partial("h.example/a%0ab"), None);
+        same(partial("alice:p%0a@h.example"), None);
+        same(partial("a%0a@h.example"), None);
     }
 }

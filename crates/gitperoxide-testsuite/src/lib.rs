@@ -13,6 +13,7 @@ pub mod fetch;
 pub mod git;
 pub mod local_changes;
 mod objects;
+pub mod proxy;
 pub mod pull;
 pub mod server;
 pub mod snapshot;

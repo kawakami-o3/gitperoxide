@@ -114,9 +114,9 @@
 //!   `http.sslCertType` or `http.sslKeyType` other than `PEM`, and paths below `%(prefix)/`,
 //! - with `native-tls`, keys that are not in PKCS #8 (`BEGIN PRIVATE KEY`), and `tlsv1.3` on macOS.
 //!   There, it reads RSA keys only, and others are an [`Error::Configure`],
-//! - settings of TLS together with a proxy over https that a variable such as `https_proxy` names,
-//!   as the client would use them for the proxy too, where git has others. `no_proxy` is not
-//!   looked at,
+//! - settings of TLS where a proxy over https is used for the remote, and `http.proxySSLCert` and
+//!   `http.proxySSLCAInfo` with such a proxy for any, as the client has one set of settings for
+//!   the remote and the proxy, where git has two,
 //! - `http.curloptResolve`. An empty `http.<url>.curloptResolve` for the URL takes it back, and
 //!   the client can be given the address in [`Prepare::with_http_client()`].
 //!
@@ -137,8 +137,7 @@
 //!   [`Error::Configure`],
 //! - `http.lowSpeedLimit` and `http.lowSpeedTime`, `http.userAgent`, `http.cookieFile`,
 //!   `http.saveCookies`, `http.emptyAuth`, `http.delegation`, `http.proactiveAuth`, `~/.netrc`, and
-//!   settings of sizes, retries and connections,
-//! - `http.proxy` and the other settings of proxies.
+//!   settings of sizes, retries and connections.
 //!
 //! The variables without an equal in gix, `GIT_SSL_CERT`, `GIT_SSL_KEY`, `GIT_SSL_CAPATH`,
 //! `GIT_SSL_CERT_TYPE`, `GIT_SSL_KEY_TYPE` and `GIT_SSL_CERT_PASSWORD_PROTECTED`, are read from the
@@ -151,6 +150,43 @@
 //!
 //! On Linux, the certificates of the system are those that the variables `SSL_CERT_FILE` and
 //! `SSL_CERT_DIR` name, if they are set.
+//!
+//! ## Proxies
+//!
+//! The proxy is the first of these that is set. An empty value is for no proxy, whatever comes
+//! after it:
+//!
+//! 1. `remote.<name>.proxy`. For a push to a URL, `<name>` is the URL as it is given,
+//! 2. `http.proxy`, or `http.<url>.proxy` for the URL,
+//! 3. the variable `https_proxy` or `HTTPS_PROXY` for an `https://` URL, and `http_proxy` for an
+//!    `http://` one (`HTTP_PROXY` is not read),
+//! 4. the variable `all_proxy` or `ALL_PROXY`.
+//!
+//! It is also used for where a redirect leads. Without any, a redirect from http to https uses
+//! `https_proxy`. A proxy of the system, as set in macOS or Windows, is not used, as with git.
+//!
+//! The value is `[<scheme>://][<user>[:<password>]@]<host>[:<port>]`, with the schemes `http` (the
+//! default), `https`, `socks4` or `socks`, `socks4a`, `socks5` and `socks5h`. The port is 1080, or
+//! 443 for `https`, if there is none. Another value is an [`Error::Configure`]. Without a feature
+//! that enables TLS, connections through a proxy other than an `http` one fail.
+//!
+//! No proxy is used for the hosts of `no_proxy` or `NO_PROXY`, separated by commas: names, which
+//! include those below them, addresses, networks (`10.0.0.0/8`), or `*` alone for all.
+//!
+//! The user name and password are sent to an HTTP proxy **with the method basic from the first
+//! request on**. git waits until the proxy asks, and then chooses the strongest method, unless
+//! `http.proxyAuthMethod` (`remote.<name>.proxyAuthMethod`, `GIT_HTTP_PROXY_AUTHMETHOD`) is
+//! `basic`. With `digest`, `negotiate` or `ntlm` there, a proxy with a user name is an
+//! [`Error::Unsupported`]. So are a user name for SOCKS 4 and the path of a Unix socket.
+//!
+//! For a user name without a password, [`Prepare::with_credential_helpers()`] has the credential
+//! helpers asked, as git does. The callback of [`Prepare::with_credentials()`] is not called for a
+//! proxy, and the operation fails with [`Error::Authentication`].
+//!
+//! To choose the proxy in the application, override the setting that counts when the repository is
+//! opened, with `remote.<name>.proxy=<value>` in `gix::open::Options::config_overrides()`. An
+//! empty `gitoxide.http.noProxy` there takes the place of `no_proxy`. Or leave it to the client
+//! with [`Prepare::skip_proxy_settings()`].
 //!
 //! # Submodules
 //!
@@ -456,6 +492,7 @@ pub struct Prepare<'repo> {
     push_options: Vec<BString>,
     skip_hooks: bool,
     skip_tls_settings: bool,
+    skip_proxy_settings: bool,
 }
 
 impl<'repo> Prepare<'repo> {
@@ -471,6 +508,7 @@ impl<'repo> Prepare<'repo> {
             push_options: Vec::new(),
             skip_hooks: false,
             skip_tls_settings: false,
+            skip_proxy_settings: false,
         }
     }
 
@@ -548,6 +586,11 @@ impl<'repo> Prepare<'repo> {
     /// `http.sslVerify=false`, **the proxy is not verified either**, and is sent its credentials.
     /// Use [`Prepare::skip_tls_settings()`] with such a proxy.
     ///
+    /// # Proxies
+    ///
+    /// The client already has the proxy of [git's settings](crate::push#proxies). To set one here,
+    /// use [`Prepare::skip_proxy_settings()`]: without it, that of the settings comes first.
+    ///
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
     /// runs. Use git's `http.followRedirects` setting instead (also per URL, as
     /// `http.<url>.followRedirects`): by default only the first request
@@ -574,6 +617,20 @@ impl<'repo> Prepare<'repo> {
     /// `GIT_SSL_NO_VERIFY` turns verification off.
     pub fn skip_tls_settings(mut self, skip: bool) -> Self {
         self.skip_tls_settings = skip;
+        self
+    }
+
+    /// Neither follow nor refuse git's settings of proxies. Off by default.
+    ///
+    /// The HTTP client then chooses the proxy by itself: what [`Prepare::with_http_client()`]
+    /// sets, or what reqwest finds in variables like `https_proxy` and, with its feature
+    /// `system-proxy`, in the settings of the system.
+    ///
+    /// Settings of TLS that are followed are then refused if any of these variables names a proxy
+    /// over https, also if `no_proxy` has the host of the remote, as the client would use them for
+    /// the proxy too.
+    pub fn skip_proxy_settings(mut self, skip: bool) -> Self {
+        self.skip_proxy_settings = skip;
         self
     }
 
@@ -656,6 +713,7 @@ impl<'repo> Prepare<'repo> {
             push_options,
             skip_hooks,
             skip_tls_settings,
+            skip_proxy_settings,
         } = self;
         let interrupted = || should_interrupt.load(Ordering::Relaxed);
         let updates = validate(repo, updates, &push_options).map_err(Failure::before_connecting)?;
@@ -666,8 +724,15 @@ impl<'repo> Prepare<'repo> {
             signing,
             configured_options,
             submodules,
-        } = plan(repo, &to, &updates, skip_hooks, skip_tls_settings)
-            .map_err(Failure::before_connecting)?;
+        } = plan(
+            repo,
+            &to,
+            &updates,
+            skip_hooks,
+            skip_tls_settings,
+            skip_proxy_settings,
+        )
+        .map_err(Failure::before_connecting)?;
         let push_options = if push_options.is_empty() {
             check_push_options(&configured_options)
                 .map_err(|reason| Failure::before_connecting(Error::Configure(reason.into())))?;
@@ -753,6 +818,7 @@ fn plan<'repo>(
     updates: &[Update],
     skip_hooks: bool,
     skip_tls_settings: bool,
+    skip_proxy_settings: bool,
 ) -> Result<Plan<'repo>, Error> {
     let snapshot = repo.config_snapshot();
     let config = snapshot.plumbing();
@@ -770,6 +836,11 @@ fn plan<'repo>(
         ));
     }
 
+    // git also takes a URL for the name of a remote, as it is given.
+    let remote = remotes.find(match to {
+        To::Remote(name) => name.as_bstr(),
+        To::Url(url) => url.as_bstr(),
+    });
     let (urls, fetch_urls, tracking) = match to {
         To::Remote(name) => {
             let name = name.as_bstr();
@@ -813,6 +884,8 @@ fn plan<'repo>(
     let context = Context {
         base: repo.workdir(),
         skip_tls: skip_tls_settings,
+        skip_proxy: skip_proxy_settings,
+        remote,
     };
     let targets = urls
         .into_iter()

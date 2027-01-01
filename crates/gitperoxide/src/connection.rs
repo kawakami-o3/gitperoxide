@@ -10,7 +10,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::protocol::transport::client::blocking_io::{Transport, http};
 use gix::protocol::transport::{Protocol, Service};
 
-use crate::http_settings::{self, Collected, Context, Failure, tls};
+use crate::http_settings::{self, Collected, Context, Failure, proxy, tls};
 use crate::{git_config, redact, remote_config, url_match};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -35,6 +35,15 @@ pub(crate) enum Error {
         local: gix::hash::Kind,
         remote: gix::hash::Kind,
     },
+}
+
+impl From<Failure> for Error {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Unsupported(what) => Error::Unsupported(what),
+            Failure::Configure(message) => Error::Configure(message.into()),
+        }
+    }
 }
 
 /// Convert an [`Error`] into the public error type `$to`, which has variants of the same names.
@@ -92,8 +101,10 @@ pub(crate) struct Target {
     /// `http.version=HTTP/1.1`.
     http1_only: bool,
     tls: Option<tls::Client>,
-    /// Why redirects are not followed, if it is for settings of TLS that do not apply to the URL,
-    /// but would to where it may lead.
+    /// `None` to leave proxies to the client.
+    proxies: Option<proxy::Settings>,
+    /// Why redirects are not followed, if it is for settings of TLS or proxies that can be
+    /// followed for the URL, or do not apply to it, but not for where it may lead.
     not_followed: Option<String>,
 }
 
@@ -166,6 +177,7 @@ pub(crate) fn target(
         mut options,
         http1_only,
         tls,
+        proxies,
     } = http_options(config, written.as_bstr(), context)?;
     // gix 0.91 sends the `Authorization` header to wherever an earlier POST was redirected, also to
     // another host. A fetch sends several POSTs, so only its first request may be redirected.
@@ -180,48 +192,82 @@ pub(crate) fn target(
             options.follow_redirects = http::options::FollowRedirects::None;
         }
     }
-    let mut not_followed = None;
-    let tls = match tls_client(config, tls, context) {
-        Ok(tls) => tls,
+    let var = |name: &str| std::env::var_os(name);
+    let (proxies, mut not_followed) = match context.skip_proxy {
+        true => (None, None),
+        false => {
+            let (proxies, reason) = proxies
+                .choose(config, &url, context.remote, &var)
+                .map_err(Error::from)?;
+            (Some(proxies), reason)
+        }
+    };
+    let tls = match tls_client(config, tls, context, proxies.as_ref(), url.host()) {
+        Ok((tls, reason)) => {
+            not_followed = not_followed.or(reason);
+            tls
+        }
         // git reads the files once it uses TLS, which it does not here unless it is redirected.
         // Where a redirect leads would be verified in another way than the settings say, so none is
         // followed.
         Err(failure) if url.scheme == Scheme::Http => {
-            options.follow_redirects = http::options::FollowRedirects::None;
-            not_followed = Some(failure.message().to_owned());
+            not_followed.get_or_insert(failure.message().to_owned());
             None
         }
-        Err(Failure::Unsupported(what)) => return Err(Error::Unsupported(what)),
-        Err(Failure::Configure(message)) => return Err(Error::Configure(message.into())),
+        Err(failure) => return Err(failure.into()),
     };
+    if not_followed.is_some() {
+        options.follow_redirects = http::options::FollowRedirects::None;
+    }
     Ok(Target {
         written,
         url,
         options,
         http1_only,
         tls,
+        proxies,
         not_followed,
     })
 }
 
 /// Read the settings of TLS and the files they name, and check that a client can be built with
-/// them.
+/// them. This is also why redirects are not followed, if there is a reason.
 fn tls_client(
     config: &gix::config::File,
     mut tls: Collected,
     context: &Context<'_>,
-) -> Result<Option<tls::Client>, Failure> {
+    proxies: Option<&proxy::Settings>,
+    host: Option<&str>,
+) -> Result<(Option<tls::Client>, Option<String>), Failure> {
     if context.skip_tls {
-        return Ok(None);
+        return Ok((None, None));
     }
     let var = |name: &str| std::env::var_os(name);
     tls.overlay(config, &var).map_err(Failure::Configure)?;
     let material = tls.material(context.base, cfg!(windows))?;
     if material.is_empty() {
-        return Ok(None);
+        return Ok((None, None));
     }
-    http_settings::check_proxies(&material, &var)?;
-    tls::Client::new(material).map(Some)
+    let mut not_followed = None;
+    match proxies {
+        None => http_settings::check_proxies(&material, &var)?,
+        // The client would use the settings for the proxy too, where git has others.
+        Some(proxies) => {
+            let reason = || {
+                format!(
+                    "{} with a proxy over https, as the HTTP client would use the settings for \
+                     the proxy too",
+                    material.settings.join(", ")
+                )
+            };
+            match proxies.over_tls(host) {
+                Some(proxy::Use::Remote) => return Err(Failure::Unsupported(reason())),
+                Some(proxy::Use::Redirects) => not_followed = Some(reason()),
+                None => {}
+            }
+        }
+    }
+    Ok((Some(tls::Client::new(material)?), not_followed))
 }
 
 /// What [`http_options()`] reads.
@@ -229,6 +275,7 @@ struct HttpOptions {
     options: http::Options,
     http1_only: bool,
     tls: Collected,
+    proxies: proxy::Collected,
 }
 
 /// The settings `http.*` for the URL `written`, chosen among the `[http]` and `[http "<url>"]`
@@ -254,6 +301,7 @@ fn http_options(
     let mut http1_only = false;
     let mut resolves = false;
     let mut tls = Collected::default();
+    let mut proxies = proxy::Collected::default();
     url_match::scan(
         config,
         "http",
@@ -294,6 +342,7 @@ fn http_options(
                         // An empty value takes back those before it.
                         "curloptresolve" => resolves = value.is_some_and(|value| !value.is_empty()),
                         "cookiefile" => http_settings::check_path(key, value, context.base)?,
+                        _ if key.starts_with("proxy") => proxies.set(key, value),
                         _ if !context.skip_tls => tls.set(key, value, context.base)?,
                         _ => {}
                     }
@@ -320,6 +369,7 @@ fn http_options(
         options,
         http1_only,
         tls,
+        proxies,
     })
 }
 
@@ -409,6 +459,7 @@ pub(crate) fn connect(
         options,
         http1_only,
         tls,
+        mut proxies,
         mut not_followed,
     }: Target,
     repo: &gix::Repository,
@@ -421,6 +472,12 @@ pub(crate) fn connect(
     let config = snapshot.plumbing();
     let mut helpers: Option<gix::credentials::helper::Cascade> = None;
     let mut config_error: Option<String> = None;
+    // git asks for the password of a proxy before it connects.
+    let mut proxy_login = match proxies.as_mut().and_then(proxy::Settings::without_password) {
+        Some(server) => Some(ProxyLogin::get(config, server, credentials)?),
+        None => None,
+    };
+    let has_proxy = (proxies.as_ref()).is_some_and(proxy::Settings::has_proxy);
     let mut transport = gix::protocol::transport::client::blocking_io::connect::connect(
         url.clone(),
         gix::protocol::transport::client::blocking_io::connect::Options {
@@ -439,8 +496,12 @@ pub(crate) fn connect(
             true => builder.http1_only(),
             false => builder,
         };
-        match &tls {
+        let builder = match &tls {
             Some(tls) => tls.apply(builder),
+            None => builder,
+        };
+        match &proxies {
+            Some(proxies) => proxies.apply(builder),
             None => builder,
         }
     };
@@ -499,6 +560,15 @@ pub(crate) fn connect(
             Error::Unsupported(REDIRECT_USERINFO.into())
         } else if auth_failed || err.is_unauthenticated() {
             Error::Authentication(redact::error(err))
+        } else if has_proxy && let Some(refusal) = refusal_by_proxy(&err) {
+            // Like git, keep the password otherwise. It may be right: reqwest does not send it
+            // again after a redirect to another host over http.
+            if refusal == Refusal::Tunnel
+                && let Some(login) = proxy_login.take()
+            {
+                login.erase();
+            }
+            Error::Authentication(Box::new(RefusedByProxy(redact::error(err))))
         } else {
             let err = redact::error(err);
             Error::Handshake(match not_followed.take() {
@@ -510,6 +580,9 @@ pub(crate) fn connect(
             })
         }
     })?;
+    if let Some(login) = proxy_login {
+        login.store();
+    }
     // After a redirect, gix sends later requests to the new location. reqwest would turn a
     // user name or password in it into Basic credentials on the following POST.
     if gix::url::parse(transport.to_url().as_ref())
@@ -534,7 +607,7 @@ impl std::fmt::Display for NotFollowed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "could not connect, where a redirect to https would not be followed because of {}",
+            "could not connect, where a redirect would not be followed because of {}",
             self.reason
         )
     }
@@ -543,6 +616,104 @@ impl std::fmt::Display for NotFollowed {
 impl std::error::Error for NotFollowed {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&*self.source)
+    }
+}
+
+/// The user name and password of a proxy, which helpers gave.
+struct ProxyLogin {
+    helpers: gix::credentials::helper::Cascade,
+    next: gix::credentials::helper::NextAction,
+}
+
+impl ProxyLogin {
+    /// Ask the helpers for the password of `server`, and give it to `server`.
+    ///
+    /// The callback of the caller is not asked: one that does not look at the URL would give what
+    /// is for the remote to the proxy.
+    fn get(
+        config: &gix::config::File,
+        server: &mut proxy::Server,
+        credentials: &Credentials,
+    ) -> Result<ProxyLogin, Error> {
+        const MISSING: &str = "the proxy is configured with a user name without a password";
+        if !matches!(credentials, Credentials::Helpers) {
+            return Err(Error::Authentication(
+                format!("{MISSING}, for which only credential helpers are asked").into(),
+            ));
+        }
+        let request = credential_request_for(config, server.credential_url().as_bstr())
+            .map_err(|err| Error::Configure(err.into()))?;
+        let context = gix::credentials::protocol::Context::default();
+        let (mut helpers, context) = request
+            .helpers(context)
+            .map_err(|err| Error::Configure(redact::error(err)))?;
+        let outcome = helpers
+            .invoke(gix::credentials::helper::Action::Get(context), no_prompt())
+            .map_err(|err| Error::Authentication(redact::error(err)))?;
+        match outcome {
+            Some(gix::credentials::protocol::Outcome {
+                credentials:
+                    gix::sec::identity::Credentials::UsernamePassword {
+                        username, password, ..
+                    },
+                next,
+            }) => {
+                server.set_login(username, password);
+                Ok(ProxyLogin { helpers, next })
+            }
+            Some(_) => Err(Error::Authentication(
+                "a credential helper gave the proxy something else than a password".into(),
+            )),
+            None => Err(Error::Authentication(
+                format!("{MISSING}, and no credential helper gave one").into(),
+            )),
+        }
+    }
+
+    /// Like git, do not fail because storing or erasing failed.
+    fn store(mut self) {
+        self.helpers.invoke(self.next.store(), no_prompt()).ok();
+    }
+
+    fn erase(mut self) {
+        self.helpers.invoke(self.next.erase(), no_prompt()).ok();
+    }
+}
+
+/// How a proxy answered with 407.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// When asked for a tunnel, which reqwest says only in its message.
+    Tunnel,
+    /// When asked for a URL.
+    Request,
+}
+
+fn refusal_by_proxy(err: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
+    std::iter::successors(Some(err), |err| err.source()).find_map(|err| {
+        let message = err.to_string();
+        if message.contains("proxy authorization required") {
+            Some(Refusal::Tunnel)
+        } else if message.contains("HTTP status 407") {
+            Some(Refusal::Request)
+        } else {
+            None
+        }
+    })
+}
+
+#[derive(Debug)]
+struct RefusedByProxy(BoxError);
+
+impl std::fmt::Display for RefusedByProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the proxy asks for a user name and password other than those it got, if any")
+    }
+}
+
+impl std::error::Error for RefusedByProxy {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
     }
 }
 
@@ -669,8 +840,15 @@ fn credential_request(
         .clone()
         .or_else(|| context.to_url())
         .ok_or_else(|| "a credential request without a URL".to_owned())?;
-    // git takes the credential from the URL it connects to (`credential_from_url`).
-    let fields = url_match::partial_credential(request_url(written, context_url.as_bstr()))
+    credential_request_for(config, request_url(written, context_url.as_bstr()))
+}
+
+/// [`credential_request()`] for what git takes the credential from (`credential_from_url`).
+fn credential_request_for(
+    config: &gix::config::File,
+    url: &BStr,
+) -> Result<CredentialRequest, String> {
+    let fields = url_match::partial_credential(url)
         .ok_or_else(|| "a credential URL with a newline".to_owned())?;
     let (Some(protocol), Some(host)) = (fields.protocol, fields.host) else {
         return Err("a credential URL without a protocol or host".to_owned());
@@ -682,7 +860,7 @@ fn credential_request(
     let protocol = text(protocol, "protocol")?;
     let host = text(host, "host")?;
     let path = fields.path;
-    // A user name in the URL other than an empty one is refused before connecting.
+    // That of a remote is empty, as another one is refused before connecting.
     let url_username = fields
         .username
         .map(|name| text(name, "user name"))
@@ -706,6 +884,7 @@ fn credential_request(
     }
     let normalized = url_match::normalize(formatted.as_bstr(), false);
 
+    let has_username = url_username.as_ref().is_some_and(|name| !name.is_empty());
     let state = std::cell::RefCell::new(CredentialRequest {
         protocol,
         host,
@@ -751,6 +930,7 @@ fn credential_request(
             match key {
                 "helper" if value.is_empty() => state.helpers.clear(),
                 "helper" => state.helpers.push(value.to_owned()),
+                "username" if has_username => {}
                 "username" => {
                     state.username = Some(
                         value
@@ -774,6 +954,45 @@ fn credential_request(
         request.path = None;
     }
     Ok(request)
+}
+
+impl CredentialRequest {
+    /// The helpers to ask, and `context` with what to ask them for.
+    fn helpers(
+        self,
+        mut context: gix::credentials::protocol::Context,
+    ) -> gix::Result<(
+        gix::credentials::helper::Cascade,
+        gix::credentials::protocol::Context,
+    )> {
+        // The fields are set and the URL is left out, so that the user name reaches the helpers
+        // also when it is empty, which a URL cannot carry.
+        context.url = None;
+        context.protocol = Some(self.protocol);
+        context.host = Some(self.host);
+        context.path = self.path;
+        if self.username.is_some() {
+            context.username = self.username;
+        }
+        let mut context_options = context.options;
+        if let Some(protect) = self.protect_protocol {
+            context_options.protect_protocol = protect;
+            context.options.protect_protocol = protect;
+        }
+        let programs = self
+            .helpers
+            .into_iter()
+            .map(gix::credentials::Program::from_custom_definition)
+            .collect::<Result<Vec<_>, _>>()?;
+        let cascade = gix::credentials::helper::Cascade {
+            programs,
+            stderr: true,
+            use_http_path: self.use_http_path,
+            context_options,
+            query_user_only: false,
+        };
+        Ok((cascade, context))
+    }
 }
 
 /// The URL git takes the credential from: `written` as it is written while the request goes there,
@@ -801,7 +1020,7 @@ impl Credentials {
         request: CredentialRequest,
         helpers: &mut Option<gix::credentials::helper::Cascade>,
     ) -> gix::Result<Option<gix::credentials::protocol::Outcome>> {
-        use gix::credentials::helper::{Action, Cascade};
+        use gix::credentials::helper::Action;
         match self {
             Credentials::None => Ok(None),
             Credentials::Callback(authenticate) => {
@@ -816,34 +1035,10 @@ impl Credentials {
                 authenticate(Action::Get(context))
             }
             Credentials::Helpers => {
-                // The fields are set and the URL is left out, so that the user name reaches the
-                // helpers also when it is empty, which a URL cannot carry.
-                let mut context = context.clone();
-                context.url = None;
-                context.protocol = Some(request.protocol);
-                context.host = Some(request.host);
-                context.path = request.path;
-                if request.username.is_some() {
-                    context.username = request.username;
-                }
-                let mut context_options = context.options;
-                if let Some(protect) = request.protect_protocol {
-                    context_options.protect_protocol = protect;
-                    context.options.protect_protocol = protect;
-                }
-                let programs = request
-                    .helpers
-                    .into_iter()
-                    .map(gix::credentials::Program::from_custom_definition)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let cascade = helpers.insert(Cascade {
-                    programs,
-                    stderr: true,
-                    use_http_path: request.use_http_path,
-                    context_options,
-                    query_user_only: false,
-                });
-                cascade.invoke(Action::Get(context), no_prompt())
+                let (cascade, context) = request.helpers(context.clone())?;
+                helpers
+                    .insert(cascade)
+                    .invoke(Action::Get(context), no_prompt())
             }
         }
     }
@@ -928,6 +1123,8 @@ mod tests {
     const CONTEXT: Context<'_> = Context {
         base: None,
         skip_tls: false,
+        skip_proxy: false,
+        remote: None,
     };
 
     #[test]
@@ -1059,6 +1256,17 @@ mod tests {
                 "[credential]\nusername = alice\nhelper = a\nhelper =\nhelper = b",
                 "https://h.example/r.git",
                 Ok(r#"https h.example None Some("alice") ["b"] false"#),
+            ),
+            // The user name of the URL counts more, unless it is empty.
+            (
+                "[credential]\nusername = alice",
+                "https://bob@h.example/r.git",
+                Ok(r#"https h.example None Some("bob") [] false"#),
+            ),
+            (
+                "[credential]\nusername = alice",
+                "https://@h.example/r.git",
+                Ok(r#"https h.example None Some("alice") [] false"#),
             ),
             (
                 "[credential]\nuseHttpPath = maybe",

@@ -266,18 +266,30 @@ The reqwest backend of gix 0.91 does not read git's `http.sslCAInfo`, `http.sslV
 - **Category:** Worked around
 - **Scenarios:** `tests/tls_settings.rs`
 
-### `http.proxy`
+### Proxies
 
-The reqwest backend of gix 0.91 ignores `http.proxy` (#3015). gitperoxide does not read
-`http.proxy`, `http.<url>.proxy` or `remote.<name>.proxy` either, and does not check their values.
+The reqwest backend of gix 0.91 ignores `http.proxy` (#3015).
 
 - **Affects:** Pushes, fetches and clones that need a proxy configured in git.
-- **Handling:** Set the proxy through `Prepare::with_http_client()`. The settings of TLS that are
-  followed then apply to a proxy over https too, also `http.sslVerify=false`; skip them with
-  `Prepare::skip_tls_settings()`. With such a proxy from a variable like `https_proxy`, which
-  reqwest reads, they are refused.
-- **Category:** Deferred
-- **Scenarios:** none
+- **Handling:** gitperoxide chooses the proxy as git does, from `remote.<name>.proxy`, `http.proxy`
+  and the variables, and configures reqwest with it. The documentation of the `push` module has
+  the rules and what is refused. These differences from git remain:
+  - A user name and password are sent with the method basic from the first request on. git sends
+    them once the proxy asks, with the strongest method it offers. So a proxy that does not ask, or
+    that has a stronger method, gets a password that git would not send, unless
+    `http.proxyAuthMethod` is `basic`.
+  - After a redirect from http to another host over http, reqwest does not send the user name and
+    password to the proxy again, which then refuses the request. Use the URL to which the remote
+    redirects.
+  - git stores a password that is in the URL of a proxy with the credential helpers. gitperoxide
+    stores only what they gave.
+  - In `no_proxy`, IPv6 addresses in brackets or not in their short form and networks of them count
+    too. Some versions of curl do not find these.
+  - An empty host (`http://`) is an error. git connects without a proxy.
+  - With `socks4`, a remote for which an IPv6 address is found first cannot be reached. Use
+    `socks4a`.
+- **Category:** Worked around
+- **Scenarios:** `tests/proxy_settings.rs`
 
 ### Interrupts and servers that stop responding
 

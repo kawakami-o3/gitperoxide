@@ -203,6 +203,7 @@ pub fn prepare(url: &BStr, directory: impl Into<PathBuf>) -> Prepare {
         options: gix::open::Options::default(),
         skip_hooks: false,
         skip_tls_settings: false,
+        skip_proxy_settings: false,
         run_filters: false,
     }
 }
@@ -216,6 +217,7 @@ pub struct Prepare {
     options: gix::open::Options,
     skip_hooks: bool,
     skip_tls_settings: bool,
+    skip_proxy_settings: bool,
     run_filters: bool,
 }
 
@@ -253,6 +255,13 @@ impl Prepare {
     /// [`fetch::Prepare::skip_tls_settings()`](crate::fetch::Prepare::skip_tls_settings) does.
     pub fn skip_tls_settings(mut self, skip: bool) -> Self {
         self.skip_tls_settings = skip;
+        self
+    }
+
+    /// Neither follow nor refuse git's settings of proxies, as
+    /// [`fetch::Prepare::skip_proxy_settings()`](crate::fetch::Prepare::skip_proxy_settings) does.
+    pub fn skip_proxy_settings(mut self, skip: bool) -> Self {
+        self.skip_proxy_settings = skip;
         self
     }
 
@@ -320,6 +329,7 @@ impl Prepare {
             options,
             skip_hooks,
             skip_tls_settings,
+            skip_proxy_settings,
             run_filters,
         } = self;
         let url = url.as_bstr();
@@ -343,6 +353,7 @@ impl Prepare {
         let rebase = create::sets_up_rebase(repo.config_snapshot().plumbing())?;
         let default_branch = head::default_branch(repo.config_snapshot().plumbing());
         let Plan {
+            remote,
             url: fetch_url,
             settings,
             ..
@@ -351,6 +362,8 @@ impl Prepare {
         let context = Context {
             base: None,
             skip_tls: skip_tls_settings,
+            skip_proxy: skip_proxy_settings,
+            remote: Some(&remote),
         };
         let target = fetch::target(&repo, fetch_url, &context)?;
         check_interrupt(should_interrupt)?;
