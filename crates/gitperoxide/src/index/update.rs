@@ -2,7 +2,7 @@
 
 mod deletion;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,7 +15,7 @@ use gix::worktree::stack::state::attributes::Source;
 use self::deletion::{Deletion, is_exact};
 use super::entries::{Entries, Item, check_marks};
 use super::names::{self, Folded, Rules, parents};
-use super::pattern::Patterns;
+use super::pattern::{Patterns, Selection};
 use super::walk::{self, Walk, Walked};
 use super::worktree::{Found, Kind, Worktree, at};
 use super::{Error, Operation, Outcome, PathError, Prepare};
@@ -23,7 +23,7 @@ use crate::checkout::convert::{self, Converter, Refusal};
 use crate::checkout::engine::{self, is_absent, is_reparse_point, worktree_path};
 use crate::checkout::filter::{self, Driver};
 use crate::checkout::global_attributes;
-use crate::checkout::{head_tree, lock_index, read_index};
+use crate::checkout::{self, head_tree, index_of_tree, lock_index, peel_to_tree, read_index};
 use crate::gitmodules::Gitmodules;
 use crate::submodule;
 
@@ -73,15 +73,7 @@ pub(super) fn run(
         ));
     }
 
-    let mut lock = lock_index(repo)?;
-    let locked = lock
-        .with_mut(|file| file.metadata()?.modified())
-        .map_err(Error::boxed(Error::Lock))?;
-    let previous = match std::fs::metadata(repo.index_path()) {
-        Ok(metadata) => Some(metadata.modified().map_err(Error::boxed(Error::Index))?),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(Error::Index(err.into())),
-    };
+    let lock = Lock::new(repo, lock_index(repo)?)?;
     let index = read_index(repo)?;
     if index.is_sparse() {
         return Err(Error::Unsupported("a sparse index".into()));
@@ -89,45 +81,21 @@ pub(super) fn run(
 
     let attributed = global_attributes::apply(repo)?;
     let quiet = convert::without_drivers(&attributed)?;
-    let fs = repo
-        .filesystem_options()
-        .map_err(Error::boxed(Error::Index))?;
-    let config = repo.config_snapshot();
-    let entries = Entries::new(&index);
-    let mut update = Update {
-        repo,
-        attributed: &attributed,
-        quiet: &quiet,
-        workdir,
-        worktree: Worktree::new(repo, workdir, fs.precompose_unicode),
-        index: &index,
-        attributes: attribute_entries(&entries, repo.object_hash()),
-        attributes_changed: false,
-        folded: Folded::new(&entries, fs.ignore_case, fs.precompose_unicode),
-        entries,
-        rules: Rules::new(repo),
-        executable_bit: fs.executable_bit,
-        symlinks: fs.symlink,
-        ignore_case: fs.ignore_case,
-        symlinks_setting: config.boolean("core.symlinks"),
-        stat_options: quiet.stat_options().map_err(Error::boxed(Error::Index))?,
-        drivers: convert::defined_drivers(&config),
-        read_drivers: HashMap::new(),
-        converter: None,
-        quiet_converter: None,
-        checked_dirs: HashSet::new(),
-        temporary: None,
-        runner: None,
-        head: None,
+    let options = Options {
         run_filters,
         discard_staged,
         discard_changes,
         add_ignored,
         add_repositories,
-        should_interrupt,
-        unfiltered: Vec::new(),
-        deletions: Vec::new(),
     };
+    let mut update = Update::new(
+        (repo, &attributed, &quiet),
+        workdir,
+        &index,
+        Entries::new(&index),
+        options,
+        should_interrupt,
+    )?;
 
     let mut progress = progress.add_child("update index".into());
     progress.init(None, gix::progress::count("files"));
@@ -145,7 +113,10 @@ pub(super) fn run(
                 finds_missing = true;
                 update.remove_file(path.as_bstr())?;
             }
-            Operation::Reset(target) => update.reset(target),
+            Operation::Reset(target) => update.reset(target, |_, _| true)?,
+            Operation::ResetPaths(tree_ish, patterns) => {
+                update.reset_paths(*tree_ish, patterns)?;
+            }
             Operation::AddAll(patterns) | Operation::UpdateTracked(patterns) => {
                 finds_missing = true;
                 let untracked = matches!(operation, Operation::AddAll(_));
@@ -163,7 +134,7 @@ pub(super) fn run(
     let unfiltered = std::mem::take(&mut update.unfiltered);
     let changed = update.entries != Entries::new(&index);
     if changed {
-        update.mark_unproven(seconds(locked))?;
+        update.mark_unproven(seconds(lock.locked))?;
         update.check_interrupt()?;
     }
     if finds_missing {
@@ -172,13 +143,111 @@ pub(super) fn run(
     update.check_deletions()?;
     if changed {
         let state = update.entries.select(repo.object_hash(), |_, _| true);
-        engine::write_index(repo, lock, state, Some(index_time(locked, previous)))?;
+        let time = lock.locked;
+        lock.write(repo, state, time)?;
     }
     Ok(Outcome {
         changed,
         unfiltered,
         not_removed: update.delete(),
     })
+}
+
+/// The lock of an index, and the times that tell which files changed since it was read.
+pub(crate) struct Lock {
+    file: gix::lock::File,
+    /// The modification time of the lock file.
+    locked: SystemTime,
+    /// The modification time of the index, if there is one.
+    previous: Option<SystemTime>,
+}
+
+impl Lock {
+    pub(crate) fn new(
+        repo: &gix::Repository,
+        mut file: gix::lock::File,
+    ) -> Result<Lock, checkout::Error> {
+        let locked = file
+            .with_mut(|file| file.metadata()?.modified())
+            .map_err(checkout::Error::boxed(checkout::Error::Lock))?;
+        let previous = match std::fs::metadata(repo.index_path()) {
+            Ok(metadata) => Some(
+                metadata
+                    .modified()
+                    .map_err(checkout::Error::boxed(checkout::Error::Index))?,
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(checkout::Error::Index(err.into())),
+        };
+        Ok(Lock {
+            file,
+            locked,
+            previous,
+        })
+    }
+
+    /// Write `state` as the index, as of `time`.
+    fn write(
+        self,
+        repo: &gix::Repository,
+        state: gix::index::State,
+        time: SystemTime,
+    ) -> Result<(), checkout::Error> {
+        engine::write_index(
+            repo,
+            self.file,
+            state,
+            Some(index_time(time, self.previous)),
+        )
+    }
+
+    /// Write `state`, which is `index` after files of the worktree were written, unless they are
+    /// the same. As git does, find racy entries whose file has other content, and make them show
+    /// it, as their metadata no longer does once the index is newer.
+    pub(crate) fn replace(
+        mut self,
+        repo: &gix::Repository,
+        index: &gix::index::State,
+        state: &gix::index::State,
+    ) -> Result<(), checkout::Error> {
+        let entries = Entries::new(state);
+        if entries == Entries::new(index) {
+            return Ok(());
+        }
+        let workdir = repo.workdir().ok_or(checkout::Error::NoWorktree)?;
+        // Whatever changes from here on counts as changed after the index was written. What was
+        // written before does not, so that it need not be compared again and again.
+        let time = self
+            .file
+            .with_mut(|file| {
+                use std::io::{Seek, Write};
+                file.write_all(b"\0")?;
+                file.set_len(0)?;
+                file.rewind()?;
+                file.metadata()?.modified()
+            })
+            .map_err(checkout::Error::boxed(checkout::Error::Index))?;
+        let failed = |err: checkout::Error| checkout::Error::Index(err.into());
+        let attributed = global_attributes::apply(repo).map_err(failed)?;
+        let quiet = convert::without_drivers(&attributed).map_err(failed)?;
+        // Files have changed, so there is no way back.
+        let never = AtomicBool::new(false);
+        let state = Update::new(
+            (repo, &attributed, &quiet),
+            workdir,
+            index,
+            entries,
+            Options::default(),
+            &never,
+        )
+        .and_then(|mut update| {
+            update.trusts_blobs = false;
+            update.mark_unproven(seconds(self.locked))?;
+            Ok(update.entries.select(repo.object_hash(), |_, _| true))
+        })
+        .map_err(checkout::Error::boxed(checkout::Error::Index))?;
+        self.write(repo, state, time)
+    }
 }
 
 /// The modification time for the index: that of its lock, so that whatever changed since counts
@@ -250,6 +319,9 @@ struct Update<'a> {
     attributes: gix::index::State,
     /// Whether `entries` got other attribute files since.
     attributes_changed: bool,
+    /// Whether a file that has the bytes of its blob counts as unchanged whatever its attributes
+    /// are. git converts it, and may find it changed.
+    trusts_blobs: bool,
     folded: Option<Folded>,
     rules: Rules,
     /// `core.fileMode`
@@ -280,7 +352,79 @@ struct Update<'a> {
     deletions: Vec<Deletion>,
 }
 
+/// What the caller allows an update.
+#[derive(Clone, Copy, Default)]
+struct Options {
+    run_filters: bool,
+    discard_staged: bool,
+    discard_changes: bool,
+    add_ignored: bool,
+    add_repositories: bool,
+}
+
 impl<'a> Update<'a> {
+    /// `entries` are what the index is to have in place of `index`. The repositories are `repo`,
+    /// `attributed` and `quiet`.
+    fn new(
+        (repo, attributed, quiet): (
+            &'a gix::Repository,
+            &'a gix::Repository,
+            &'a gix::Repository,
+        ),
+        workdir: &'a Path,
+        index: &'a gix::index::State,
+        entries: Entries,
+        options: Options,
+        should_interrupt: &'a AtomicBool,
+    ) -> Result<Self, Error> {
+        let Options {
+            run_filters,
+            discard_staged,
+            discard_changes,
+            add_ignored,
+            add_repositories,
+        } = options;
+        let fs = repo
+            .filesystem_options()
+            .map_err(Error::boxed(Error::Index))?;
+        let config = repo.config_snapshot();
+        Ok(Update {
+            repo,
+            attributed,
+            quiet,
+            workdir,
+            worktree: Worktree::new(repo, workdir, fs.precompose_unicode),
+            index,
+            attributes: attribute_entries(&entries, repo.object_hash()),
+            attributes_changed: false,
+            trusts_blobs: true,
+            folded: Folded::new(&entries, fs.ignore_case, fs.precompose_unicode),
+            entries,
+            rules: Rules::new(repo),
+            executable_bit: fs.executable_bit,
+            symlinks: fs.symlink,
+            ignore_case: fs.ignore_case,
+            symlinks_setting: config.boolean("core.symlinks"),
+            stat_options: quiet.stat_options().map_err(Error::boxed(Error::Index))?,
+            drivers: convert::defined_drivers(&config),
+            read_drivers: HashMap::new(),
+            converter: None,
+            quiet_converter: None,
+            checked_dirs: HashSet::new(),
+            temporary: None,
+            runner: None,
+            head: None,
+            run_filters,
+            discard_staged,
+            discard_changes,
+            add_ignored,
+            add_repositories,
+            should_interrupt,
+            unfiltered: Vec::new(),
+            deletions: Vec::new(),
+        })
+    }
+
     fn check_interrupt(&self) -> Result<(), Error> {
         if self.should_interrupt.load(Ordering::Relaxed) {
             return Err(Error::Interrupted);
@@ -288,27 +432,95 @@ impl<'a> Update<'a> {
         Ok(())
     }
 
-    /// Make the entries those of `target`, the index of a tree. An entry that has the same blob and
-    /// mode stays with its metadata and marks, unless it is intent-to-add. Others get no metadata,
-    /// and keep the skip-worktree mark, as with git. No other operation follows this one, so the
-    /// folded names are left as they are.
-    fn reset(&mut self, target: &gix::index::State) {
-        let mut entries = Entries::new(target);
-        for (path, item) in entries.merged_mut() {
-            let Some(prior) = self.entries.get(path, 0) else {
-                continue;
-            };
-            let is_same = prior.id == item.id
-                && prior.mode == item.mode
-                && !prior.flags.contains(Flags::INTENT_TO_ADD);
-            if is_same {
-                *item = prior.clone();
-            } else if prior.flags.contains(Flags::SKIP_WORKTREE) {
-                item.flags = Flags::SKIP_WORKTREE | Flags::EXTENDED;
+    /// Make the entries that `given` select those of `tree_ish`, or of `HEAD`.
+    fn reset_paths(
+        &mut self,
+        tree_ish: Option<gix::ObjectId>,
+        given: &[BString],
+    ) -> Result<(), Error> {
+        let mut selection = Selection::new(given, self.ignore_case, self.worktree.precompose())?;
+        let tree = match tree_ish {
+            Some(id) => peel_to_tree(self.repo, id),
+            None => head_tree(self.repo),
+        };
+        let target = tree
+            .and_then(|tree| index_of_tree(self.repo, tree))
+            .map_err(|err| match err {
+                checkout::Error::NotATree(_) | checkout::Error::InvalidPath(_) => {
+                    Error::Objects(err.into())
+                }
+                err => err.into(),
+            })?;
+        self.reset(&target, |path, is_dir| selection.select(path, is_dir))?;
+        selection.check_matched()
+    }
+
+    /// Make the entries at the paths for which `select` holds those of `target`, the index of a
+    /// tree. An entry that has the same blob and mode stays with its metadata and marks, unless it
+    /// is intent-to-add. Others get no metadata, and keep the skip-worktree mark, as with git.
+    fn reset(
+        &mut self,
+        target: &gix::index::State,
+        mut select: impl FnMut(&BStr, bool) -> bool,
+    ) -> Result<(), Error> {
+        let target = Entries::new(target);
+        let mut paths: BTreeSet<BString> = self
+            .entries
+            .paths()
+            .chain(target.paths())
+            .map(ToOwned::to_owned)
+            .collect();
+        paths.retain(|path| {
+            let path = path.as_bstr();
+            select(
+                path,
+                self.entries.is_submodule(path) || target.is_submodule(path),
+            )
+        });
+
+        // All that is selected goes first, so that what is then in the way is not selected.
+        let mut added = Vec::new();
+        for path in paths {
+            let name = path.as_bstr();
+            let prior = self.entries.get(name, 0);
+            let mut item = target.get(name, 0).cloned();
+            if let (Some(prior), Some(item)) = (prior, &mut item) {
+                if prior.id == item.id
+                    && prior.mode == item.mode
+                    && !prior.flags.contains(Flags::INTENT_TO_ADD)
+                {
+                    continue;
+                }
+                if prior.flags.contains(Flags::SKIP_WORKTREE) {
+                    item.flags = Flags::SKIP_WORKTREE | Flags::EXTENDED;
+                }
+            }
+            self.note_attributes(name);
+            self.entries.remove(name);
+            if let Some(item) = item {
+                added.push((path, item));
             }
         }
-        self.entries = entries;
-        self.attributes_changed = true;
+        for (path, item) in added {
+            let replaced = self.entries.in_the_way(path.as_bstr(), false);
+            for (gone, stage) in &replaced {
+                let gone = gone.as_bstr();
+                let entry = self
+                    .entries
+                    .get(gone, *stage)
+                    .expect("found before")
+                    .clone();
+                check_marks(gone, &entry, true)?;
+                if !self.discard_staged
+                    && !entry.flags.contains(Flags::INTENT_TO_ADD)
+                    && !self.is_in_head(gone, &entry)?
+                {
+                    return Err(Error::StagedChanges(gone.to_owned()));
+                }
+            }
+            self.put(path.as_bstr(), item, &replaced);
+        }
+        Ok(())
     }
 
     fn add(&mut self, path: &BStr) -> Result<(), Error> {
@@ -1324,17 +1536,15 @@ impl<'a> Update<'a> {
             Kind::File => std::fs::read(&found.file).map_err(at(path))?,
             _ => return Ok(true),
         };
-        if self.blob_id(&data)? == item.id {
-            return Ok(true);
-        }
-        if found.kind == Kind::Symlink {
-            return Ok(false);
+        let has_bytes = self.blob_id(&data)? == item.id;
+        if found.kind == Kind::Symlink || (has_bytes && self.trusts_blobs) {
+            return Ok(has_bytes);
         }
         self.check_attributes(path)?;
         let refusal = quiet_converter(&mut self.quiet_converter, self.quiet, &self.attributes)?
             .refusal(path, &self.drivers, || Ok(false))?;
         if refusal.is_some() {
-            return Ok(false);
+            return Ok(has_bytes && self.trusts_blobs);
         }
         let data = self.convert_data(path, &data, Purpose::Compare)?;
         Ok(self.blob_id(&data)? == item.id)

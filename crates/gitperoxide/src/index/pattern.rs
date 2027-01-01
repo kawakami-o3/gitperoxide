@@ -8,6 +8,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::glob::wildmatch;
 
 use super::Error;
+use super::names::composed;
 
 /// A list of patterns, of which the ones that exclude paths apply to what the others select.
 #[derive(Debug)]
@@ -156,6 +157,65 @@ impl Patterns {
 
     fn excluding(&self) -> impl Iterator<Item = &Pattern> {
         self.0.iter().filter(|pattern| pattern.exclude)
+    }
+}
+
+/// Patterns that select among paths that are known, of which each pattern has to match one.
+pub(crate) struct Selection {
+    patterns: Patterns,
+    seen: Vec<bool>,
+    precompose: bool,
+}
+
+impl Selection {
+    /// Read `given`, with `core.ignoreCase` and `core.precomposeUnicode`.
+    pub(crate) fn new(
+        given: &[BString],
+        ignore_case: bool,
+        precompose: bool,
+    ) -> Result<Selection, Error> {
+        let patterns = Patterns::new(given, ignore_case, |path| {
+            composed(path, precompose).into_owned()
+        })?;
+        Ok(Selection {
+            seen: patterns.unseen(),
+            patterns,
+            precompose,
+        })
+    }
+
+    /// Whether `path` is selected. `is_dir` is whether it is a submodule.
+    pub(crate) fn select(&mut self, path: &BStr, is_dir: bool) -> bool {
+        let name = composed(path, self.precompose);
+        self.patterns.note(&name, is_dir, &mut self.seen);
+        self.patterns.select(&name, is_dir)
+    }
+
+    /// Whether `path` would be selected, which does not count as a match.
+    pub(crate) fn would_select(&self, path: &BStr, is_dir: bool) -> bool {
+        self.patterns
+            .select(&composed(path, self.precompose), is_dir)
+    }
+
+    /// Like [`Self::check_matched()`], also for a pattern that names the root, or the one that only
+    /// patterns to exclude imply.
+    pub(crate) fn check_each_matched(&self) -> Result<(), Error> {
+        match self.patterns.named().find(|(index, _)| !self.seen[*index]) {
+            Some((_, named)) => Err(Error::Unmatched(named.given.to_owned())),
+            None => Ok(()),
+        }
+    }
+
+    /// Fail if a pattern matched none of the paths, unless it names the root.
+    pub(crate) fn check_matched(&self) -> Result<(), Error> {
+        let unmatched = self
+            .patterns
+            .named()
+            .find(|(index, named)| !self.seen[*index] && !named.path.is_empty());
+        match unmatched {
+            Some((_, named)) => Err(Error::Unmatched(named.given.to_owned())),
+            None => Ok(()),
+        }
     }
 }
 

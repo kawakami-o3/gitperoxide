@@ -167,13 +167,20 @@ pub enum Error {
     /// With [`Mode::Safe`](super::Mode::Safe), the index has unmerged entries, which need to be
     /// resolved first, as git requires.
     Unmerged,
+    /// The path to restore with [`restore()`](super::restore()) is unmerged, and there is no
+    /// version to restore: the index is what to restore from, or the tree does not have the path.
+    UnmergedPath(BString),
+    /// A pattern given to [`restore()`](super::restore()) is not valid, matches nothing, or is not
+    /// supported.
+    Pattern(crate::index::Error),
     /// The repository is bare, so there is no worktree to check out into.
     NoWorktree,
     /// The index is locked: `index.lock` exists, as another process may be updating the index.
     Locked,
-    /// The target tree contains a path that must not be written to a worktree, such as `.git`,
-    /// `..`, a name that a filesystem treats as `.git`, or a symbolic link named `.gitmodules`
-    /// or a name that a filesystem treats as such.
+    /// The target tree, or the index at a path to restore with [`restore()`](super::restore()),
+    /// contains a path that must not be written to a worktree, such as `.git`, `..`, a name that a
+    /// filesystem treats as `.git`, or a symbolic link named `.gitmodules` or a name that a
+    /// filesystem treats as such.
     InvalidPath(BoxError),
     /// The given object is not a tree, nor a commit or a tag that leads to one.
     NotATree(gix::ObjectId),
@@ -286,11 +293,20 @@ impl fmt::Display for Error {
             Error::Unmerged => {
                 f.write_str("the index has unmerged entries; resolve them before checking out")
             }
+            Error::UnmergedPath(path) => {
+                write!(
+                    f,
+                    "'{path}' is unmerged, and there is no version of it to restore"
+                )
+            }
+            Error::Pattern(_) => f.write_str("the paths to restore could not be selected"),
             Error::NoWorktree => f.write_str("the repository has no worktree"),
             Error::Locked => {
                 f.write_str("the index is locked by another process (index.lock exists)")
             }
-            Error::InvalidPath(_) => f.write_str("the target tree contains an invalid path"),
+            Error::InvalidPath(_) => {
+                f.write_str("the target tree or the index contains an invalid path")
+            }
             Error::NotATree(id) => write!(f, "{id} does not lead to a tree"),
             Error::NotABranch(name) => write!(f, "{name} is not a branch"),
             Error::NotACommit(id) => write!(f, "{id} does not lead to a commit"),
@@ -358,6 +374,7 @@ impl std::error::Error for Error {
             | Error::Attributes(err)
             | Error::HeadNotUpdated { source: err, .. } => Some(err.as_ref()),
             Error::Worktree(err) => Some(err),
+            Error::Pattern(err) => Some(err),
             Error::Filter { source, .. } => Some(source),
             _ => None,
         }

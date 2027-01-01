@@ -52,14 +52,19 @@ pub enum Error {
         /// What is wrong with it.
         source: BoxError,
     },
-    /// The pattern matches neither a file to add nor an entry, or it names something in another
-    /// case than the index has it in, with `core.ignoreCase`.
+    /// The pattern matches neither a file to add nor an entry, nor a path of the tree to reset to
+    /// or to restore from, or it names something in another case than the index has it in, with
+    /// `core.ignoreCase`.
     Unmatched(BString),
     /// Patterns name these paths, which are ignored: files and directories, or submodules that
     /// have moved and whose `submodule.<name>.ignore` is `all`. See
     /// [`Prepare::add_ignored()`](super::Prepare::add_ignored).
     Ignored(Vec<BString>),
     /// Removing the entry would lose what is staged, which `HEAD` does not have.
+    ///
+    /// For [`Prepare::unstage()`](super::Prepare::unstage) and
+    /// [`Prepare::reset_to()`](super::Prepare::reset_to), the patterns do not select it, but a path
+    /// that they select leaves no room for it. For the others, it is a path that was given.
     ///
     /// For [`Prepare::remove()`](super::Prepare::remove), the worktree does not have it either; see
     /// [`Prepare::discard_staged()`](super::Prepare::discard_staged). For
