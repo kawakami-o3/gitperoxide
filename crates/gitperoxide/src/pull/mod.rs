@@ -152,6 +152,7 @@ use crate::head_update::{self, HeadUpdate, LockError, ResetError};
 use crate::hooks;
 use crate::ref_update::{BoxError, is_ancestor};
 use crate::remote_config::{Remote, Remotes};
+use crate::shallow::Boundary;
 
 /// The reflog action of a pull with fast-forwards only, as git names it.
 const ACTION: &str = "pull --ff-only";
@@ -351,9 +352,13 @@ impl Prepare<'_> {
         let (merge, checkout) = match merger.head.value() {
             None => merger.initial(merged, progress, should_interrupt)?,
             Some(head) => {
-                if head == merged || is_ancestor(repo, merged, head).map_err(Error::Objects)? {
+                let boundary = Boundary::read(repo).map_err(Error::Objects)?;
+                let is_ancestor = |ancestor, descendant| {
+                    is_ancestor(repo, &boundary, ancestor, descendant).map_err(Error::Objects)
+                };
+                if head == merged || is_ancestor(merged, head)? {
                     merger.up_to_date(head, progress, should_interrupt)?
-                } else if is_ancestor(repo, head, merged).map_err(Error::Objects)? {
+                } else if is_ancestor(head, merged)? {
                     merger.fast_forward(head, merged, progress, should_interrupt)?
                 } else {
                     return Err(Error::NotFastForward {

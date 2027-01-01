@@ -13,6 +13,7 @@ use super::Error;
 use super::map::RemoteRef;
 use crate::connection::Connection;
 use crate::redact;
+use crate::shallow::{Boundary, Cut};
 
 fn agent() -> (&'static str, Option<String>) {
     (
@@ -76,7 +77,7 @@ fn transport_error(err: gix::Error) -> Error {
 }
 
 /// What to ask the remote for, and what to tell it about the local repository.
-pub(crate) struct Request {
+pub(crate) struct Request<'a> {
     pub(crate) wants: Vec<ObjectId>,
     /// Commits that both sides have.
     pub(crate) common: Vec<ObjectId>,
@@ -85,6 +86,8 @@ pub(crate) struct Request {
     /// Ask for annotated tags that point to what is sent.
     pub(crate) include_tag: bool,
     pub(crate) algorithm: Algorithm,
+    /// Where the local history ends in a shallow repository.
+    pub(crate) boundary: &'a Boundary,
 }
 
 /// Keeps a received pack from being removed until refs point to it. Dropping this ends that.
@@ -103,18 +106,31 @@ impl Drop for Keep {
 pub(crate) fn receive(
     repo: &gix::Repository,
     connection: &mut Connection,
-    request: &Request,
+    request: &Request<'_>,
     progress: &mut dyn gix::DynNestedProgress,
     should_interrupt: &AtomicBool,
 ) -> Result<Keep, Error> {
     let pack_dir = repo.objects.store_ref().path().join("pack");
     std::fs::create_dir_all(&pack_dir).map_err(|err| Error::Pack(err.into()))?;
-    let graph = repo.commit_graph_if_enabled().ok().flatten();
-    let mut graph = repo.revision_graph(graph.as_ref());
+    let boundary = request.boundary;
+    // The commit-graph has the history past the boundary. The remote must not be told of that: it
+    // would take all that it leads to as there.
+    let commit_graph = if boundary.is_empty() {
+        repo.commit_graph_if_enabled().ok().flatten()
+    } else {
+        // Before protocol v2, a shallow remote tells its boundary whatever is fetched, and gix
+        // would refuse that even after a fetch that took the boundary over. Whether the history
+        // that is received ends at the local boundary is checked afterwards.
+        connection.handshake.v1_shallow_updates = None;
+        None
+    };
+    let mut graph = gix::negotiate::Graph::new(Cut { repo, boundary }, commit_graph.as_ref());
     let mut negotiation = Negotiation {
         request,
         graph: &mut graph,
         negotiator: request.algorithm.into_negotiator(),
+        is_done: false,
+        sent_no_pack: false,
     };
     let mut keep = Keep::default();
     let mut pack_error = None;
@@ -172,6 +188,9 @@ pub(crate) fn receive(
     match received {
         Ok(_) => Ok(keep),
         Err(_) if should_interrupt.load(Ordering::Relaxed) => Err(Error::Interrupted),
+        Err(_) if negotiation.sent_no_pack => {
+            Err(Error::Protocol("the remote did not send a pack".into()))
+        }
         Err(err) => Err(match pack_error {
             Some(err) => Error::Pack(redact::error(err)),
             None => transport_error(err),
@@ -180,9 +199,13 @@ pub(crate) fn receive(
 }
 
 struct Negotiation<'a, 'graph, 'cache> {
-    request: &'a Request,
+    request: &'a Request<'a>,
     graph: &'a mut gix::negotiate::Graph<'graph, 'cache>,
     negotiator: Box<dyn gix::negotiate::Negotiator>,
+    /// Whether the remote was told that nothing more comes, which it has to answer with a pack.
+    is_done: bool,
+    /// Whether it did not.
+    sent_no_pack: bool,
 }
 
 impl Negotiate for Negotiation<'_, '_, '_> {
@@ -216,12 +239,19 @@ impl Negotiate for Negotiation<'_, '_, '_> {
         arguments: &mut Arguments,
         previous_response: Option<&Response>,
     ) -> gix::Result<(negotiate::Round, bool)> {
-        negotiate::one_round(
+        if self.is_done {
+            // gix would ask again and again.
+            self.sent_no_pack = true;
+            return Err(gix::error::message("there is no pack").validation_error());
+        }
+        let (round, is_done) = negotiate::one_round(
             &mut *self.negotiator,
             self.graph,
             state,
             arguments,
             previous_response,
-        )
+        )?;
+        self.is_done = is_done;
+        Ok((round, is_done))
     }
 }

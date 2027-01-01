@@ -50,6 +50,7 @@ mod ref_update;
 mod reflog;
 mod remote_config;
 pub mod reset;
+mod shallow;
 mod submodule;
 mod url_match;
 mod worktrees;

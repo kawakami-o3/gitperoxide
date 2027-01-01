@@ -152,6 +152,7 @@ use crate::hooks;
 use crate::http_settings::Context;
 use crate::ref_update::{Refs, Writer, without_replacements};
 use crate::remote_config::{self, Remote, Remotes};
+use crate::shallow::Boundary;
 
 pub use error::Error;
 
@@ -541,6 +542,7 @@ impl Prepare<'_> {
         let mut known: HashSet<ObjectId> = updater.refs.ids().collect();
         let mut receiver = Receiver {
             repo: &stored,
+            boundary: Boundary::read(repo).map_err(Error::Objects)?,
             connection,
             remote_refs: &remote_refs,
             settings: &settings,
@@ -575,7 +577,7 @@ impl Prepare<'_> {
             Err(Error::Interrupted) => return Err(Error::Interrupted),
             Err(err) => (Keep::default(), Some(Arc::new(err))),
         };
-        drop(receiver);
+        updater.boundary = receiver.boundary;
         check_interrupt(should_interrupt)?;
 
         updater.in_use.refresh(repo, &updater.refs)?;
@@ -726,6 +728,7 @@ pub(crate) fn plan<'repo>(
             refs,
             writer,
             in_use,
+            boundary: Boundary::default(),
             action: "fetch",
         },
     })
@@ -750,6 +753,8 @@ pub(crate) fn target(
 /// Gets objects from the remote and checks that they are complete.
 pub(crate) struct Receiver<'a> {
     pub(crate) repo: &'a gix::Repository,
+    /// Where history ends in a shallow repository.
+    pub(crate) boundary: Boundary,
     pub(crate) connection: Connection,
     pub(crate) remote_refs: &'a [RemoteRef],
     pub(crate) settings: &'a Settings,
@@ -786,6 +791,7 @@ impl Receiver<'_> {
             self.repo,
             present.iter().copied(),
             known.iter().copied(),
+            &self.boundary,
             self.should_interrupt,
         ) {
             Ok(()) => {
@@ -813,6 +819,7 @@ impl Receiver<'_> {
             tips,
             include_tag,
             algorithm: self.settings.algorithm,
+            boundary: &self.boundary,
         };
         let keep = receive::receive(
             self.repo,
@@ -821,12 +828,8 @@ impl Receiver<'_> {
             &mut *self.progress,
             self.should_interrupt,
         )?;
-        connected::check(self.repo, ids, known.iter().copied(), self.should_interrupt).map_err(
-            |stop| match stop {
-                Stop::Incomplete => Error::Incomplete,
-                Stop::Interrupted => Error::Interrupted,
-            },
-        )?;
+        let (ids, known) = (ids, known.iter().copied());
+        connected::check(self.repo, ids, known, &self.boundary, self.should_interrupt)?;
         Ok(keep)
     }
 }

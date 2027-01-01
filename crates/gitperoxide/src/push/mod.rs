@@ -324,6 +324,7 @@ use crate::hooks;
 use crate::http_settings::Context;
 use crate::ref_update::{Writer, is_ancestor, without_replacements};
 use crate::remote_config::{self, Remotes};
+use crate::shallow::Boundary;
 
 pub use error::{Error, Failure};
 
@@ -1374,7 +1375,9 @@ fn decide(
     ) else {
         return rejected(Rejection::NeedsForce);
     };
-    if !is_ancestor(repo, old_commit, new_commit).map_err(Error::Objects)? {
+    // What is sent goes by the boundary that gix knows too.
+    let boundary = Boundary::known_to_gix(repo).map_err(Error::Objects)?;
+    if !is_ancestor(repo, &boundary, old_commit, new_commit).map_err(Error::Objects)? {
         return rejected(Rejection::NonFastForward);
     }
     Ok(None)

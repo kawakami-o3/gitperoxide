@@ -147,6 +147,8 @@ pub enum OnFetch {
     Call(Box<dyn FnMut() + Send>),
     /// Answer with this pack, whatever was asked for. Only for protocol v2.
     Pack(Vec<u8>),
+    /// Answer with these bytes, whatever was asked for.
+    Body(Vec<u8>),
     /// Never answer.
     Stall,
     /// Answer, with a pause before each of this many parts of the body.
@@ -545,23 +547,31 @@ fn intercept_fetch(shared: &Shared, path: &str, body: &[u8]) -> Intercepted {
             *on_fetch = None;
             Intercepted::WithoutIncludeTag
         }
-        Some(OnFetch::Pack(pack)) => {
-            let mut body = b"000dpackfile\n".to_vec();
-            for chunk in pack.chunks(60000) {
-                body.extend_from_slice(format!("{:04x}\x01", chunk.len() + 5).as_bytes());
-                body.extend_from_slice(chunk);
-            }
-            body.extend_from_slice(b"0000");
-            Intercepted::Answer(Response {
-                status: 200,
-                headers: vec![(
-                    "Content-Type".into(),
-                    "application/x-git-upload-pack-result".into(),
-                )],
-                body,
-            })
-        }
+        Some(OnFetch::Pack(pack)) => Intercepted::Answer(upload_pack_result(packfile(pack))),
+        Some(OnFetch::Body(body)) => Intercepted::Answer(upload_pack_result(body.clone())),
     }
+}
+
+fn upload_pack_result(body: Vec<u8>) -> Response {
+    Response {
+        status: 200,
+        headers: vec![(
+            "Content-Type".into(),
+            "application/x-git-upload-pack-result".into(),
+        )],
+        body,
+    }
+}
+
+/// The section of a response of protocol v2 that has `pack`, which is the last one.
+pub fn packfile(pack: &[u8]) -> Vec<u8> {
+    let mut body = b"000dpackfile\n".to_vec();
+    for chunk in pack.chunks(60000) {
+        body.extend_from_slice(format!("{:04x}\x01", chunk.len() + 5).as_bytes());
+        body.extend_from_slice(chunk);
+    }
+    body.extend_from_slice(b"0000");
+    body
 }
 
 /// The answer [`Server::advertise()`] set for a request of `path`.

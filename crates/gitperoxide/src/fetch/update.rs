@@ -13,6 +13,7 @@ use super::settings::Settings;
 use super::{Error, PrunedRef, Rejection, Status, connected};
 use crate::ref_update::{Conflict, Refs, Resolved, Writer, is_ancestor};
 use crate::remote_config::FollowHead;
+use crate::shallow::Boundary;
 use crate::worktrees::{self, Incomplete};
 
 /// The refs that a fetch leaves alone because worktrees use them.
@@ -122,6 +123,8 @@ pub(crate) struct Updater<'a> {
     pub(crate) refs: Refs,
     pub(crate) writer: Writer<'a>,
     pub(super) in_use: InUse,
+    /// Where history ends in a shallow repository.
+    pub(super) boundary: Boundary,
     /// What reflog lines of updated refs start with: `fetch`, or what started the fetch.
     pub(crate) action: &'static str,
 }
@@ -301,7 +304,7 @@ impl Updater<'_> {
             }
             Some(old) => match (connected::commit(self.repo, old), new_commit) {
                 (Some(old), Some(new)) => {
-                    if is_ancestor(self.repo, old, new).map_err(Error::Objects)? {
+                    if is_ancestor(self.repo, &self.boundary, old, new).map_err(Error::Objects)? {
                         (Status::FastForward, "fast-forward")
                     } else if mapping.force {
                         (Status::Forced, "forced-update")
