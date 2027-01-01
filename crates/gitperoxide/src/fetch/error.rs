@@ -53,12 +53,16 @@ pub enum Error {
     /// The ref is checked out in a worktree, or used by a rebase or bisection there, so that
     /// changing it would make the worktree and its branch differ.
     CheckedOut(BString),
-    /// The remote did not send all objects. No refs were changed.
+    /// The remote did not send all objects. Neither refs nor the boundary of a shallow repository
+    /// were changed.
     Incomplete,
     /// Writing the received objects failed.
     Pack(BoxError),
     /// Reading objects or refs of the local repository failed.
     Objects(BoxError),
+    /// Reading or writing the boundary of a shallow repository (the file `shallow`) failed, such
+    /// as because another process has locked it. No refs were changed.
+    Shallow(BoxError),
     /// Writing `FETCH_HEAD` failed. No refs were changed.
     FetchHead(std::io::Error),
     /// Writing a ref or its reflog failed.
@@ -93,6 +97,9 @@ impl fmt::Display for Error {
             Error::Incomplete => f.write_str("the remote did not send all necessary objects"),
             Error::Pack(_) => f.write_str("could not write the received objects"),
             Error::Objects(_) => f.write_str("could not read the local repository"),
+            Error::Shallow(_) => {
+                f.write_str("could not read or write the boundary of the shallow repository")
+            }
             Error::FetchHead(_) => f.write_str("could not write FETCH_HEAD"),
             Error::Ref(_) => f.write_str("could not update the ref"),
             Error::Interrupted => f.write_str("interrupted"),
@@ -110,6 +117,7 @@ impl std::error::Error for Error {
             | Error::Transport(err)
             | Error::Pack(err)
             | Error::Objects(err)
+            | Error::Shallow(err)
             | Error::Ref(err) => Some(err.as_ref()),
             Error::FetchHead(err) => Some(err),
             _ => None,

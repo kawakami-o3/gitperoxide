@@ -2,10 +2,12 @@
 //! missing.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use gix::ObjectId;
 use gix::bstr::ByteSlice;
+use gix::lock::acquire::Fail;
 use gix::objs::{Data, Find};
 
 use crate::ref_update::BoxError;
@@ -23,7 +25,7 @@ impl Boundary {
         Boundary::read_file(&repo.shallow_file()?)
     }
 
-    pub(crate) fn read_file(path: &Path) -> Result<Boundary, BoxError> {
+    fn read_file(path: &Path) -> Result<Boundary, BoxError> {
         let text = match std::fs::read(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -53,6 +55,93 @@ impl Boundary {
 
     pub(crate) fn contains(&self, id: &gix::oid) -> bool {
         self.0.contains(id)
+    }
+
+    /// The commits of this boundary that are not in `other`.
+    pub(crate) fn without<'a>(
+        &'a self,
+        other: &'a Boundary,
+    ) -> impl Iterator<Item = ObjectId> + 'a {
+        self.0.difference(&other.0).copied()
+    }
+
+    fn to_text(&self) -> String {
+        self.0.iter().map(|id| format!("{id}\n")).collect()
+    }
+}
+
+/// The boundary of a repository, which nothing else can change as long as this is there.
+pub(crate) struct Locked {
+    path: PathBuf,
+    lock: gix::lock::File,
+    boundary: Boundary,
+}
+
+impl Locked {
+    /// Lock the boundary of `repo`, and read it then.
+    pub(crate) fn acquire(repo: &gix::Repository) -> Result<Locked, BoxError> {
+        let path = repo.shallow_file()?;
+        let lock = gix::lock::File::acquire_to_update_resource(
+            &path,
+            Fail::Immediately,
+            None,
+            Default::default(),
+        )?;
+        let boundary = Boundary::read_file(&path)?;
+        Ok(Locked {
+            path,
+            lock,
+            boundary,
+        })
+    }
+
+    pub(crate) fn boundary(&self) -> &Boundary {
+        &self.boundary
+    }
+
+    /// Copy the boundary into a file next to that of the repository.
+    pub(crate) fn copy(&self) -> Result<Copied, BoxError> {
+        let dir = self.path.parent().ok_or("`shallow` is in no directory")?;
+        let mut file = gix::tempfile::new(
+            dir,
+            gix::tempfile::ContainingDirectory::Exists,
+            gix::tempfile::AutoRemove::Tempfile,
+        )?;
+        file.write_all(self.boundary.to_text().as_bytes())?;
+        let path = file.with_mut(|file| file.path().to_owned())?;
+        // gix puts another file in its place, which Windows does not allow for an open one.
+        let file = file.close()?;
+        Ok(Copied { path, _file: file })
+    }
+
+    /// Make `boundary` that of the repository.
+    pub(crate) fn commit(mut self, boundary: &Boundary) -> Result<(), BoxError> {
+        if *boundary == self.boundary {
+            return Ok(());
+        }
+        if boundary.is_empty() {
+            std::fs::remove_file(&self.path)?;
+            return Ok(());
+        }
+        self.lock.write_all(boundary.to_text().as_bytes())?;
+        self.lock.commit()?;
+        Ok(())
+    }
+}
+
+/// A file with a boundary for gix to change, which is removed with this.
+pub(crate) struct Copied {
+    path: PathBuf,
+    _file: gix::tempfile::Handle<gix::tempfile::handle::Closed>,
+}
+
+impl Copied {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn read(&self) -> Result<Boundary, BoxError> {
+        Boundary::read_file(&self.path)
     }
 }
 

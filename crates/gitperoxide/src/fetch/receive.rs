@@ -1,6 +1,7 @@
 //! Listing the remote's refs and receiving objects, through gix-protocol.
 
-use std::path::PathBuf;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix::ObjectId;
@@ -8,9 +9,11 @@ use gix::bstr::BString;
 use gix::negotiate::Algorithm;
 use gix::protocol::fetch::negotiate;
 use gix::protocol::fetch::{Arguments, Context, Negotiate, Options, Response, Shallow, Tags};
+use gix::protocol::transport::Protocol;
+use gix::protocol::transport::client::Capabilities;
 
-use super::Error;
 use super::map::RemoteRef;
+use super::{Depth, Error};
 use crate::connection::Connection;
 use crate::redact;
 use crate::shallow::{Boundary, Cut};
@@ -88,6 +91,82 @@ pub(crate) struct Request<'a> {
     pub(crate) algorithm: Algorithm,
     /// Where the local history ends in a shallow repository.
     pub(crate) boundary: &'a Boundary,
+    /// How much history to ask for, and the file that gix changes the boundary in.
+    pub(crate) depth: Option<(Depth, &'a Path)>,
+}
+
+/// The most commits to ask for. git's remotes take this for all there are.
+const ALL: u32 = i32::MAX as u32;
+
+/// The most commits to ask for in addition. git's remotes add the present depth to this, in 32 bits
+/// with a sign.
+const MOST_MORE: u32 = 1 << 30;
+
+/// Fail if the remote cannot limit the history to `depth`.
+pub(crate) fn check_depth(connection: &Connection, depth: Depth) -> Result<(), Error> {
+    let handshake = &connection.handshake;
+    let capabilities = &handshake.capabilities;
+    let supported = match handshake.server_protocol_version {
+        Protocol::V2 => capabilities
+            .capability("fetch")
+            .and_then(|fetch| fetch.supports("shallow"))
+            .unwrap_or_default(),
+        Protocol::V0 | Protocol::V1 => {
+            let relative = matches!(depth, Depth::Deepen(_));
+            capabilities.contains("shallow")
+                && (!relative || capabilities.contains(DEEPEN_RELATIVE))
+        }
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(
+            "a depth, as the remote does not offer it".into(),
+        ))
+    }
+}
+
+/// With this capability of protocol v0 and v1, a depth counts from the present boundary.
+const DEEPEN_RELATIVE: &str = "deepen-relative";
+
+/// Tell the remote to count as `depth` says, and give what to ask for.
+fn prepare_depth(handshake: &mut gix::protocol::Handshake, depth: Depth) -> Result<Shallow, Error> {
+    let at_remote = |commits: NonZeroU32, most: u32| {
+        let most = NonZeroU32::new(most).expect("not zero");
+        Shallow::DepthAtRemote(commits.min(most))
+    };
+    // The answer has all of the boundary that is needed.
+    handshake.v1_shallow_updates = None;
+    let v2 = handshake.server_protocol_version == Protocol::V2;
+    if let Depth::Deepen(commits) = depth {
+        return Ok(if v2 {
+            Shallow::Deepen(commits.get().min(MOST_MORE))
+        } else {
+            // gix would ask in the way of protocol v2. It is the capability that matters here.
+            at_remote(commits, MOST_MORE)
+        });
+    }
+    if !v2 {
+        // gix sends back every capability that it knows.
+        let mut kept = vec![0];
+        for capability in handshake.capabilities.iter() {
+            if capability.name() != DEEPEN_RELATIVE {
+                kept.extend_from_slice(capability.name());
+                if let Some(value) = capability.value() {
+                    kept.push(b'=');
+                    kept.extend_from_slice(value);
+                }
+                kept.push(b' ');
+            }
+        }
+        kept.pop();
+        (handshake.capabilities, _) =
+            Capabilities::from_bytes(&kept).map_err(|err| Error::Protocol(err.to_string()))?;
+    }
+    Ok(match depth {
+        Depth::Commits(commits) => at_remote(commits, ALL),
+        _ => Shallow::undo(),
+    })
 }
 
 /// Keeps a received pack from being removed until refs point to it. Dropping this ends that.
@@ -123,6 +202,17 @@ pub(crate) fn receive(
         // that is received ends at the local boundary is checked afterwards.
         connection.handshake.v1_shallow_updates = None;
         None
+    };
+    let (shallow, shallow_file) = match request.depth {
+        Some((depth, file)) => (
+            prepare_depth(&mut connection.handshake, depth)?,
+            file.to_owned(),
+        ),
+        None => (
+            Shallow::NoChange,
+            repo.shallow_file()
+                .map_err(|err| Error::Objects(err.into()))?,
+        ),
     };
     let mut graph = gix::negotiate::Graph::new(Cut { repo, boundary }, commit_graph.as_ref());
     let mut negotiation = Negotiation {
@@ -175,11 +265,9 @@ pub(crate) fn receive(
             trace_packetlines: false,
         },
         Options {
-            shallow_file: repo
-                .shallow_file()
-                .map_err(|err| Error::Objects(err.into()))?,
+            shallow_file,
             shared_repository_permissions: Default::default(),
-            shallow: &Shallow::NoChange,
+            shallow: &shallow,
             // `include-tag` is asked for below, as gix fails if the remote does not offer it.
             tags: Tags::None,
             reject_shallow_remote: true,

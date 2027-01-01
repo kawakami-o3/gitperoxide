@@ -567,6 +567,30 @@ where the fetch would change the local boundary.
 - **Scenarios:** `shallow_repositories_can_fetch_from_shallow_remotes`,
   `a_shallow_remote_does_not_make_the_repository_shallow`
 
+### Depth before protocol v2
+
+Over protocol v0 and v1, gix-protocol 0.69 always asks for `deepen-relative` if the remote offers
+it. The remote then counts a depth from the present boundary instead of from the tips. To extend the
+history, gix sends a line of protocol v2, on which the remote fails.
+
+- **Affects:** Limiting and extending the history over these protocols.
+- **Handling:** gitperoxide hides the capability from gix unless the history is to be extended, and
+  then asks for that by the capability alone.
+- **Category:** Worked around
+- **Scenarios:** `history_is_limited_and_extended`
+
+### Shallow boundary of incomplete packs
+
+gix-protocol 0.69 writes the new boundary of a shallow repository before it is known whether the
+pack has all objects that are needed for it.
+
+- **Affects:** Fetches with a depth: with an incomplete pack, the history of refs would be broken.
+- **Handling:** gitperoxide lets gix change a copy of the file, and writes the boundary itself, as
+  git does, after it checked that everything is there.
+- **Category:** Worked around
+- **Scenarios:** `incomplete_packs_do_not_change_the_boundary`,
+  `histories_of_other_refs_stay_complete`
+
 ### Remotes that do not send a pack
 
 gix-protocol 0.69 asks a remote of protocol v0 or v1 again without end if it does not send a pack
