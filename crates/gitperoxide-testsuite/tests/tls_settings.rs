@@ -195,7 +195,8 @@ fn fetch_in_a_process() {
             .expect("clone");
         return;
     }
-    let mut repo = gix::open(".").expect("open repository");
+    let path = std::env::var_os(REPOSITORY).unwrap_or_else(|| ".".into());
+    let mut repo = gix::open(PathBuf::from(path)).expect("open repository");
     if let Ok(setting) = std::env::var(WRITTEN) {
         let (key, value) = setting.split_once('=').expect("a key and a value");
         repo.config_snapshot_mut()
@@ -210,6 +211,9 @@ fn fetch_in_a_process() {
 
 /// For [`fetch_in_a_process()`]: the URL to clone to `cloned`, instead of fetching.
 const CLONE_URL: &str = "GITPEROXIDE_TEST_CLONE";
+
+/// For [`fetch_in_a_process()`]: the repository, instead of the one at the current directory.
+const REPOSITORY: &str = "GITPEROXIDE_TEST_REPOSITORY";
 
 /// For [`fetch_in_a_process()`]: a `<key>=<value>` to write to the snapshot of the configuration.
 const WRITTEN: &str = "GITPEROXIDE_TEST_WRITTEN";
@@ -854,7 +858,7 @@ fn relative_paths_start_where_git_is_without_a_worktree() {
             std::fs::create_dir(&dir).expect("create directory");
             match clone {
                 true => cmd.env(CLONE_URL, &url),
-                false => cmd.env("GIT_DIR", &bare),
+                false => cmd.env("GIT_DIR", &bare).env(REPOSITORY, &bare),
             };
             for (from, expected) in [(&dir, false), (&f.client.path, true)] {
                 let out = cmd.current_dir(from).output().expect("run the process");

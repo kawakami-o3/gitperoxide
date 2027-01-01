@@ -115,7 +115,8 @@
 //! - with `native-tls`, keys that are not in PKCS #8 (`BEGIN PRIVATE KEY`), and `tlsv1.3` on macOS.
 //!   There, it reads RSA keys only, and others are an [`Error::Configure`],
 //! - settings of TLS together with a proxy over https that a variable such as `https_proxy` names,
-//!   as the client would use them for the proxy too, where git has others,
+//!   as the client would use them for the proxy too, where git has others. `no_proxy` is not
+//!   looked at,
 //! - `http.curloptResolve`. An empty `http.<url>.curloptResolve` for the URL takes it back, and
 //!   the client can be given the address in [`Prepare::with_http_client()`].
 //!
@@ -142,13 +143,14 @@
 //! The variables without an equal in gix, `GIT_SSL_CERT`, `GIT_SSL_KEY`, `GIT_SSL_CAPATH`,
 //! `GIT_SSL_CERT_TYPE`, `GIT_SSL_KEY_TYPE` and `GIT_SSL_CERT_PASSWORD_PROTECTED`, are read from the
 //! environment of the process, also if the repository was opened without permission to read it.
-//! A `gitoxide.http.sslNoVerify` that the caller gives, as an override at the opening of the
-//! repository or with `config_snapshot_mut()`, counts more than `GIT_SSL_NO_VERIFY`, and with
-//! `false` leaves the decision to `http.sslVerify`. So does an `http.sslCAInfo` or
-//! `http.sslVersion` written with `config_snapshot_mut()` count more than its variable.
+//! An override of `gitoxide.http.sslNoVerify` at the opening of the repository
+//! (`gix::open::Options::config_overrides()`) counts more than `GIT_SSL_NO_VERIFY`, and with
+//! `false` leaves the decision to `http.sslVerify`. Do not write it with `config_snapshot_mut()`,
+//! where it cannot always be told from the variable or a file. To verify whatever git says, use
+//! [`Prepare::skip_tls_settings()`].
 //!
-//! On Linux, `rustls` and `rustls-no-provider` take the certificates of the system from the
-//! variables `SSL_CERT_FILE` and `SSL_CERT_DIR` if they are set.
+//! On Linux, the certificates of the system are those that the variables `SSL_CERT_FILE` and
+//! `SSL_CERT_DIR` name, if they are set.
 //!
 //! # Submodules
 //!

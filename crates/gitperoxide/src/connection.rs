@@ -931,6 +931,16 @@ mod tests {
     };
 
     #[test]
+    fn a_cookie_file_that_git_cannot_expand_fails() {
+        for (path, works) in [("cookies", true), ("~no-such-user-here/x", false)] {
+            let text = format!("[http]\ncookieFile = {path}\n");
+            let config = gix::config::File::try_from(text.as_str()).expect("valid configuration");
+            let read = http_options(&config, "https://h.example/r.git".into(), &CONTEXT);
+            assert_eq!(read.is_ok(), works, "{path}");
+        }
+    }
+
+    #[test]
     fn the_last_http_version_counts() {
         for (text, expected) in [
             ("", false),
