@@ -1,8 +1,11 @@
 //! Scenarios of pulls that are compared with `git pull --ff-only` (Safe) and with `git fetch`
 //! followed by `git reset --hard` (Force), for all object formats.
 
+use std::sync::atomic::AtomicBool;
+
+use gitperoxide::gix;
 use gitperoxide::pull;
-use gitperoxide_testsuite::driver::Mode;
+use gitperoxide_testsuite::driver::{Mode, open};
 use gitperoxide_testsuite::fetch::Repo;
 use gitperoxide_testsuite::git::{self, Format};
 use gitperoxide_testsuite::pull::{State, git_pull, pull};
@@ -145,6 +148,18 @@ scenarios! {
     }
     diverged: { succeeds: [false, false],
         client: local_commit,
+    }
+    // The commits are there, but `HEAD` is past the boundary.
+    past_the_shallow_boundary: { succeeds: [false, false],
+        client: |c| {
+            track(c);
+            c.git(&["reset", "-q", "--hard", "main~1"]);
+            c.git(&["fetch", "--quiet", "--depth=1", "origin"]);
+        },
+        later: |_| {},
+    }
+    at_the_shallow_boundary: {
+        client: |c| { track(c); c.git(&["fetch", "--quiet", "--depth=1", "origin"]); },
     }
     unborn_branch: { client: unborn }
     unborn_branch_with_staged_files: {
@@ -844,4 +859,41 @@ fn merge_options_of_other_branches_are_ignored() {
         ),
         "{result:?}"
     );
+}
+
+/// gix reads the boundary of a shallow repository again only if the time of its file is later.
+#[test]
+fn the_shallow_boundary_is_read_again_whatever_its_time() {
+    gitperoxide_testsuite::tls::install_crypto_provider();
+    let dir = tempfile::tempdir().expect("create temporary directory");
+    let srv = Repo::init(&dir.path().join("root/srv.git"), Format::Sha1, true);
+    for message in ["c1", "c2", "c3", "c4"] {
+        srv.commit("refs/heads/main", message);
+    }
+    let server = Server::start(&dir.path().join("root"));
+    let client = Repo::init(&dir.path().join("client"), Format::Sha1, false);
+    let url = server.url("srv.git");
+    client.configure(&format!("[remote \"origin\"]\n\turl = {url}\n{ALL}"));
+    client.git(&["fetch", "--quiet", "--depth=1", "origin"]);
+    track(&client);
+    let shallow = client.git_dir.join("shallow");
+    let time = std::fs::metadata(&shallow)
+        .and_then(|data| data.modified())
+        .expect("it is shallow");
+    let repo = open(&client.path);
+    assert!(repo.shallow_commits().expect("readable").is_some());
+
+    // With the old boundary, `HEAD` is not in the history of what is merged.
+    client.git(&["fetch", "--quiet", "--depth=3", "origin"]);
+    client.git(&["reset", "-q", "--hard", "main~1"]);
+    std::fs::File::options()
+        .write(true)
+        .open(&shallow)
+        .and_then(|file| file.set_modified(time))
+        .expect("set the time");
+    pull::fast_forward(&repo, pull::Mode::Safe)
+        .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
+        .execute(&mut gix::progress::Discard, &AtomicBool::new(false))
+        .expect("pulled");
+    assert_eq!(client.id("HEAD"), srv.id("main"));
 }

@@ -209,7 +209,8 @@ fn histories_start_with_any_depth() {
     }
 }
 
-/// A number that does not fit what git's remotes read is for everything.
+/// A number that does not fit what git's remotes read is for everything. A shallow remote adds the
+/// present depth to it.
 #[test]
 fn large_depths_are_for_everything() {
     for version in ["0", "2"] {
@@ -220,6 +221,14 @@ fn large_depths_are_for_everything() {
             run(&own, Some(depth)).expect("fetched");
             assert_eq!(boundary(&own), None, "v{version} {depth:?}");
             assert_eq!(history(&own, MAIN), "c5 c4 c3 c2 c1");
+            git::fsck(&own.path);
+
+            let f = Fixture::new(Format::Sha1, version);
+            f.limit_server("main~2");
+            let own = f.client("own");
+            run(&own, Some(commits(1))).expect("fetched");
+            run(&own, Some(depth)).expect("fetched");
+            assert_eq!(history(&own, MAIN), "c5 c4 c3", "v{version} {depth:?}");
             git::fsck(&own.path);
         }
     }
@@ -426,6 +435,42 @@ fn a_depth_is_for_all_refs_that_are_fetched() {
 
 /// The remote counts from the ref with the shortest history. Of refs without new values, git
 /// deepens all too.
+/// The remote would count from a new tag on an old commit, and shorten the history.
+#[test]
+fn tags_that_follow_do_not_count() {
+    for version in ["0", "2"] {
+        for annotated in [false, true] {
+            let f = Fixture::new(Format::Sha1, version);
+            let (git, own) = (f.client("git"), f.client("own"));
+            for client in [&git, &own] {
+                client.git(&["fetch", "--quiet", "--depth=4", "origin"]);
+            }
+            let tag: &[&str] = match annotated {
+                true => &["tag", "-a", "-m", "new", "new", "main~3"],
+                false => &["tag", "new", "main~3"],
+            };
+            f.srv.git(tag);
+            let what = format!("v{version} {annotated}");
+            // git counts from the tag, but leaves `main` alone as it has no new value.
+            git_fetch(&git.path, &["--deepen=1"], "origin");
+            run(&own, Some(deepen(1))).expect("fetched");
+            for client in [&git, &own] {
+                assert_eq!(history(client, MAIN), "c5 c4 c3 c2 c1", "{what}");
+                assert_eq!(client.id("new"), f.srv.id("new"), "{what}");
+            }
+
+            // The tag stays complete when the history of `main` gets shorter.
+            own.git(&["tag", "-d", "new"]);
+            run(&own, Some(commits(1))).expect("fetched");
+            assert_eq!(history(&own, MAIN), "c5", "{what}");
+            assert_eq!(own.id("new"), f.srv.id("new"), "{what}");
+            assert_eq!(history(&own, "new"), "c2 c1", "{what}");
+            assert_clean(&own, &what);
+            git::fsck(&own.path);
+        }
+    }
+}
+
 #[test]
 fn deepening_counts_from_the_shortest_history() {
     for version in ["0", "2"] {
@@ -604,15 +649,18 @@ fn a_locked_boundary_is_not_changed() {
 
 #[test]
 fn remotes_need_to_support_depths() {
-    for version in ["0", "1"] {
+    for version in VERSIONS {
         let f = Fixture::new(Format::Sha1, version);
         let own = f.client("own");
         run(&own, Some(commits(1))).expect("fetched");
 
-        f.server.hide_capabilities(&["deepen-relative"]);
-        let err = assert_fails(&own, Some(deepen(1)), "it is not offered");
-        assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
-        run(&own, Some(commits(2))).expect("fetched");
+        // Protocol v2 has no capability of its own for this.
+        if version != "2" {
+            f.server.hide_capabilities(&["deepen-relative"]);
+            let err = assert_fails(&own, Some(deepen(1)), "it is not offered");
+            assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+            run(&own, Some(commits(2))).expect("fetched");
+        }
 
         f.server.hide_capabilities(&["shallow"]);
         for depth in [commits(1), deepen(1), Depth::Full] {
@@ -620,9 +668,86 @@ fn remotes_need_to_support_depths() {
             assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
         }
         // Nothing is asked for that needs it.
-        let complete = f.client("complete");
-        run(&complete, Some(Depth::Full)).expect("fetched");
+        for (name, depth) in [("full", Depth::Full), ("deepen", deepen(1))] {
+            let complete = f.client(name);
+            for _ in 0..2 {
+                run(&complete, Some(depth)).expect("fetched");
+                assert_eq!(boundary(&complete), None);
+                assert_eq!(history(&complete, MAIN), "c5 c4 c3 c2 c1");
+            }
+        }
     }
+}
+
+/// git could not read the boundary, or not use the repository.
+#[test]
+fn only_commits_can_be_at_the_boundary() {
+    for (format, other) in [
+        (Format::Sha1, "1".repeat(64)),
+        (Format::Sha256, "1".repeat(40)),
+    ] {
+        let f = Fixture::new(format, "2");
+        let (main, topic) = (f.srv.id("main"), f.srv.id("topic"));
+        let blob = f.srv.id("main:dir/file");
+        let ids = ["main", "topic"].map(|name| objects(&f.srv, name));
+        let ids: Vec<&str> = ids.iter().flat_map(|ids| ids.lines()).collect();
+        // No tags, which the packs here do not have.
+        let remote = "fetch = +refs/heads/*:refs/remotes/origin/*\ntagOpt = --no-tags\n";
+        let own = f.client_with("own", remote);
+        for wrong in [&other, &blob] {
+            let lines = [&main, &topic, wrong].map(|id| format!("shallow {id}"));
+            f.server
+                .on_fetch(OnFetch::Body(response(&f.srv, &lines, &ids)));
+            let err = assert_fails(&own, Some(commits(1)), wrong);
+            assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+            assert_clean(&own, wrong);
+        }
+        // One that is not there does no harm.
+        let unknown = other.chars().cycle().take(main.len()).collect();
+        let lines = [&main, &topic, &unknown].map(|id| format!("shallow {id}"));
+        f.server
+            .on_fetch(OnFetch::Body(response(&f.srv, &lines, &ids)));
+        run(&own, Some(commits(1))).expect("fetched");
+        git::fsck(&own.path);
+    }
+}
+
+/// What is left past the boundary may be incomplete.
+#[test]
+fn trees_past_the_boundary_are_not_taken_as_there() {
+    let f = Fixture::new(Format::Sha1, "2");
+    let before = f.srv.id("main");
+    let trees = f.srv.git(&[
+        "ls-tree",
+        "-r",
+        "-t",
+        "--format=%(objecttype) %(objectname)",
+        "main",
+    ]);
+    let mut without_blobs = vec![f.srv.id("main^{tree}")];
+    without_blobs.extend(
+        trees
+            .lines()
+            .filter_map(|line| line.strip_prefix("tree "))
+            .map(str::to_owned),
+    );
+    let tip = git::commit_tree(&f.srv.path, &without_blobs[0], &[&before], "same tree");
+    f.srv.git(&["update-ref", "refs/heads/main", &tip]);
+
+    let remote = "fetch = +refs/heads/main:refs/remotes/origin/main\ntagOpt = --no-tags\n";
+    let own = f.client_with("own", remote);
+    let with = |commit| {
+        let mut ids: Vec<&str> = without_blobs.iter().map(String::as_str).collect();
+        ids.push(commit);
+        ids
+    };
+    let past = pack(&f.srv, &with(&before));
+    git::run_with(&own.path, &["unpack-objects", "-q"], &past, &[]);
+    let lines = [format!("shallow {tip}")];
+    f.server
+        .on_fetch(OnFetch::Body(response(&f.srv, &lines, &with(&tip))));
+    let err = assert_fails(&own, Some(commits(1)), "no blobs");
+    assert!(matches!(err, Error::Incomplete), "{err:?}");
 }
 
 #[test]

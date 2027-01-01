@@ -53,8 +53,8 @@ pub enum Error {
     /// The ref is checked out in a worktree, or used by a rebase or bisection there, so that
     /// changing it would make the worktree and its branch differ.
     CheckedOut(BString),
-    /// The remote did not send all objects. Neither refs nor the boundary of a shallow repository
-    /// were changed.
+    /// The remote did not send all objects. If the fetch fails with this, neither refs nor the
+    /// boundary of a shallow repository were changed.
     Incomplete,
     /// Writing the received objects failed.
     Pack(BoxError),

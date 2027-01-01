@@ -233,6 +233,9 @@
 //! for what is sent. A remote that lacks the history past the boundary refuses the push, or takes
 //! the boundary, as its `receive.shallowUpdate` says.
 //!
+//! The boundary is the one that gix knows. If it changed since the repository was opened, such as
+//! by a [`fetch`](crate::fetch) with a depth, open the repository again before you push.
+//!
 //! # Git LFS
 //!
 //! `git-lfs` installs a `pre-push` hook, and that hook is what sends the content of LFS files: a

@@ -48,10 +48,14 @@
 //!   as they share it with what is fetched.
 //! - An update is not a fast-forward if the old value is past the new boundary. So a refspec
 //!   without `+` may be rejected, but the boundary stays changed then.
-//! - The remote is always asked, even if all refs have its values already.
-//! - Tags that follow are fetched for the commits up to the new boundary.
+//! - The remote is asked even if all refs have its values already.
+//! - Tags that follow are fetched afterwards, without the depth.
 //! - From a remote that is shallow itself, the history ends at its boundary at the latest, also
-//!   with [`Depth::Full`].
+//!   with [`Depth::Full`]. In a repository that is not shallow, [`Depth::Deepen`] and
+//!   [`Depth::Full`] fail then, as a fetch without a depth does.
+//! - Shorter history does not free space: the objects stay until git's maintenance removes them.
+//! - Open the repository again before you [`push`](crate::push) or walk through history with gix,
+//!   which may still go by the boundary from before.
 //!
 //! There is nothing like the options `--shallow-since`, `--shallow-exclude` and `--update-shallow`
 //! of git, and [`clone`](crate::clone) and [`pull`](crate::pull) take no depth.
@@ -134,9 +138,12 @@
 //!   removed them. Only the refspecs of the caller count if there are any. git fetches such tags if
 //!   it finds them only after receiving the objects they point to, or after pruning.
 //! - `refs/remotes/<name>/HEAD` is also recorded if another ref could not be updated.
-//! - A depth applies to all refs that are fetched. If the remote has new values for some of them,
-//!   or new tags that follow, git applies it only to those, so the result depends on what happened
-//!   on the remote.
+//! - A depth applies to all refs that are fetched, and not to tags that follow. If the remote has
+//!   new values for some refs, or new tags that follow, git applies it only to those, so the
+//!   result depends on what happened on the remote.
+//! - A fetch with a depth succeeds if the remote has nothing that the refspecs match. git fails.
+//! - If the file `shallow` is a symbolic link, a new boundary takes its place. git writes to what
+//!   the link names.
 //! - Whether an update is a fast-forward goes by the history after a depth was applied. If that got
 //!   longer, git may still go by the one before, so that it rejects an update that it does the next
 //!   time.
@@ -348,16 +355,17 @@ pub enum Depth {
     Commits(NonZeroU32),
     /// This many commits more, like `git fetch --deepen`.
     ///
-    /// The remote counts from the ref with the shortest history of those that are fetched, and
-    /// gives **all of them** the depth that results. If `main` has five commits and `topic` has
-    /// one, `Deepen` with two leaves three commits of each, or more where they share history. To
-    /// have another depth for each, fetch them one by one with [`Prepare::refspecs()`].
+    /// The remote does the counting. One with git 2.54 or later counts from the ref with the
+    /// shortest history of those that are fetched, and gives **all of them** the depth that
+    /// results. If `main` has five commits and `topic` has one, `Deepen` with two leaves three
+    /// commits of each, or more where they share history. To have another depth for each, fetch
+    /// them one by one with [`Prepare::refspecs()`].
     ///
-    /// If the history of none of them ends at the boundary, everything is fetched. That is so in a
-    /// repository that is empty or not shallow.
+    /// If the history of none of them ends at the boundary, everything is fetched. In a repository
+    /// that is empty or not shallow, this is the same as no depth.
     Deepen(NonZeroU32),
     /// All that the remote has, like `git fetch --unshallow`. In a repository that is not shallow,
-    /// this changes nothing.
+    /// this is the same as no depth.
     Full,
 }
 
@@ -597,11 +605,33 @@ impl Prepare<'_> {
             &settings,
             &updater.refs,
             repo.object_hash(),
-            &has_object,
+            // A depth is for what was asked for. The remote would count from a tag that follows
+            // too, so that a new one on an old commit shortens the history.
+            depth.is_none().then_some(&has_object as _),
         )?;
         update::check_not_checked_out(&map, &updater.refs, &updater.in_use)?;
         let remote_head = RemoteHead::new(repo, &remote, &settings, &remote_refs);
         updater.check_committer(&map, &settings, remote_head.as_ref())?;
+
+        // What follows by what is known already. Without a depth, `map` has these.
+        let fetched: HashSet<ObjectId> = map.iter().map(|mapping| mapping.id).collect();
+        let first_tags: HashSet<BString> = if depth.is_some() && settings.follows_tags() {
+            let refs = &updater.refs;
+            map::following_tags(
+                &remote_refs,
+                &settings,
+                refs,
+                &map,
+                &has_object,
+                &fetched,
+                &[],
+            )
+            .into_iter()
+            .map(|mapping| mapping.remote)
+            .collect()
+        } else {
+            HashSet::new()
+        };
 
         let mut known: HashSet<ObjectId> = updater.refs.ids().collect();
         let mut receiver = Receiver {
@@ -639,8 +669,10 @@ impl Prepare<'_> {
                 &HashSet::new(),
                 &pruned,
             );
+            // The order in which git writes them to `FETCH_HEAD`.
+            tags.sort_by_key(|mapping| !first_tags.contains(&mapping.remote));
         }
-        known.extend(map.iter().map(|mapping| mapping.id));
+        known.extend(fetched);
         let (_keep_tags, tags_error) = match receiver.get(&tags, &known, false) {
             Ok(keep) => (keep, None),
             Err(Error::Interrupted) => return Err(Error::Interrupted),
@@ -904,7 +936,8 @@ impl Receiver<'_> {
         // Nothing else can change the boundary while objects are received for it.
         let shallow = Locked::acquire(self.repo).map_err(Error::Shallow)?;
         self.boundary = shallow.boundary().clone();
-        if depth == Depth::Full && self.boundary.is_empty() {
+        // There is no history to extend. Asked for more, a remote with git 2.54 would limit it.
+        if self.boundary.is_empty() && !matches!(depth, Depth::Commits(_)) {
             drop(shallow);
             return self.get(map, known, include_tag);
         }
@@ -931,6 +964,7 @@ impl Receiver<'_> {
             self.should_interrupt,
         )?;
         let boundary = copy.read().map_err(Error::Shallow)?;
+        check_boundary(self.repo, boundary.without(&self.boundary))?;
 
         // Refs that are not fetched may lead to a commit that is no longer at the boundary too, so
         // what it leads to has to be there. No ref is known to be complete, as what was known goes
@@ -952,6 +986,28 @@ impl Receiver<'_> {
         self.boundary = boundary;
         Ok(keep)
     }
+}
+
+/// Fail if one of the `added` commits cannot be at the boundary of `repo`: git could not use the
+/// repository then.
+fn check_boundary(
+    repo: &gix::Repository,
+    added: impl Iterator<Item = ObjectId>,
+) -> Result<(), Error> {
+    for id in added {
+        // One that is not there does no harm.
+        let is_commit = id.kind() == repo.object_hash()
+            && repo
+                .try_find_header(id)
+                .map_err(|err| Error::Objects(err.into()))?
+                .is_none_or(|header| header.kind().is_commit());
+        if !is_commit {
+            return Err(Error::Protocol(format!(
+                "the history cannot end at {id}, which is not a commit"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The ids that `map` has, each once.

@@ -410,7 +410,7 @@ impl Prepare {
                 &settings,
                 &updater.refs,
                 repo.object_hash(),
-                &|_| false,
+                Some(&|_| false),
             )?
         };
         let choice =

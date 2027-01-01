@@ -62,7 +62,7 @@ let outcome = gitperoxide::fetch::prepare(&repo, "origin".into())
 `refspecs(["main", "+refs/heads/*:refs/x/*"])` fetches what these say instead. The
 remote-tracking refs of what is fetched are updated too. `fetch::prepare_url(&repo, url)` fetches
 from a URL that need not be configured. `depth(Depth::Commits(n))` limits the history, and
-`Depth::Deepen(n)` and `Depth::Full` extend it again.
+`Depth::Deepen(n)` and `Depth::Full` extend it again. See `Depth` for how the remote counts.
 
 `execute()` fails without having changed a ref, or returns an `Outcome` with the status of every
 ref. One that was not updated does not stop the others, so look at `Outcome::is_complete()`. Every

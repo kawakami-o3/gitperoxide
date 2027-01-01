@@ -286,8 +286,9 @@ impl Server {
             .count()
     }
 
-    /// Leave `capabilities` out of advertisements of protocol v0 and v1 from now on, as a remote
-    /// that does not support them would. `git http-backend` always advertises some of them.
+    /// Leave `capabilities` out of advertisements from now on, as a remote that does not support
+    /// them would. Of protocol v2, these are the features of `fetch`. `git http-backend` always
+    /// advertises some of them.
     pub fn hide_capabilities(&self, capabilities: &[&str]) {
         *self
             .shared
@@ -717,7 +718,8 @@ fn first_packet_line(data: &[u8]) -> Option<&[u8]> {
 }
 
 /// Remove `hidden` capabilities from an advertisement (`info/refs`): they follow the
-/// NUL of the first ref line, after the service line and its flush packet.
+/// NUL of the first ref line, after the service line and its flush packet. Those of protocol v2
+/// are in the line of `fetch`.
 fn hide_capabilities(body: Vec<u8>, hidden: &[String]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len());
     let mut rest = body.as_slice();
@@ -750,7 +752,18 @@ fn hide_capabilities(body: Vec<u8>, hidden: &[String]) -> Vec<u8> {
                 out.extend_from_slice(format!("{:04x}", new_payload.len() + 4).as_bytes());
                 out.extend_from_slice(&new_payload);
             }
-            _ => out.extend_from_slice(line),
+            _ => match payload.strip_prefix(b"fetch=") {
+                Some(features) => {
+                    let features = String::from_utf8_lossy(features);
+                    let kept: Vec<&str> = features
+                        .split_whitespace()
+                        .filter(|feature| !hidden.iter().any(|h| h == feature))
+                        .collect();
+                    let line = format!("fetch={}\n", kept.join(" "));
+                    out.extend_from_slice(format!("{:04x}{line}", line.len() + 4).as_bytes());
+                }
+                None => out.extend_from_slice(line),
+            },
         }
     }
     out.extend_from_slice(rest);
