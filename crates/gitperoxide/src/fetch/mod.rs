@@ -49,7 +49,10 @@
 //! - An update is not a fast-forward if the old value is past the new boundary. So a refspec
 //!   without `+` may be rejected, but the boundary stays changed then.
 //! - The remote is asked even if all refs have its values already.
-//! - Tags that follow are fetched afterwards, without the depth.
+//! - Tags that follow are fetched afterwards, without the depth. With [`Depth::Commits`] and
+//!   [`Depth::Deepen`], a tag is left out if that would bring history that the depth leaves out,
+//!   which git limits for the tag too. That happens for a commit that is there without its
+//!   history, such as after an interrupted fetch. A later fetch without a depth gets the tag.
 //! - From a remote that is shallow itself, the history ends at its boundary at the latest, also
 //!   with [`Depth::Full`]. In a repository that is not shallow, [`Depth::Deepen`] and
 //!   [`Depth::Full`] fail then, as a fetch without a depth does.
@@ -175,7 +178,7 @@ pub(crate) mod receive;
 pub(crate) mod settings;
 mod update;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -673,6 +676,12 @@ impl Prepare<'_> {
             tags.sort_by_key(|mapping| !first_tags.contains(&mapping.remote));
         }
         known.extend(fetched);
+        let mut left_out = Vec::new();
+        if matches!(depth, Some(Depth::Commits(_) | Depth::Deepen(_)))
+            && !receiver.boundary.is_empty()
+        {
+            left_out = receiver.leave_out_incomplete(&mut tags, &mut known)?;
+        }
         let (_keep_tags, tags_error) = match receiver.get(&tags, &known, false) {
             Ok(keep) => (keep, None),
             Err(Error::Interrupted) => return Err(Error::Interrupted),
@@ -700,6 +709,7 @@ impl Prepare<'_> {
         let pruned = if settings.prune {
             // A tag that could not be fetched again stays.
             let mut kept = map.clone();
+            kept.extend(left_out);
             if tags_error.is_some() {
                 kept.extend(tags.iter().cloned());
             }
@@ -922,6 +932,46 @@ impl Receiver<'_> {
         let (ids, known) = (ids, known.iter().copied());
         connected::check(self.repo, ids, known, &self.boundary, self.should_interrupt)?;
         Ok(keep)
+    }
+
+    /// Remove the `tags` that point to something whose history is not all there, and return them.
+    /// What the others point to is added to `known`, so that the remote does not send it again.
+    fn leave_out_incomplete(
+        &self,
+        tags: &mut Vec<Mapping>,
+        known: &mut HashSet<ObjectId>,
+    ) -> Result<Vec<Mapping>, Error> {
+        let peeled: HashMap<&BStr, ObjectId> = self
+            .remote_refs
+            .iter()
+            .filter_map(|entry| Some((entry.name.as_bstr(), entry.peeled?)))
+            .collect();
+        let target = |tag: &Mapping| *peeled.get(tag.remote.as_bstr()).unwrap_or(&tag.id);
+        let is_complete = |ids: Vec<ObjectId>, known: &HashSet<ObjectId>| {
+            let known = known.iter().copied();
+            match connected::check(self.repo, ids, known, &self.boundary, self.should_interrupt) {
+                Ok(()) => Ok(true),
+                Err(Stop::Incomplete) => Ok(false),
+                Err(Stop::Interrupted) => Err(Error::Interrupted),
+            }
+        };
+        // Mostly all are complete, which takes one walk.
+        let targets: Vec<ObjectId> = tags.iter().map(target).collect();
+        if is_complete(targets.clone(), known)? {
+            known.extend(targets);
+            return Ok(Vec::new());
+        }
+        let mut left_out = Vec::new();
+        for tag in std::mem::take(tags) {
+            let id = target(&tag);
+            if is_complete(vec![id], known)? {
+                known.insert(id);
+                tags.push(tag);
+            } else {
+                left_out.push(tag);
+            }
+        }
+        Ok(left_out)
     }
 
     /// As [`Receiver::get()`], with the history of what `map` leads to limited to `depth`, or

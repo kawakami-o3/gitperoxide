@@ -1,6 +1,7 @@
 //! Fetches that limit or extend the history: compared with `git fetch`, and where gitperoxide does
 //! something else on purpose.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,6 +111,23 @@ fn assert_clean(repo: &Repo, what: &str) {
         let name = name.to_string_lossy().into_owned();
         assert!(!name.starts_with(".tmp"), "{what}: {name}");
     }
+}
+
+/// The packs, and how many objects each has.
+fn packs(repo: &Repo) -> BTreeMap<String, usize> {
+    std::fs::read_dir(repo.git_dir.join("objects/pack"))
+        .expect("readable directory")
+        .map(|entry| entry.expect("readable entry").file_name())
+        .filter_map(|name| name.into_string().ok())
+        .filter(|name| name.ends_with(".idx"))
+        .map(|name| {
+            let path = format!(".git/objects/pack/{name}");
+            let listed = repo.git(&["verify-pack", "-v", &path]);
+            let is_object = |line: &&str| line.split(' ').next().is_some_and(|id| id.len() == 40);
+            let count = listed.lines().filter(is_object).count();
+            (name, count)
+        })
+        .collect()
 }
 
 fn run(repo: &Repo, depth: Option<Depth>) -> Result<Outcome, Error> {
@@ -433,8 +451,6 @@ fn a_depth_is_for_all_refs_that_are_fetched() {
     }
 }
 
-/// The remote counts from the ref with the shortest history. Of refs without new values, git
-/// deepens all too.
 /// The remote would count from a new tag on an old commit, and shorten the history.
 #[test]
 fn tags_that_follow_do_not_count() {
@@ -471,6 +487,8 @@ fn tags_that_follow_do_not_count() {
     }
 }
 
+/// The remote counts from the ref with the shortest history. Of refs without new values, git
+/// deepens all too.
 #[test]
 fn deepening_counts_from_the_shortest_history() {
     for version in ["0", "2"] {
@@ -499,6 +517,81 @@ fn deepening_counts_from_the_shortest_history() {
             }
             git::fsck(&own.path);
         }
+    }
+}
+
+/// As long as a commit is there without its history, such as after an interrupted fetch, the remote
+/// would send all of that with a tag for it. git limits the history of the tag too.
+#[test]
+fn tags_that_follow_do_not_bring_what_a_depth_leaves_out() {
+    for version in ["0", "2"] {
+        for annotated in [false, true] {
+            let what = format!("v{version} {annotated}");
+            let f = Fixture::new(Format::Sha1, version);
+            f.srv.git(&["tag", "-d", "old", "tip"]);
+            let tag: &[&str] = match annotated {
+                true => &["tag", "-a", "-m", "new", "new", "main"],
+                false => &["tag", "new", "main"],
+            };
+            f.srv.git(tag);
+            let remote = "fetch = +refs/heads/main:refs/remotes/origin/main\nprune = true\n\
+                          fetch = +refs/old/*:refs/tags/*\n";
+            let own = f.client_with("own", remote);
+            own.git(&[
+                "fetch",
+                "--quiet",
+                "--depth=1",
+                "--no-tags",
+                "origin",
+                "main",
+            ]);
+            own.git(&["update-ref", "-d", MAIN]);
+            std::fs::remove_file(own.git_dir.join("shallow")).expect("remove it");
+            f.srv.commit("refs/heads/main", "c6");
+            f.srv.commit("refs/heads/main", "c7");
+            // A tag that is pruned and cannot be fetched again stays.
+            let other = own.commit("refs/heads/other", "other");
+            own.git(&["tag", "new", "other"]);
+
+            for depth in [commits(1), deepen(1)] {
+                let outcome = run(&own, Some(depth)).expect("fetched");
+                assert!(outcome.is_complete(), "{what}");
+                assert!(outcome.pruned.is_empty(), "{what}");
+                assert_eq!(own.id("new"), other, "{what}");
+                let parent = git::output(&own.path, &["cat-file", "-e", &f.srv.id("new~1")]);
+                assert!(!parent.status.success(), "{what}");
+            }
+            own.git(&["tag", "-d", "new"]);
+            run(&own, Some(Depth::Full)).expect("fetched");
+            assert_eq!(own.id("new"), f.srv.id("new"), "{what}");
+            assert_eq!(history(&own, "new"), "c5 c4 c3 c2 c1", "{what}");
+            assert_clean(&own, &what);
+            git::fsck(&own.path);
+        }
+    }
+}
+
+/// The remote does not send again what is past the boundary.
+#[test]
+fn tags_that_follow_use_what_is_past_the_boundary() {
+    for version in ["0", "2"] {
+        let f = Fixture::new(Format::Sha1, version);
+        let own = f.client("own");
+        run(&own, None).expect("fetched");
+        run(&own, Some(commits(1))).expect("fetched");
+        f.srv.git(&["tag", "-a", "-m", "new", "new", "main~1"]);
+        f.srv.commit("refs/heads/main", "c6");
+        let before = packs(&own);
+        run(&own, Some(commits(1))).expect("fetched");
+        assert_eq!(history(&own, "new"), "c4 c3 c2 c1", "v{version}");
+        // That of the tag has nothing else.
+        let new: Vec<usize> = packs(&own)
+            .into_iter()
+            .filter(|(name, _)| !before.contains_key(name))
+            .map(|(_, count)| count)
+            .collect();
+        assert!(new.contains(&1), "v{version}: {new:?}");
+        git::fsck(&own.path);
     }
 }
 
