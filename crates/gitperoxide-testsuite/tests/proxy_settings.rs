@@ -467,7 +467,7 @@ fn with_helper<T>(f: &Fixture, password: &str, run: impl FnOnce(&str) -> T) -> (
     std::fs::write(&log, "").expect("empty the log");
     let script = f.dir.path().join("helper.sh");
     let text = format!(
-        "#!/bin/sh\n{{ echo \"$1\"; sort | grep -v '^capability\\|^wwwauth\\|^$'; }} >> '{}'\n\
+        "#!/bin/sh\n{{ echo \"action $1\"; cat; }} >> '{}'\n\
          [ \"$1\" != get ] || echo 'password={password}'\n",
         git::shell_path(&log)
     );
@@ -477,7 +477,29 @@ fn with_helper<T>(f: &Fixture, password: &str, run: impl FnOnce(&str) -> T) -> (
         quoted(&git::credential_helper(&script))
     );
     let result = run(&config);
-    (result, std::fs::read_to_string(&log).expect("read the log"))
+    let log = std::fs::read_to_string(&log).expect("read the log");
+    // Each action, and what it was given, which git and gix write in another order.
+    let mut calls: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in log.lines() {
+        if let Some(action) = line.strip_prefix("action ") {
+            calls.push((action, Vec::new()));
+        } else if !line.is_empty()
+            && !line.starts_with("capability")
+            && !line.starts_with("wwwauth")
+            && let Some((_, given)) = calls.last_mut()
+        {
+            given.push(line);
+        }
+    }
+    let mut log = String::new();
+    for (action, mut given) in calls {
+        given.sort_unstable();
+        log.push_str(&format!("{action}\n"));
+        for line in given {
+            log.push_str(&format!("{line}\n"));
+        }
+    }
+    (result, log)
 }
 
 fn quoted(value: &str) -> String {
