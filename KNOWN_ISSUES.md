@@ -288,7 +288,7 @@ The reqwest backend of gix 0.91 ignores `http.proxy` (#3015).
   - git has the credential helpers store or erase a password that is in the URL of a proxy, too.
     gitperoxide does so only with what they gave.
   - A SOCKS 5 proxy that takes only connections without a login refuses one with a user name. git
-    connects. The user name, the password and the host of the remote can have about 245 bytes
+    connects. The user name, the password and the host of the remote can have about 230 bytes
     together.
   - A proxy must answer a CONNECT request with the status 200. git takes any from 200 to 299.
   - In `no_proxy`, IPv6 addresses in brackets or not in their short form and networks of them count

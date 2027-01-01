@@ -121,7 +121,8 @@
 //!   the client can be given the address in [`Prepare::with_http_client()`].
 //!
 //! For an `http://` URL, the settings of TLS that cannot be followed do not fail the connection, as
-//! git does not use them either. Instead, no redirect is followed, which may lead to https.
+//! git does not use them either. Instead, no redirect is followed, which may lead to https. This
+//! does not hold for `http.proxySSLCert` and `http.proxySSLCAInfo`, which git uses for the proxy.
 //!
 //! [`Prepare::skip_tls_settings()`] passes over the settings of TLS. Applications that choose the
 //! certificates to trust themselves need it.
@@ -630,8 +631,8 @@ impl<'repo> Prepare<'repo> {
         self
     }
 
-    /// Neither follow nor refuse git's settings of proxies, except where one has no value, on which
-    /// git fails. Off by default.
+    /// Neither follow nor refuse git's settings of proxies, except for values on which git fails
+    /// as it reads them. Off by default.
     ///
     /// The HTTP client then chooses the proxy by itself: what [`Prepare::with_http_client()`]
     /// sets, or what reqwest finds in variables like `https_proxy` and, with its feature

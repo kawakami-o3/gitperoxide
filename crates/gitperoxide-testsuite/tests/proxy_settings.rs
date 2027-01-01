@@ -725,8 +725,10 @@ fn every_operation_uses_the_proxy_of_its_remote() {
         assert!(!ended.asked.is_empty(), "{own} {output}");
         assert_eq!(ended.asked[0], git.asked[0], "{own}");
         let env = [(OPTIONS, "skip-proxy")];
+        let before = f.http.requests().len();
         let (skipped, output) = f.run(By::Own, own, direct, config, &env);
         assert!(skipped.asked.is_empty(), "{own} {output}");
+        assert!(f.http.requests().len() > before, "{own} {output}");
         // The repository of the server does not take pushes over http without a user.
         if own == "fetch" {
             assert!(ended.success && git.success, "{own} {output}");
@@ -752,6 +754,7 @@ fn every_operation_uses_the_proxy_of_its_remote() {
     );
     let (own, output) = f.run(By::Own, "push origin", HTTP, &config, &[]);
     assert!(!own.success && own.asked.is_empty(), "{own:?} {output}");
+    assert!(output.contains("http.proxy has a scheme"), "{output}");
 
     let given = [
         ("GIT_CONFIG_COUNT", "1"),
