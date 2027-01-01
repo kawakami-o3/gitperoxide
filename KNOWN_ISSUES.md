@@ -278,11 +278,19 @@ The reqwest backend of gix 0.91 ignores `http.proxy` (#3015).
     them once the proxy asks, with the strongest method it offers. So a proxy that does not ask, or
     that has a stronger method, gets a password that git would not send, unless
     `http.proxyAuthMethod` is `basic`.
+  - A proxy that does not take the method basic, but only digest, NTLM or Negotiate, cannot be used
+    with a user name.
+  - Unless `http.proxyAuthMethod` is `basic`, a password from a credential helper that a proxy
+    refuses is not erased, as the proxy may want another method.
   - After a redirect from http to another host over http, reqwest does not send the user name and
     password to the proxy again, which then refuses the request. Use the URL to which the remote
     redirects.
-  - git stores a password that is in the URL of a proxy with the credential helpers. gitperoxide
-    stores only what they gave.
+  - git has the credential helpers store or erase a password that is in the URL of a proxy, too.
+    gitperoxide does so only with what they gave.
+  - A SOCKS 5 proxy that takes only connections without a login refuses one with a user name. git
+    connects. The user name, the password and the host of the remote can have about 245 bytes
+    together.
+  - A proxy must answer a CONNECT request with the status 200. git takes any from 200 to 299.
   - In `no_proxy`, IPv6 addresses in brackets or not in their short form and networks of them count
     too. Some versions of curl do not find these.
   - An empty host (`http://`) is an error. git connects without a proxy.

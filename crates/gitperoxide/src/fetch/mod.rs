@@ -346,7 +346,8 @@ impl Prepare<'_> {
         self
     }
 
-    /// Neither follow nor refuse git's settings of proxies. Off by default.
+    /// Neither follow nor refuse git's settings of proxies, except where one has no value, on which
+    /// git fails. Off by default.
     ///
     /// The HTTP client then chooses the proxy by itself: what [`Prepare::with_http_client()`]
     /// sets, or what reqwest finds in variables like `https_proxy` and, with its feature

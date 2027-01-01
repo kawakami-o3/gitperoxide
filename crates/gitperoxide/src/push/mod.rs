@@ -114,9 +114,9 @@
 //!   `http.sslCertType` or `http.sslKeyType` other than `PEM`, and paths below `%(prefix)/`,
 //! - with `native-tls`, keys that are not in PKCS #8 (`BEGIN PRIVATE KEY`), and `tlsv1.3` on macOS.
 //!   There, it reads RSA keys only, and others are an [`Error::Configure`],
-//! - settings of TLS where a proxy over https is used for the remote, and `http.proxySSLCert` and
-//!   `http.proxySSLCAInfo` with such a proxy for any, as the client has one set of settings for
-//!   the remote and the proxy, where git has two,
+//! - settings of TLS, also `http.proxySSLCert` and `http.proxySSLCAInfo`, where a proxy over https
+//!   is used for the remote, as the client has one set of settings for both, where git has two. If
+//!   such a proxy could only be used after a redirect, no redirect is followed instead,
 //! - `http.curloptResolve`. An empty `http.<url>.curloptResolve` for the URL takes it back, and
 //!   the client can be given the address in [`Prepare::with_http_client()`].
 //!
@@ -140,8 +140,9 @@
 //!   settings of sizes, retries and connections.
 //!
 //! The variables without an equal in gix, `GIT_SSL_CERT`, `GIT_SSL_KEY`, `GIT_SSL_CAPATH`,
-//! `GIT_SSL_CERT_TYPE`, `GIT_SSL_KEY_TYPE` and `GIT_SSL_CERT_PASSWORD_PROTECTED`, are read from the
-//! environment of the process, also if the repository was opened without permission to read it.
+//! `GIT_SSL_CERT_TYPE`, `GIT_SSL_KEY_TYPE`, `GIT_SSL_CERT_PASSWORD_PROTECTED`, `GIT_PROXY_SSL_CERT`
+//! and `GIT_PROXY_SSL_CAINFO`, are read from the environment of the process, also if the repository
+//! was opened without permission to read it.
 //! An override of `gitoxide.http.sslNoVerify` at the opening of the repository
 //! (`gix::open::Options::config_overrides()`) counts more than `GIT_SSL_NO_VERIFY`, and with
 //! `false` leaves the decision to `http.sslVerify`. Do not write it with `config_snapshot_mut()`,
@@ -159,16 +160,22 @@
 //! 1. `remote.<name>.proxy`. For a push to a URL, `<name>` is the URL as it is given,
 //! 2. `http.proxy`, or `http.<url>.proxy` for the URL,
 //! 3. the variable `https_proxy` or `HTTPS_PROXY` for an `https://` URL, and `http_proxy` for an
-//!    `http://` one (`HTTP_PROXY` is not read),
+//!    `http://` one (`HTTP_PROXY` is not read, except on Windows),
 //! 4. the variable `all_proxy` or `ALL_PROXY`.
 //!
-//! It is also used for where a redirect leads. Without any, a redirect from http to https uses
-//! `https_proxy`. A proxy of the system, as set in macOS or Windows, is not used, as with git.
+//! The same proxy is used after a redirect. If none is set, a redirect from http to https uses
+//! `https_proxy`. Where that cannot be used, no redirect is followed. A proxy of the system, as set
+//! in macOS or Windows, is not used, as with git.
+//!
+//! The variables are read when the repository is opened. With options that do not permit it, such
+//! as `gix::open::Options::isolated()`, they are not used, and the connection is direct without a
+//! setting.
 //!
 //! The value is `[<scheme>://][<user>[:<password>]@]<host>[:<port>]`, with the schemes `http` (the
 //! default), `https`, `socks4` or `socks`, `socks4a`, `socks5` and `socks5h`. The port is 1080, or
-//! 443 for `https`, if there is none. Another value is an [`Error::Configure`]. Without a feature
-//! that enables TLS, connections through a proxy other than an `http` one fail.
+//! 443 for `https`, if there is none. Another value is an [`Error::Configure`], or an
+//! [`Error::Unsupported`] if it is not ASCII. Without a feature that enables TLS, connections
+//! through a proxy other than an `http` one fail.
 //!
 //! No proxy is used for the hosts of `no_proxy` or `NO_PROXY`, separated by commas: names, which
 //! include those below them, addresses, networks (`10.0.0.0/8`), or `*` alone for all.
@@ -176,17 +183,20 @@
 //! The user name and password are sent to an HTTP proxy **with the method basic from the first
 //! request on**. git waits until the proxy asks, and then chooses the strongest method, unless
 //! `http.proxyAuthMethod` (`remote.<name>.proxyAuthMethod`, `GIT_HTTP_PROXY_AUTHMETHOD`) is
-//! `basic`. With `digest`, `negotiate` or `ntlm` there, a proxy with a user name is an
-//! [`Error::Unsupported`]. So are a user name for SOCKS 4 and the path of a Unix socket.
+//! `basic`. **A proxy that does not take basic cannot be used with a user name**: it is an
+//! [`Error::Unsupported`] with `digest`, `negotiate` or `ntlm` in this setting, and an
+//! [`Error::Authentication`] once the proxy refuses it otherwise. Also unsupported are a user name
+//! for SOCKS 4 and the path of a Unix socket.
 //!
 //! For a user name without a password, [`Prepare::with_credential_helpers()`] has the credential
 //! helpers asked, as git does. The callback of [`Prepare::with_credentials()`] is not called for a
 //! proxy, and the operation fails with [`Error::Authentication`].
 //!
-//! To choose the proxy in the application, override the setting that counts when the repository is
-//! opened, with `remote.<name>.proxy=<value>` in `gix::open::Options::config_overrides()`. An
-//! empty `gitoxide.http.noProxy` there takes the place of `no_proxy`. Or leave it to the client
-//! with [`Prepare::skip_proxy_settings()`].
+//! To choose the proxy in the application, open the repository with an override
+//! (`gix::open::Options::config_overrides()`): `remote.<name>.proxy=<value>` for a remote with a
+//! name, and `http.<url>.proxy=<value>` with the URL after rewriting for a push to a URL, for which
+//! the former would make a remote of that name. An empty `gitoxide.http.noProxy` takes the place of
+//! `no_proxy`. Or leave it to the client with [`Prepare::skip_proxy_settings()`].
 //!
 //! # Submodules
 //!
@@ -620,7 +630,8 @@ impl<'repo> Prepare<'repo> {
         self
     }
 
-    /// Neither follow nor refuse git's settings of proxies. Off by default.
+    /// Neither follow nor refuse git's settings of proxies, except where one has no value, on which
+    /// git fails. Off by default.
     ///
     /// The HTTP client then chooses the proxy by itself: what [`Prepare::with_http_client()`]
     /// sets, or what reqwest finds in variables like `https_proxy` and, with its feature

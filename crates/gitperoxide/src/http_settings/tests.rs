@@ -404,3 +404,26 @@ fn blocks_of_pem_are_found_among_other_text() {
     let text = format!("-----BEGIN EC PARAMETERS-----\nAA\n-----END EC PARAMETERS-----\n{sec1}");
     assert!(Key::find(text.as_bytes()) == Some(Key::Other(sec1.into())));
 }
+
+/// `config_snapshot_mut()` writes to the section of the variables, and to others of that source.
+#[test]
+fn only_the_sections_of_variables_have_their_values() {
+    let var = |name: &str| (name == "https_proxy").then(|| "v:1".into());
+    let value = BString::from("v:1");
+    for (source, section, value, expected) in [
+        (Source::EnvOverride, GIX_HTTPS, &value, true),
+        (Source::EnvOverride, GIX_HTTPS, &"w:1".into(), false),
+        (Source::EnvOverride, ("http", None), &value, false),
+        (
+            Source::EnvOverride,
+            ("http", Some("https://h.example")),
+            &value,
+            false,
+        ),
+        (Source::Api, GIX_HTTPS, &value, false),
+    ] {
+        let meta = gix::config::file::Metadata::from(source);
+        let found = is_variable(&meta, section, "proxy", Some(value), &var);
+        assert_eq!(found, expected, "{source:?} {section:?} {value}");
+    }
+}

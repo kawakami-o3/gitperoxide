@@ -202,7 +202,7 @@ pub(crate) fn target(
             (Some(proxies), reason)
         }
     };
-    let tls = match tls_client(config, tls, context, proxies.as_ref(), url.host()) {
+    let tls = match tls_client(config, tls, context, proxies.as_ref(), &url) {
         Ok((tls, reason)) => {
             not_followed = not_followed.or(reason);
             tls
@@ -237,7 +237,7 @@ fn tls_client(
     mut tls: Collected,
     context: &Context<'_>,
     proxies: Option<&proxy::Settings>,
-    host: Option<&str>,
+    url: &gix::Url,
 ) -> Result<(Option<tls::Client>, Option<String>), Failure> {
     if context.skip_tls {
         return Ok((None, None));
@@ -260,7 +260,7 @@ fn tls_client(
                     material.settings.join(", ")
                 )
             };
-            match proxies.over_tls(host) {
+            match proxies.over_tls(url) {
                 Some(proxy::Use::Remote) => return Err(Failure::Unsupported(reason())),
                 Some(proxy::Use::Redirects) => not_followed = Some(reason()),
                 None => {}
@@ -477,6 +477,7 @@ pub(crate) fn connect(
         Some(server) => Some(ProxyLogin::get(config, server, credentials)?),
         None => None,
     };
+    let only_basic = (proxies.as_ref()).is_some_and(proxy::Settings::only_basic);
     let has_proxy = (proxies.as_ref()).is_some_and(proxy::Settings::has_proxy);
     let mut transport = gix::protocol::transport::client::blocking_io::connect::connect(
         url.clone(),
@@ -561,9 +562,10 @@ pub(crate) fn connect(
         } else if auth_failed || err.is_unauthenticated() {
             Error::Authentication(redact::error(err))
         } else if has_proxy && let Some(refusal) = refusal_by_proxy(&err) {
-            // Like git, keep the password otherwise. It may be right: reqwest does not send it
-            // again after a redirect to another host over http.
-            if refusal == Refusal::Tunnel
+            // Keep the password otherwise, which may be right: the proxy may want another method,
+            // or reqwest did not send it again after a redirect to another host over http.
+            if only_basic
+                && refusal == Refusal::Tunnel
                 && let Some(login) = proxy_login.take()
             {
                 login.erase();
@@ -658,7 +660,7 @@ impl ProxyLogin {
                     },
                 next,
             }) => {
-                server.set_login(username, password);
+                server.set_login(username, password).map_err(Error::from)?;
                 Ok(ProxyLogin { helpers, next })
             }
             Some(_) => Err(Error::Authentication(
@@ -707,7 +709,10 @@ struct RefusedByProxy(BoxError);
 
 impl std::fmt::Display for RefusedByProxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the proxy asks for a user name and password other than those it got, if any")
+        f.write_str(
+            "a proxy refused the user name and password, got none, or does not take them with the \
+             method basic",
+        )
     }
 }
 

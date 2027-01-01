@@ -1,14 +1,17 @@
 //! An HTTP and SOCKS proxy that records what it is asked for.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::server::base64;
 use crate::tls::{ServerOptions, TestCa};
+
+/// How long a connection stays open without data.
+const IDLE: Duration = Duration::from_secs(60);
 
 /// What a proxy was asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,17 +75,22 @@ impl Proxy {
                     let shared = Arc::clone(&shared);
                     let tls = tls.clone();
                     std::thread::spawn(move || {
-                        stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
+                        stream.set_read_timeout(Some(IDLE)).ok();
                         let Ok(socket) = stream.try_clone() else {
                             return;
                         };
                         match tls.map(rustls::ServerConnection::new) {
                             Some(Ok(tls)) => {
-                                serve(&shared, rustls::StreamOwned::new(tls, stream), &socket);
+                                serve(
+                                    &shared,
+                                    rustls::StreamOwned::new(tls, stream),
+                                    &socket,
+                                    true,
+                                );
                             }
                             Some(Err(_)) => {}
                             None => {
-                                serve(&shared, stream, &socket);
+                                serve(&shared, stream, &socket, false);
                             }
                         }
                     });
@@ -142,7 +150,12 @@ fn text(bytes: Vec<u8>) -> String {
 }
 
 /// Serve one connection, of which `socket` is the one below any TLS.
-fn serve(shared: &Shared, mut client: impl Read + Write, socket: &TcpStream) -> Option<()> {
+fn serve(
+    shared: &Shared,
+    mut client: impl Read + Write,
+    socket: &TcpStream,
+    is_tls: bool,
+) -> Option<()> {
     let log = |what: String, login: Option<String>| {
         let mut asked = shared.asked.lock().expect("proxy log");
         asked.push(Asked { what, login });
@@ -274,20 +287,34 @@ fn serve(shared: &Shared, mut client: impl Read + Write, socket: &TcpStream) -> 
         .ok()?;
     let mut server = server;
     server.write_all(&first).ok()?;
+    if !is_tls {
+        server.set_read_timeout(Some(IDLE)).ok()?;
+        let (mut from, mut to) = (socket.try_clone().ok()?, server.try_clone().ok()?);
+        std::thread::spawn(move || {
+            std::io::copy(&mut from, &mut to).ok();
+            to.shutdown(Shutdown::Write).ok();
+        });
+        std::io::copy(&mut server, &mut client).ok();
+        return socket.shutdown(Shutdown::Write).ok();
+    }
     // In one thread, as a connection over TLS cannot be shared.
     let pause = Some(Duration::from_millis(2));
     socket.set_read_timeout(pause).ok()?;
     server.set_read_timeout(pause).ok()?;
     let mut buffer = [0; 16 * 1024];
-    loop {
+    let mut last = Instant::now();
+    while last.elapsed() < IDLE {
         if let Some(count) = some(client.read(&mut buffer))? {
             server.write_all(&buffer[..count]).ok()?;
+            last = Instant::now();
         }
         if let Some(count) = some(server.read(&mut buffer))? {
             client.write_all(&buffer[..count]).ok()?;
             client.flush().ok()?;
+            last = Instant::now();
         }
     }
+    None
 }
 
 /// How much was read: `Some(None)` if there is nothing at the moment, `None` at the end.

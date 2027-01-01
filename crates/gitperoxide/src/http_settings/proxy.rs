@@ -93,6 +93,7 @@ impl Collected {
                 })
                 .or_else(|| Some(("http.proxyAuthMethod".to_owned(), self.auth_method?))),
         };
+        let only_basic = matches!(&method, Some((_, method)) if method == "basic");
         let server = |name: &str, value: &BStr| -> Result<Server, Failure> {
             let server = Server::parse(name, value)?;
             if let Some((setting, method)) = &method
@@ -155,6 +156,7 @@ impl Collected {
         let settings = Settings {
             way,
             no_proxy: NoProxy(no_proxy.unwrap_or_default()),
+            only_basic,
         };
 
         let tls = self.tls.or_else(|| {
@@ -169,7 +171,7 @@ impl Collected {
         if let Some(setting) = tls {
             let reason =
                 format!("{setting}, as the HTTP client has no settings of TLS for a proxy alone");
-            match settings.over_tls(url.host()) {
+            match settings.over_tls(url) {
                 Some(Use::Remote) => return Err(Failure::Unsupported(reason)),
                 Some(Use::Redirects) => {
                     not_followed.get_or_insert(reason);
@@ -188,6 +190,8 @@ impl Collected {
 pub(crate) struct Settings {
     way: Way,
     no_proxy: NoProxy,
+    /// Whether the settings say that the login is for the method basic.
+    only_basic: bool,
 }
 
 enum Way {
@@ -208,14 +212,17 @@ pub(crate) enum Use {
 }
 
 impl Settings {
-    /// What a proxy to which the connection is over TLS is used for, if `host` is that of the
+    /// What a proxy to which the connection is over TLS is used for, if `url` is that of the
     /// remote.
-    pub(crate) fn over_tls(&self, host: Option<&str>) -> Option<Use> {
+    pub(crate) fn over_tls(&self, url: &gix::Url) -> Option<Use> {
+        // The client normalizes the host, such as `127.1`, before it chooses the way.
+        let is_direct = || {
+            reqwest::Url::parse(&url.to_bstring().to_str_lossy())
+                .is_ok_and(|url| self.no_proxy.has(&url))
+        };
         match &self.way {
             Way::Proxy(server) | Way::Redirected(server) if server.scheme != "https" => None,
-            Way::Proxy(_) if !host.is_some_and(|host| self.no_proxy.matches(host)) => {
-                Some(Use::Remote)
-            }
+            Way::Proxy(_) if !is_direct() => Some(Use::Remote),
             Way::Proxy(_) | Way::Redirected(_) => Some(Use::Redirects),
             Way::Direct => None,
         }
@@ -224,6 +231,12 @@ impl Settings {
     /// Whether a connection may go through a proxy.
     pub(crate) fn has_proxy(&self) -> bool {
         !matches!(self.way, Way::Direct)
+    }
+
+    /// Whether a refusal by the proxy says that the login is wrong, as it may otherwise want
+    /// another method, which git would use.
+    pub(crate) fn only_basic(&self) -> bool {
+        self.only_basic
     }
 
     /// The proxy if it has a user name without a password, for which git asks before it connects,
@@ -249,8 +262,7 @@ impl Settings {
         let proxy = server.url();
         let no_proxy = self.no_proxy.clone();
         builder.proxy(reqwest::Proxy::custom(move |to| {
-            let direct = (only_https && to.scheme() != "https")
-                || to.host_str().is_some_and(|host| no_proxy.matches(host));
+            let direct = (only_https && to.scheme() != "https") || no_proxy.has(to);
             (!direct).then(|| proxy.clone())
         }))
     }
@@ -300,13 +312,13 @@ impl Server {
             "socks4a" => "socks4a",
             "socks5" => "socks5",
             "socks5h" => "socks5h",
-            _ => return Err(invalid("has a scheme that git does not know for proxies")),
+            _ => return Err(invalid("has a scheme that is not one of a proxy")),
         };
         let socks = scheme.starts_with("socks");
         if fields.path.is_some() {
             return Err(match socks {
                 true => unsupported("has a path, which names a Unix socket"),
-                false => invalid("has a path, with which git fails"),
+                false => invalid("has a path"),
             });
         }
         let host = fields.host.ok_or_else(|| invalid("has no host"))?;
@@ -368,9 +380,19 @@ impl Server {
             login,
         };
         // A name made of numbers that is no address, for example.
-        reqwest::Url::parse(&server.url())
-            .map_err(|_| invalid("has an invalid host"))
-            .map(|_| server)
+        if reqwest::Url::parse(&server.url()).is_err() {
+            return Err(invalid("has an invalid host"));
+        }
+        match server.is_too_long() {
+            true => Err(invalid(TOO_LONG)),
+            false => Ok(server),
+        }
+    }
+
+    /// Whether the client may not read the URL, which it does as `http::Uri`, with a limit of
+    /// 65534 bytes.
+    fn is_too_long(&self) -> bool {
+        self.url().len() > 60_000
     }
 
     fn is_socks(&self) -> bool {
@@ -387,11 +409,16 @@ impl Server {
         format!("{}://{}@{}", self.protocol, encoded(user), self.host).into()
     }
 
-    pub(crate) fn set_login(&mut self, user: String, password: String) {
+    /// Use the login that a helper gave.
+    pub(crate) fn set_login(&mut self, user: String, password: String) -> Result<(), Failure> {
         self.login = Some(Login {
             user,
             password: Some(password),
         });
+        match self.is_too_long() {
+            true => Err(Failure::Configure(format!("the proxy {TOO_LONG}"))),
+            false => Ok(()),
+        }
     }
 
     /// The URL for the client. The login is in it, as that of SOCKS is taken from there only.
@@ -406,6 +433,8 @@ impl Server {
         format!("{}://{login}{}", self.scheme, self.address)
     }
 }
+
+const TOO_LONG: &str = "has a user name and password that are too long";
 
 fn encoded(text: &str) -> String {
     let mut out = String::new();
@@ -424,6 +453,11 @@ fn encoded(text: &str) -> String {
 struct NoProxy(BString);
 
 impl NoProxy {
+    /// Whether the host of `url`, as the client reads it, is among them.
+    fn has(&self, url: &reqwest::Url) -> bool {
+        url.host_str().is_some_and(|host| self.matches(host))
+    }
+
     /// Whether `host` is among them, as curl 8.14 finds it (`Curl_check_noproxy`).
     ///
     /// Unlike with curl, an IPv6 address may also be in brackets, in any of its forms, or a
@@ -480,13 +514,16 @@ fn matches_address(address: IpAddr, item: &[u8]) -> bool {
         return false;
     };
     let (network, bits) = match item.split_once('/') {
-        Some((network, bits)) if bits.bytes().all(|byte| byte.is_ascii_digit()) => {
-            match bits.parse::<u32>() {
-                Ok(bits) => (network, Some(bits)),
-                Err(_) => return false,
+        // curl reads the number with `atoi`.
+        Some((network, bits)) => {
+            let bits = bits.strip_prefix('+').unwrap_or(bits);
+            let end = bits.bytes().take_while(u8::is_ascii_digit).count();
+            match (bits.starts_with('-'), bits[..end].parse::<u32>()) {
+                (false, Ok(bits)) => (network, Some(bits)),
+                (false, Err(_)) if end == 0 => (network, None),
+                _ => return false,
             }
         }
-        Some(_) => return false,
         None => (item, None),
     };
     let network = network

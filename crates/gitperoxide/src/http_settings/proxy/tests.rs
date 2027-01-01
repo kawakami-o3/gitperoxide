@@ -79,6 +79,18 @@ fn errors_do_not_show_the_value() {
     }
 }
 
+/// The client would connect without a proxy.
+#[test]
+fn logins_that_make_the_url_too_long_are_refused() {
+    let long = "x".repeat(70_000);
+    assert_eq!(read(&format!("u:{long}@h")), "configure");
+    let Ok(mut server) = Server::parse("http.proxy", "u@h".into()) else {
+        panic!("valid without a password");
+    };
+    assert!(server.set_login("u".into(), "p".into()).is_ok());
+    assert!(server.set_login("u".into(), long).is_err());
+}
+
 #[test]
 fn helpers_are_asked_about_the_url_as_written() {
     let url = |value: &str| {
@@ -130,6 +142,11 @@ fn hosts_without_a_proxy_are_those_of_curl() {
         ("127.9.9.9", "127.9.9.9:1", false),
         ("127.9.9.9", ".9.9.9", false),
         ("127.9.9.9", "127.0.0.0/", false),
+        ("127.9.9.9", "127.9.9.9/", true),
+        ("127.9.9.9", "127.0.0.0/8x", true),
+        ("127.9.9.9", "127.0.0.0/+8", true),
+        ("127.9.9.9", "127.0.0.0/-8", false),
+        ("127.9.9.9", "127.0.0.0/99999999999", false),
         ("[::1]", "::1", true),
         ("[::1]", "::/0", false),
         // curl does not find these.
@@ -294,10 +311,6 @@ fn proxies_are_chosen_as_git_chooses_them() {
         (http, "[gitoxide \"https\"]\nproxy = c:1\n", "http://s:1 n"),
         (both, "[remote \"origin\"]\nproxy = c:1\n", "http://c:1 n"),
         (http, "[gitoxide \"http\"]\nnoProxy =\n", "http://s:1"),
-        // A setting that gix keeps in the section of the variables is still one, whatever its
-        // value is.
-        ("", "[http]\nproxy = v:1\n", "http://v:1 n"),
-        ("", "[http]\nproxy =\n", "-"),
     ] {
         let variables = [("https_proxy", "v:1"), ("no_proxy", "n")];
         let found = choose(S, text, overrides, &variables);
@@ -396,6 +409,13 @@ fn proxies_over_tls_have_no_settings_of_their_own() {
             "proxy = https://s:1\nproxySSLCAInfo = x",
             &[("no_proxy", "r.example")],
             "https://s:1 r.example !",
+        ),
+        // The client connects to 127.0.0.1, which is not in the list.
+        (
+            "https://127.1/r",
+            "proxy = https://s:1\nproxySSLCAInfo = x",
+            &[("no_proxy", "127.1")],
+            "unsupported",
         ),
         (
             "https://r.example/r",

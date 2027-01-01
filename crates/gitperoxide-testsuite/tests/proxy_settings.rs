@@ -487,34 +487,58 @@ fn quoted(value: &str) -> String {
 #[test]
 fn helpers_are_asked_for_a_missing_password() {
     let f = Fixture::new();
+    let run = |by, url: &str, config: &str, password: &str, env: &[(&str, &str)]| {
+        let operation = match by {
+            By::Git => "fetch --quiet origin",
+            By::Own => "fetch",
+        };
+        let env = [&[(OPTIONS, "helpers")], env].concat();
+        let ((ended, output), log) = with_helper(&f, password, |helper| {
+            let config = format!("{TRUST}{config}\n{helper}[credential]\nusername = x");
+            f.run(by, operation, url, &config, &env)
+        });
+        (ended, log, output)
+    };
     for (url, kind) in [(HTTP, "http"), (HTTPS, "https")] {
         for (password, success) in [("p", true), ("wrong", false)] {
-            let run = |by, helper: &str| {
-                let config =
-                    format!("{TRUST}proxy = u@{{login}}\n{helper}[credential]\nusername = x");
-                let env = [(OPTIONS, "helpers")];
-                let operation = match by {
-                    By::Git => "fetch --quiet origin",
-                    By::Own => "fetch",
-                };
-                f.run(by, operation, url, &config, &env)
-            };
-            let ((git, output), git_log) = with_helper(&f, password, |helper| run(By::Git, helper));
-            assert_eq!(git.success, success, "git: {kind} {password} {output}");
-            let ((own, output), own_log) = with_helper(&f, password, |helper| run(By::Own, helper));
-            assert_eq!(own, git, "{kind} {password} {output}");
-            let host = f.login.address();
-            let given = format!("host={host}\npassword={password}\nprotocol=http\nusername=u\n");
-            let mut expected = format!("get\nhost={host}\nprotocol=http\nusername=u\n");
-            // git erases what a proxy refused only if it was asked for a tunnel.
-            if success {
-                expected += &format!("store\n{given}");
-            } else if kind == "https" {
-                expected += &format!("erase\n{given}");
+            for basic in [true, false] {
+                let what = format!("{kind} {password} {basic}");
+                let method = if basic { "basic" } else { "anyauth" };
+                let config = format!("proxy = u@{{login}}\nproxyAuthMethod = {method}");
+                let (git, git_log, output) = run(By::Git, url, &config, password, &[]);
+                assert_eq!(git.success, success, "git: {what} {output}");
+                let (own, own_log, output) = run(By::Own, url, &config, password, &[]);
+                assert_eq!(own, git, "{what} {output}");
+                let host = f.login.address();
+                let given =
+                    format!("host={host}\npassword={password}\nprotocol=http\nusername=u\n");
+                let mut expected = format!("get\nhost={host}\nprotocol=http\nusername=u\n");
+                // git erases what a proxy refused only if it was asked for a tunnel. With any
+                // method, the proxy may have wanted one that the client does not have.
+                if success {
+                    expected += &format!("store\n{given}");
+                } else if kind == "https" && basic {
+                    expected += &format!("erase\n{given}");
+                }
+                assert_eq!(own_log, expected, "{what}");
+                if success || basic || kind == "http" {
+                    assert_eq!(own_log, git_log, "{what}");
+                }
             }
-            assert_eq!(own_log, expected, "{kind} {password}");
-            assert_eq!(own_log, git_log, "{kind} {password}");
         }
+    }
+    // They are asked before it is known that the proxy is not used.
+    let direct = "http://127.0.0.1:{http}/srv.git";
+    let env = [("no_proxy", "127.0.0.1")];
+    let (git, git_log, _) = run(By::Git, direct, "proxy = u@{login}", "p", &env);
+    let (own, own_log, output) = run(By::Own, direct, "proxy = u@{login}", "p", &env);
+    assert_eq!((&own, &own_log), (&git, &git_log), "{output}");
+    assert!(own.success && own.asked.is_empty() && own_log.starts_with("get\n"));
+    // What the settings have is not given to helpers.
+    for (password, success) in [("p", true), ("wrong", false)] {
+        let config = format!("proxy = u:{password}@{{login}}\nproxyAuthMethod = basic");
+        let (own, log, output) = run(By::Own, HTTPS, &config, "p", &[]);
+        assert_eq!((own.success, log.as_str()), (success, ""), "{output}");
     }
 }
 
@@ -597,6 +621,13 @@ fn redirects_go_through_the_proxy_of_where_they_lead() {
         &[("https_proxy", "ftp://{a}")],
     );
     assert!(output.contains("https_proxy"), "{output}");
+    let env = [
+        ("https_proxy", "u:p@{login}"),
+        ("GIT_HTTP_PROXY_AUTHMETHOD", "digest"),
+    ];
+    let (own, output) = f.run(By::Own, "fetch", url, TRUST, &env);
+    assert!(!own.success && own.asked.is_empty());
+    assert!(output.contains("GIT_HTTP_PROXY_AUTHMETHOD"), "{output}");
     // The client does not send the login for the proxy again for another host over http.
     let config = "[http]\nproxy = u:p@{login}";
     let url = "http://r.invalid:{http}/other.git";
@@ -652,6 +683,13 @@ fn settings_of_tls_are_refused_with_a_proxy_over_tls() {
             &[("no_proxy", "localhost")],
             true,
         ),
+        // The client connects to 127.0.0.1, for which the proxy is.
+        (
+            "https://127.1:{https}/srv.git",
+            format!("{proxy}sslVerify = false"),
+            &[("no_proxy", "127.1")],
+            false,
+        ),
         // The client chooses, and would not verify the proxy.
         (
             HTTPS,
@@ -676,6 +714,7 @@ fn settings_of_tls_are_refused_with_a_proxy_over_tls() {
 fn every_operation_uses_the_proxy_of_its_remote() {
     let f = Fixture::new();
     let config = "[remote \"origin\"]\nproxy = {a}\n";
+    let direct = "http://127.0.0.1:{http}/srv.git";
     for (git, own) in [
         ("fetch --quiet origin", "fetch"),
         ("pull --quiet --ff-only", "pull"),
@@ -685,6 +724,9 @@ fn every_operation_uses_the_proxy_of_its_remote() {
         let (ended, output) = f.run(By::Own, own, HTTP, config, &[]);
         assert!(!ended.asked.is_empty(), "{own} {output}");
         assert_eq!(ended.asked[0], git.asked[0], "{own}");
+        let env = [(OPTIONS, "skip-proxy")];
+        let (skipped, output) = f.run(By::Own, own, direct, config, &env);
+        assert!(skipped.asked.is_empty(), "{own} {output}");
         // The repository of the server does not take pushes over http without a user.
         if own == "fetch" {
             assert!(ended.success && git.success, "{own} {output}");
@@ -703,6 +745,23 @@ fn every_operation_uses_the_proxy_of_its_remote() {
     let (own, output) = f.run(By::Own, &format!("push {given}"), HTTP, &config, &[]);
     assert_eq!(own.asked[0], "b GET r.invalid:http", "{output}");
 
+    // Nothing is sent to the first URL if the proxy for the second cannot be used.
+    let config = format!(
+        "[remote \"origin\"]\npushurl = {HTTP}\npushurl = http://second.invalid/srv.git\n\
+         [http]\nproxy = {{a}}\n[http \"http://second.invalid\"]\nproxy = ftp://{{b}}\n"
+    );
+    let (own, output) = f.run(By::Own, "push origin", HTTP, &config, &[]);
+    assert!(!own.success && own.asked.is_empty(), "{own:?} {output}");
+
+    let given = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "http.proxy"),
+        ("GIT_CONFIG_VALUE_0", "{a}"),
+        (OPTIONS, "skip-proxy"),
+    ];
+    let (own, output) = f.run(By::Own, &format!("clone {direct}"), HTTP, "", &given);
+    assert!(own.success && own.asked.is_empty(), "{own:?} {output}");
+    remove(&f.client.path.join("cloned"));
     for by in [By::Git, By::Own] {
         let env = [
             ("GIT_CONFIG_COUNT", "2"),
