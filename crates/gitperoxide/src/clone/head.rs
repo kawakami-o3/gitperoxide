@@ -98,7 +98,7 @@ fn full_name(name: &BStr) -> Result<FullName, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fetch::map::RemoteRef;
+    use crate::fetch::map::{InFetchHead, RemoteRef};
 
     fn id(digit: char) -> ObjectId {
         ObjectId::from_hex(digit.to_string().repeat(40).as_bytes()).expect("hexadecimal")
@@ -129,7 +129,7 @@ mod tests {
                     .strip_prefix(b"refs/heads/")
                     .map(|short| name(&format!("refs/remotes/o/{}", short.as_bstr()))),
                 force: true,
-                merge: false,
+                fetch_head: InFetchHead::NotForMerge,
             })
             .collect();
         let listed = Listed {

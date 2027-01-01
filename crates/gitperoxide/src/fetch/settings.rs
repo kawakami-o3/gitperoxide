@@ -10,8 +10,12 @@ use crate::remote_config::{FetchDefaults, FollowHead, Operation, Refspec, Remote
 
 /// What the configuration says about fetching from one remote.
 pub(crate) struct Settings {
-    /// `remote.<name>.fetch`, and the refspec for all tags with `pruneTags`.
+    /// What to fetch: the refspecs of the caller, or without them `remote.<name>.fetch`, and the
+    /// refspec for all tags with `pruneTags`.
     pub(crate) refspecs: Vec<Refspec>,
+    /// If `refspecs` are those of the caller, `remote.<name>.fetch`, which says where else to store
+    /// what they fetch.
+    pub(crate) tracking: Option<Vec<Refspec>>,
     pub(crate) tags: Tags,
     pub(crate) prune: bool,
     pub(crate) follow_head: FollowHead,
@@ -30,36 +34,50 @@ pub(crate) struct Merge {
 }
 
 impl Settings {
-    /// Read the settings for `remote`. `prune` is the caller's choice. The error says which
-    /// setting is not supported, or makes git fail.
+    /// Read the settings for `remote`. `given` are the refspecs of the caller, if any, and `prune`
+    /// is the caller's choice. The error says which setting is not supported, or makes git fail.
     pub(crate) fn read(
         repo: &gix::Repository,
         config: &gix::config::File,
         remotes: &Remotes,
         remote: &Remote,
         refs: &Refs,
+        mut given: Vec<Refspec>,
         prune: Option<bool>,
     ) -> Result<Settings, String> {
         check_supported(config, remotes, remote)?;
         let defaults = FetchDefaults::from_config(config)?;
-        let mut refspecs = remote.fetch.clone();
-        if remote.prune_tags.or(defaults.prune_tags) == Some(true) {
-            refspecs.push(all_tags(repo.object_hash()));
+        let all_tags = (given.is_empty()
+            && remote.prune_tags.or(defaults.prune_tags) == Some(true))
+        .then(|| all_tags(repo.object_hash()));
+        if remote.is_url {
+            // For a URL, git takes it as if the caller had given it.
+            given.extend(all_tags.clone());
         }
-        // git fails on the setting for all remotes only where it counts.
-        let follow_head = match remote.follow_head {
-            None if !refspecs.is_empty() => defaults.follow_head?,
-            follow_head => follow_head,
+        let (refspecs, tracking, merge, follow_head) = if given.is_empty() {
+            let mut refspecs = remote.fetch.clone();
+            refspecs.extend(all_tags);
+            // git fails on the setting for all remotes only where it counts.
+            let follow_head = match remote.follow_head {
+                None if !refspecs.is_empty() => defaults.follow_head?,
+                follow_head => follow_head,
+            };
+            let merge = merge(remotes, remote.name.as_bstr(), refs);
+            (refspecs, None, merge, follow_head)
+        } else {
+            let tracking = Some(remote.fetch.clone());
+            (given, tracking, Merge::default(), Some(FollowHead::Never))
         };
         Ok(Settings {
             refspecs,
+            tracking,
             tags: remote.tags,
             prune: prune
                 .or(remote.prune)
                 .or(defaults.prune)
                 .unwrap_or_default(),
             follow_head: follow_head.unwrap_or_default(),
-            merge: merge(remotes, remote.name.as_bstr(), refs),
+            merge,
             algorithm: algorithm(config)?,
             version: version(config)?,
         })
@@ -84,6 +102,31 @@ impl Settings {
     pub(crate) fn follows_head(&self) -> bool {
         self.follow_head != FollowHead::Never && !self.refspecs.is_empty()
     }
+}
+
+/// Read the refspecs of the caller. The error is the index of one that is not accepted.
+pub(crate) fn given_refspecs(
+    given: &[BString],
+    object_hash: gix::hash::Kind,
+) -> Result<Vec<Refspec>, usize> {
+    given
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            Refspec::parse(text.as_bstr(), Operation::Fetch, object_hash)
+                .filter(may_store_refs)
+                .ok_or(index)
+        })
+        .collect()
+}
+
+/// Whether what a pattern stores can be below `refs/`. git passes over what is not.
+fn may_store_refs(refspec: &Refspec) -> bool {
+    let destination = refspec.destination.as_ref().filter(|_| refspec.pattern);
+    let Some((before, _)) = destination.and_then(|name| name.split_once_str("*")) else {
+        return true;
+    };
+    before.starts_with(b"refs/") || b"refs/".starts_with(before)
 }
 
 /// `refs/tags/*:refs/tags/*`.
@@ -197,6 +240,45 @@ mod tests {
             Ok(Protocol::V1)
         );
         assert!(version(&config("[protocol]\n\tversion = 3")).is_err());
+    }
+
+    #[test]
+    fn patterns_that_store_nothing_below_refs_are_refused() {
+        let read = |text: &str| given_refspecs(&["main".into(), text.into()], Default::default());
+        for text in [
+            "*:*",
+            "r*:r*",
+            "refs*:refs*",
+            "refs/heads/*:refs/x/*",
+            "+refs/heads/*:refs/x*",
+            "^refs/heads/*",
+            "main:x",
+            ":x",
+            "main:",
+            "@",
+        ] {
+            assert_eq!(read(text).map(|refspecs| refspecs.len()), Ok(2), "{text}");
+        }
+        for text in [
+            "",
+            "refs/heads/*",
+            "refs/heads/*:x/*",
+            "refs/heads/*:heads/*",
+            "refs/heads/*:refsx*",
+            "refs/heads/*:refs/x",
+            "^main:x",
+            "tag v1",
+            "main:a..b",
+            "https://h/r",
+        ] {
+            // git reads an empty refspec as `HEAD`.
+            let expected = if text.is_empty() { Ok(2) } else { Err(1) };
+            assert_eq!(
+                read(text).map(|refspecs| refspecs.len()),
+                expected,
+                "{text}"
+            );
+        }
     }
 
     #[test]
