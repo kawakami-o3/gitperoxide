@@ -1,6 +1,7 @@
 //! Reading configuration values as git reads them, where gix reads them in another way.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::config::file::SectionRef;
@@ -73,6 +74,31 @@ pub(crate) fn last_entry(
         }
     }
     Ok(last)
+}
+
+/// The path git reads from `path`, with `~/` and `~<user>/` expanded (`interpolate_path`), or
+/// `None` where git cannot expand it and for an empty one. `%(prefix)/` is left to the caller, as
+/// where git is installed is not known.
+pub(crate) fn expand_path(path: &BStr) -> Option<PathBuf> {
+    use gix::config::path::interpolate;
+
+    // After `~` or `~user`, git appends the rest as it is, where gix would take what follows a
+    // second slash for an absolute path.
+    let mut path = path.to_owned();
+    if path.starts_with(b"~")
+        && let Some(slash) = path.find_byte(b'/')
+    {
+        while path.get(slash + 1) == Some(&b'/') {
+            path.remove(slash + 1);
+        }
+    }
+    gix::config::Path::from(std::borrow::Cow::Owned(path))
+        .interpolate(interpolate::Context {
+            home_dir: gix::path::env::home_dir().as_deref(),
+            home_for_user: Some(interpolate::home_for_user),
+            ..Default::default()
+        })
+        .ok()
 }
 
 /// The boolean git reads from `value`, as its `git_config_bool` does: true for a key without a

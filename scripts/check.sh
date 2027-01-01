@@ -84,11 +84,14 @@ stage_doc() {
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 }
 
-# The TLS features only need to resolve and build; the tests use TLS through reqwest.
+# The tests use TLS with rustls-no-provider. Code for the other features, and for none, is compiled
+# here only.
 stage_features() {
-    cargo check -p gitperoxide --locked &&
-        cargo check -p gitperoxide --locked --features rustls &&
-        cargo check -p gitperoxide --locked --features native-tls
+    local features
+    for features in "" rustls rustls-no-provider native-tls rustls,native-tls; do
+        cargo clippy -p gitperoxide --all-targets --locked --features "$features" -- \
+            -D warnings || return 1
+    done
 }
 
 stage_msrv() {

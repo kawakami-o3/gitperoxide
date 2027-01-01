@@ -10,6 +10,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::protocol::transport::client::blocking_io::{Transport, http};
 use gix::protocol::transport::{Protocol, Service};
 
+use crate::http_settings::{self, Collected, Context, Failure, tls};
 use crate::{git_config, redact, remote_config, url_match};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -88,6 +89,12 @@ pub(crate) struct Target {
     pub(crate) written: BString,
     pub(crate) url: gix::Url,
     pub(crate) options: http::Options,
+    /// `http.version=HTTP/1.1`.
+    http1_only: bool,
+    tls: Option<tls::Client>,
+    /// Why redirects are not followed, if it is for settings of TLS that do not apply to the URL,
+    /// but would to where it may lead.
+    not_followed: Option<String>,
 }
 
 /// Refuse repositories that neither a push nor a fetch supports.
@@ -116,6 +123,7 @@ pub(crate) fn target(
     purpose: Purpose,
     config: &gix::config::File,
     written: BString,
+    context: &Context<'_>,
 ) -> Result<Target, Error> {
     use gix::url::Scheme;
 
@@ -154,7 +162,11 @@ pub(crate) fn target(
     // gix reads `http.*` from `[http]` alone, and fails on values git passes over. The settings
     // are read here, by URL, as git reads them: the two the reqwest backend applies, and the
     // values of the others that git fails on.
-    let mut options = http_options(config, written.as_bstr())?;
+    let HttpOptions {
+        mut options,
+        http1_only,
+        tls,
+    } = http_options(config, written.as_bstr(), context)?;
     // gix 0.91 sends the `Authorization` header to wherever an earlier POST was redirected, also to
     // another host. A fetch sends several POSTs, so only its first request may be redirected.
     if purpose == Purpose::Fetch && options.follow_redirects == http::options::FollowRedirects::All
@@ -168,18 +180,66 @@ pub(crate) fn target(
             options.follow_redirects = http::options::FollowRedirects::None;
         }
     }
+    let mut not_followed = None;
+    let tls = match tls_client(config, tls, context) {
+        Ok(tls) => tls,
+        // git reads the files once it uses TLS, which it does not here unless it is redirected.
+        // Where a redirect leads would be verified in another way than the settings say, so none is
+        // followed.
+        Err(failure) if url.scheme == Scheme::Http => {
+            options.follow_redirects = http::options::FollowRedirects::None;
+            not_followed = Some(failure.message().to_owned());
+            None
+        }
+        Err(Failure::Unsupported(what)) => return Err(Error::Unsupported(what)),
+        Err(Failure::Configure(message)) => return Err(Error::Configure(message.into())),
+    };
     Ok(Target {
         written,
         url,
         options,
+        http1_only,
+        tls,
+        not_followed,
     })
 }
 
-/// `http.extraHeader` and `http.followRedirects` for the URL `written`, chosen among the `[http]`
-/// and `[http "<url>"]` sections as git chooses them (`urlmatch_config_entry` in `http_init`):
-/// a value counts only if its section matches the URL at least as closely as the one before it
-/// for the same key. Values git passes over are not checked, as git does not read them.
-fn http_options(config: &gix::config::File, written: &BStr) -> Result<http::Options, Error> {
+/// Read the settings of TLS and the files they name, and check that a client can be built with
+/// them.
+fn tls_client(
+    config: &gix::config::File,
+    mut tls: Collected,
+    context: &Context<'_>,
+) -> Result<Option<tls::Client>, Failure> {
+    if context.skip_tls {
+        return Ok(None);
+    }
+    let var = |name: &str| std::env::var_os(name);
+    tls.overlay(config, &var).map_err(Failure::Configure)?;
+    let material = tls.material(context.base, cfg!(windows))?;
+    if material.is_empty() {
+        return Ok(None);
+    }
+    http_settings::check_proxies(&material, &var)?;
+    tls::Client::new(material).map(Some)
+}
+
+/// What [`http_options()`] reads.
+struct HttpOptions {
+    options: http::Options,
+    http1_only: bool,
+    tls: Collected,
+}
+
+/// The settings `http.*` for the URL `written`, chosen among the `[http]` and `[http "<url>"]`
+/// sections as git chooses them (`urlmatch_config_entry` in `http_init`): a value counts only if
+/// its section matches the URL at least as closely as the one before it for the same key. Values
+/// git passes over are not checked, as git does not read them.
+fn http_options(
+    config: &gix::config::File,
+    written: &BStr,
+    context: &Context<'_>,
+) -> Result<HttpOptions, Error> {
     use http::options::FollowRedirects;
 
     // Like git (`end_url_with_slash`), match the URL with a slash at its end.
@@ -191,6 +251,9 @@ fn http_options(config: &gix::config::File, written: &BStr) -> Result<http::Opti
     let url = url_match::normalize(url.as_bstr(), false);
     let mut options = http::Options::default();
     let mut follow_redirects = FollowRedirects::Initial;
+    let mut http1_only = false;
+    let mut resolves = false;
+    let mut tls = Collected::default();
     url_match::scan(
         config,
         "http",
@@ -223,17 +286,44 @@ fn http_options(config: &gix::config::File, written: &BStr) -> Result<http::Opti
                         }
                     };
                 }
-                (key, value) => check_http_value(key, value)?,
+                (key, value) => {
+                    check_http_value(key, value)?;
+                    match key {
+                        // git warns about a value it does not know, and goes on.
+                        "version" => http1_only = value == Some("HTTP/1.1".into()),
+                        // An empty value takes back those before it.
+                        "curloptresolve" => resolves = value.is_some_and(|value| !value.is_empty()),
+                        "cookiefile" => http_settings::check_path(key, value, context.base)?,
+                        _ if !context.skip_tls => tls.set(key, value, context.base)?,
+                        _ => {}
+                    }
+                }
             }
             Ok(())
         },
     )
     .map_err(|err| Error::Configure(err.into()))?;
     options.follow_redirects = follow_redirects;
-    Ok(options)
+    if resolves {
+        // Passing over it would send the request, with any `http.extraHeader`, to another server.
+        return Err(Error::Unsupported(
+            "http.curloptResolve, which says where to connect to. An empty \
+             http.<url>.curloptResolve for the URL takes it back"
+                .into(),
+        ));
+    }
+    if !context.skip_tls {
+        tls.check_backend(cfg!(windows))
+            .map_err(|err| Error::Configure(err.into()))?;
+    }
+    Ok(HttpOptions {
+        options,
+        http1_only,
+        tls,
+    })
 }
 
-/// Fail on a value of `http.<key>` that is not used here but on which git fails as it reads it
+/// Fail on a value of `http.<key>` on which git fails as it reads it
 /// (`http_options` in git's http.c). Values git only warns about are not checked.
 fn check_http_value(key: &str, value: Option<&BStr>) -> Result<(), String> {
     const INTS: &[&str] = &[
@@ -317,6 +407,9 @@ pub(crate) fn connect(
         written,
         url,
         options,
+        http1_only,
+        tls,
+        mut not_followed,
     }: Target,
     repo: &gix::Repository,
     credentials: &mut Credentials,
@@ -336,7 +429,22 @@ pub(crate) fn connect(
         },
     )
     .map_err(|err| Error::Connect(redact::error(err)))?;
-    configure_transport(purpose, &mut *transport, options, configure_client)?;
+    let defaults = move |builder: reqwest::blocking::ClientBuilder| {
+        let builder = match purpose {
+            // Sending a pack may take arbitrarily long.
+            Purpose::Push => builder.timeout(None),
+            Purpose::Fetch => builder,
+        };
+        let builder = match http1_only {
+            true => builder.http1_only(),
+            false => builder,
+        };
+        match &tls {
+            Some(tls) => tls.apply(builder),
+            None => builder,
+        }
+    };
+    configure_transport(&mut *transport, options, defaults, configure_client)?;
 
     let mut auth_failed = false;
     let mut redirected_userinfo = false;
@@ -392,7 +500,14 @@ pub(crate) fn connect(
         } else if auth_failed || err.is_unauthenticated() {
             Error::Authentication(redact::error(err))
         } else {
-            Error::Handshake(redact::error(err))
+            let err = redact::error(err);
+            Error::Handshake(match not_followed.take() {
+                Some(reason) => Box::new(NotFollowed {
+                    reason,
+                    source: err,
+                }),
+                None => err,
+            })
         }
     })?;
     // After a redirect, gix sends later requests to the new location. reqwest would turn a
@@ -406,6 +521,29 @@ pub(crate) fn connect(
         transport,
         handshake,
     })
+}
+
+/// A failure on a connection where no redirects are followed.
+#[derive(Debug)]
+struct NotFollowed {
+    reason: String,
+    source: BoxError,
+}
+
+impl std::fmt::Display for NotFollowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not connect, where a redirect to https would not be followed because of {}",
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for NotFollowed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source)
+    }
 }
 
 /// The object format of the remote's repository.
@@ -751,19 +889,20 @@ fn no_prompt() -> gix::prompt::Options {
     }
 }
 
+/// Have the client made by `defaults`, which follows the settings of git, and then by what the
+/// caller gave.
 fn configure_transport(
-    purpose: Purpose,
     transport: &mut dyn Transport,
     mut options: http::Options,
+    defaults: impl Fn(reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder
+    + Send
+    + Sync
+    + 'static,
     configure_client: Option<SharedConfigureClientFn>,
 ) -> Result<(), Error> {
     let reqwest_options = http::reqwest::Options {
         configure_client: Some(Box::new(move |builder| {
-            let builder = match purpose {
-                // Sending a pack may take arbitrarily long.
-                Purpose::Push => builder.timeout(None),
-                Purpose::Fetch => builder,
-            };
+            let builder = defaults(builder);
             match &configure_client {
                 Some(configure) => {
                     let mut configure = configure
@@ -785,6 +924,37 @@ fn configure_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CONTEXT: Context<'_> = Context {
+        base: None,
+        skip_tls: false,
+    };
+
+    #[test]
+    fn a_cookie_file_that_git_cannot_expand_fails() {
+        for (path, works) in [("cookies", true), ("~no-such-user-here/x", false)] {
+            let text = format!("[http]\ncookieFile = {path}\n");
+            let config = gix::config::File::try_from(text.as_str()).expect("valid configuration");
+            let read = http_options(&config, "https://h.example/r.git".into(), &CONTEXT);
+            assert_eq!(read.is_ok(), works, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_last_http_version_counts() {
+        for (text, expected) in [
+            ("", false),
+            ("version = HTTP/1.1", true),
+            ("version = HTTP/2", false),
+            ("version = HTTP/1.1\nversion = HTTP/2", false),
+            ("version = http/1.1", false),
+        ] {
+            let config = gix::config::File::try_from(format!("[http]\n{text}\n").as_str())
+                .expect("valid configuration");
+            let read = http_options(&config, "https://h.example/r.git".into(), &CONTEXT);
+            assert_eq!(read.expect("read").http1_only, expected, "{text}");
+        }
+    }
 
     #[test]
     fn credentials_come_from_the_written_url_until_a_redirect_leads_elsewhere() {
@@ -1010,7 +1180,9 @@ mod tests {
             "[http]\nextraHeader = A: 1\n[http \"https://a~b.example\"]\nextraHeader = B: 2",
         )
         .expect("valid configuration");
-        let options = http_options(&config, "https://a~b.example/r.git".into()).expect("read");
+        let options = http_options(&config, "https://a~b.example/r.git".into(), &CONTEXT)
+            .expect("read")
+            .options;
         assert_eq!(options.extra_headers, ["A: 1"]);
     }
 
@@ -1020,8 +1192,8 @@ mod tests {
         let url = "https://h.example/grp/r.git";
         let read = |text: &str| {
             let config = gix::config::File::try_from(text).expect("valid configuration");
-            http_options(&config, url.into())
-                .map(|options| (options.extra_headers, options.follow_redirects))
+            http_options(&config, url.into(), &CONTEXT)
+                .map(|read| (read.options.extra_headers, read.options.follow_redirects))
                 .map_err(|_| ())
         };
         let headers = |list: &[&str]| list.iter().map(|header| header.to_string()).collect();

@@ -242,14 +242,29 @@ gix 0.91 follows up to 49 redirects; git follows up to 20.
 The reqwest backend of gix 0.91 does not read git's `http.sslCAInfo`, `http.sslVerify`,
 `http.sslCert` and related settings.
 
-- **Affects:** Pushes and fetches over https that rely on those settings.
-- **Handling:** Configure the client through `Prepare::with_http_client()` instead. Without that,
-  connecting fails; nothing is changed on disk.
-  Values on which git fails as it reads them, such as an `http.sslVerify` that is not a boolean,
-  fail with `Error::Configure`. Not checked are an `http.sslBackend` that git was not built with
-  and a path git cannot expand (`~<user>/` of an unknown user), on which git fails too.
-- **Category:** Deferred
-- **Scenarios:** none
+- **Affects:** Pushes, fetches and clones over https that rely on those settings.
+- **Handling:** gitperoxide reads them, and the variables that take their place, and configures
+  reqwest with them. What reqwest cannot do, such as `http.pinnedPubkey`, is refused with
+  `Error::Unsupported`; the documentation of the `push` module has the list. These differences from
+  git remain:
+  - `http.sslCAInfo` without `http.sslCAPath` takes the place of the certificates of the system, as
+    with git on macOS, Fedora and Arch. On Debian and Alpine, where curl has a default directory of
+    certificates, git trusts those of the system too.
+  - git built with GnuTLS trusts only the certificates of `http.sslCAPath`, and not those of the
+    system. Here they add to each other, as with OpenSSL.
+  - In the directory of `http.sslCAPath`, a file is used if its name has the form of a hash. OpenSSL
+    also compares the hash with the certificate.
+  - rustls refuses a remote whose certificate is that of a CA itself (self-signed with `CA:TRUE`),
+    also if `http.sslCAInfo` names it. Use a certificate that is not one of a CA, or `native-tls`.
+  - Where `http.sslCAInfo` names the certificate of the remote itself, and another CA signed it,
+    rustls does not trust it. Name the certificate of that CA.
+  - rustls does not accept a certificate that has the name of the remote in its common name only,
+    without a subject alternative name.
+  - A certificate in the form `BEGIN TRUSTED CERTIFICATE` of OpenSSL is not read.
+  - Settings that are not followed and not refused, such as `http.sslCipherList` and
+    `http.schannelCheckRevoke`, may make git stricter.
+- **Category:** Worked around
+- **Scenarios:** `tests/tls_settings.rs`
 
 ### `http.proxy`
 
@@ -257,7 +272,10 @@ The reqwest backend of gix 0.91 ignores `http.proxy` (#3015). gitperoxide does n
 `http.proxy`, `http.<url>.proxy` or `remote.<name>.proxy` either, and does not check their values.
 
 - **Affects:** Pushes, fetches and clones that need a proxy configured in git.
-- **Handling:** Set the proxy through `Prepare::with_http_client()`.
+- **Handling:** Set the proxy through `Prepare::with_http_client()`. The settings of TLS that are
+  followed then apply to a proxy over https too, also `http.sslVerify=false`; skip them with
+  `Prepare::skip_tls_settings()`. With such a proxy from a variable like `https_proxy`, which
+  reqwest reads, they are refused.
 - **Category:** Deferred
 - **Scenarios:** none
 

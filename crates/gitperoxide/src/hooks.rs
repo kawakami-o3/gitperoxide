@@ -131,30 +131,13 @@ fn has_file(
 
 /// The path that git reads from the value `path` of `core.hooksPath`.
 fn interpolate(path: &BStr) -> Result<PathBuf, String> {
-    use gix::config::path::interpolate;
-
     if path.starts_with(b"%(prefix)/") {
         return Err(
             "a core.hooksPath below %(prefix), where git is installed, which is not known".into(),
         );
     }
-    // After `~` or `~user`, git appends the rest as it is, where gix would take what follows a
-    // second slash for an absolute path.
-    let mut path = path.to_owned();
-    if path.starts_with(b"~")
-        && let Some(slash) = path.find_byte(b'/')
-    {
-        while path.get(slash + 1) == Some(&b'/') {
-            path.remove(slash + 1);
-        }
-    }
-    gix::config::Path::from(std::borrow::Cow::Owned(path))
-        .interpolate(interpolate::Context {
-            home_dir: gix::path::env::home_dir().as_deref(),
-            home_for_user: Some(interpolate::home_for_user),
-            ..Default::default()
-        })
-        .map_err(|_| "a core.hooksPath that cannot be read".into())
+    crate::git_config::expand_path(path)
+        .ok_or_else(|| "a core.hooksPath that cannot be read".into())
 }
 
 /// What the configuration says about the hooks for an event.

@@ -21,11 +21,16 @@ pub use gix;
 /// # TLS
 ///
 /// Enable the `rustls` or `native-tls` feature of gitperoxide to push, fetch or clone over https.
-/// Alternatively, enable reqwest's `rustls-no-provider` feature in your own dependency on reqwest
-/// 0.13 and install a rustls crypto provider (for example ring's) with `install_default()` before
-/// connecting; without an installed provider, building the HTTP client panics, even for `http://`
-/// URLs. If any crate in the build enables reqwest's `native-tls`, that becomes reqwest's default
-/// TLS implementation.
+/// Alternatively, enable `rustls-no-provider` and install a rustls crypto provider (for example
+/// ring's) with `install_default()` before connecting; without an installed provider, building the
+/// HTTP client panics, even for `http://` URLs.
+///
+/// Enabling TLS in your own dependency on reqwest instead works only where git has no [settings of
+/// TLS](push#settings-of-the-http-client), which are refused without one of these features.
+///
+/// If any crate in the build enables reqwest's `native-tls`, that becomes reqwest's default TLS
+/// implementation. With such settings, it is the one of gitperoxide's features, and with both,
+/// `native-tls`.
 pub use reqwest;
 
 pub mod checkout;
@@ -36,6 +41,7 @@ mod git_config;
 mod gitmodules;
 mod head_update;
 mod hooks;
+mod http_settings;
 pub mod index;
 pub mod pull;
 pub mod push;

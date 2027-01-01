@@ -583,9 +583,9 @@ dependencies = [
  "gix",
  "libc",
  "rcgen",
- "reqwest",
  "rustls",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

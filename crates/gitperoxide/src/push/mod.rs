@@ -77,10 +77,80 @@
 //! headers add up in the order of the sections. Sections from files gix does not trust are not
 //! read.
 //!
-//! Other `http.*` settings for the URL are not used, but a value on which git fails as it reads
-//! it, such as an `http.lowSpeedLimit` that is not a number, is an [`Error::Configure`] before
-//! connecting. An `http.sslBackend` git was not built with and paths git cannot expand are not
-//! checked (see KNOWN_ISSUES.md, "TLS settings").
+//! A value of any `http.*` setting for the URL on which git fails as it reads it, such as an
+//! `http.lowSpeedLimit` that is not a number, is an [`Error::Configure`] before connecting, also
+//! where the setting is not used. Only an `http.sslBackend` that git was not built with is not
+//! known.
+//!
+//! # Settings of the HTTP client
+//!
+//! These say how the client verifies the remote and identifies itself, for a push as for a
+//! [`fetch`](crate::fetch), a [`clone`](crate::clone) and a [`pull`](crate::pull). They are chosen
+//! by URL as above, and the variables count more than any setting, as in git. Values from
+//! `git -c` (`GIT_CONFIG_PARAMETERS`) are not read.
+//!
+//! - `http.sslCAInfo` (`GIT_SSL_CAINFO`): trust the certificates in this file, and not those of the
+//!   system.
+//! - `http.sslCAPath` (`GIT_SSL_CAPATH`): trust those in the files of this directory that are named
+//!   by a hash (`<8 hexadecimal digits>.0`, `.1` and so on), too.
+//! - `http.sslVerify=false` (`GIT_SSL_NO_VERIFY`, whatever its value is): **verify neither the
+//!   certificate nor the name of the remote**.
+//! - `http.sslCert` and `http.sslKey` (`GIT_SSL_CERT` and `GIT_SSL_KEY`): send this client
+//!   certificate. Without a key, it is read from the file of the certificate.
+//! - `http.sslVersion=tlsv1.3` (`GIT_SSL_VERSION`): speak nothing older. Versions before 1.2 are
+//!   never spoken, and the other values change nothing.
+//! - `http.version=HTTP/1.1`: speak no other version.
+//!
+//! They need a feature of this crate that enables TLS (`rustls`, `rustls-no-provider` or
+//! `native-tls`), also where another crate enables it in reqwest. Files are read, and a client is
+//! built to check them, before connecting: a file that is missing or cannot be used is an
+//! [`Error::Configure`]. Relative paths start at the top of the worktree, or the current directory
+//! in a bare repository and for a clone.
+//!
+//! [`Error::Unsupported`] refuses what cannot be followed, and would make the connection less
+//! strict, or another one, if it was passed over:
+//!
+//! - `http.pinnedPubkey`, encrypted keys and `http.sslCertPasswordProtected`, a
+//!   `http.sslCertType` or `http.sslKeyType` other than `PEM`, and paths below `%(prefix)/`,
+//! - with `native-tls`, keys that are not in PKCS #8 (`BEGIN PRIVATE KEY`), and `tlsv1.3` on macOS.
+//!   There, it reads RSA keys only, and others are an [`Error::Configure`],
+//! - settings of TLS together with a proxy over https that a variable such as `https_proxy` names,
+//!   as the client would use them for the proxy too, where git has others. `no_proxy` is not
+//!   looked at,
+//! - `http.curloptResolve`. An empty `http.<url>.curloptResolve` for the URL takes it back, and
+//!   the client can be given the address in [`Prepare::with_http_client()`].
+//!
+//! For an `http://` URL, the settings of TLS that cannot be followed do not fail the connection, as
+//! git does not use them either. Instead, no redirect is followed, which may lead to https.
+//!
+//! [`Prepare::skip_tls_settings()`] passes over the settings of TLS. Applications that choose the
+//! certificates to trust themselves need it.
+//!
+//! These are not followed. The client does without them, or is given them in
+//! [`Prepare::with_http_client()`]:
+//!
+//! - `http.sslCipherList` and `http.schannelCheckRevoke`. Where they restrict what git accepts,
+//!   this client is less strict,
+//! - `http.sslBackend`, as a feature chooses the implementation. git's rules for `schannel` apply:
+//!   on Windows, `http.sslCAInfo` is used with it only if `http.schannelUseSSLCAInfo` is true,
+//!   `http.sslCAPath` is not used, and `http.sslCert` is refused. Elsewhere it is an
+//!   [`Error::Configure`],
+//! - `http.lowSpeedLimit` and `http.lowSpeedTime`, `http.userAgent`, `http.cookieFile`,
+//!   `http.saveCookies`, `http.emptyAuth`, `http.delegation`, `http.proactiveAuth`, `~/.netrc`, and
+//!   settings of sizes, retries and connections,
+//! - `http.proxy` and the other settings of proxies.
+//!
+//! The variables without an equal in gix, `GIT_SSL_CERT`, `GIT_SSL_KEY`, `GIT_SSL_CAPATH`,
+//! `GIT_SSL_CERT_TYPE`, `GIT_SSL_KEY_TYPE` and `GIT_SSL_CERT_PASSWORD_PROTECTED`, are read from the
+//! environment of the process, also if the repository was opened without permission to read it.
+//! An override of `gitoxide.http.sslNoVerify` at the opening of the repository
+//! (`gix::open::Options::config_overrides()`) counts more than `GIT_SSL_NO_VERIFY`, and with
+//! `false` leaves the decision to `http.sslVerify`. Do not write it with `config_snapshot_mut()`,
+//! where it cannot always be told from the variable or a file. To verify whatever git says, use
+//! [`Prepare::skip_tls_settings()`].
+//!
+//! On Linux, the certificates of the system are those that the variables `SSL_CERT_FILE` and
+//! `SSL_CERT_DIR` name, if they are set.
 //!
 //! # Submodules
 //!
@@ -154,9 +224,13 @@
 //!   request with the shallow boundary alone, which changes nothing. Here nothing is sent then.
 //! - The length of push options, given or configured, is checked before connecting, also where
 //!   nothing is sent. git fails only when it writes them.
-//! - With several push URLs, a value of an `http.*` setting that git fails on in a section for
-//!   one of them stops the push before anything is sent, with [`Error::Configure`]. git pushes to
-//!   the URLs before it and fails at that one.
+//! - With several push URLs, `http.*` settings that git fails on for one of them, also as the file
+//!   they name cannot be used, stop the push before anything is sent, with [`Error::Configure`].
+//!   git pushes to the URLs before it and fails at that one.
+//! - Where git uses a curl with a default directory of certificates, as on Debian and Alpine,
+//!   `http.sslCAInfo` without `http.sslCAPath` adds to the certificates of the system. Here it
+//!   takes their place everywhere, as with the curl of macOS, Fedora and Arch. To trust both, set
+//!   `http.<url>.sslCAInfo` for the one host that needs it, or use `http.sslCAPath`.
 //! - A value of `http.extraHeader` or `credential.username` that is not UTF-8 is an
 //!   [`Error::Configure`]. git sends the bytes as they are.
 //! - The check of submodules is done before connecting. Where the remote cannot be reached, git
@@ -199,6 +273,7 @@ use crate::connection::{
     self, Connection, Credentials, Purpose, SharedConfigureClientFn, Target, check_object_format,
 };
 use crate::hooks;
+use crate::http_settings::Context;
 use crate::ref_update::{Writer, is_ancestor, without_replacements};
 use crate::remote_config::{self, Remotes};
 
@@ -380,6 +455,7 @@ pub struct Prepare<'repo> {
     atomic: bool,
     push_options: Vec<BString>,
     skip_hooks: bool,
+    skip_tls_settings: bool,
 }
 
 impl<'repo> Prepare<'repo> {
@@ -394,6 +470,7 @@ impl<'repo> Prepare<'repo> {
             atomic: false,
             push_options: Vec::new(),
             skip_hooks: false,
+            skip_tls_settings: false,
         }
     }
 
@@ -452,8 +529,24 @@ impl<'repo> Prepare<'repo> {
     /// Without a timeout, a push to a server that stops responding does not return: set one
     /// (`builder.timeout(..)`) if that matters more than pushes that legitimately take long.
     ///
-    /// This is also where to add root certificates or a client certificate: git's `http.ssl*`
-    /// settings are not read. Use the `reqwest` re-exported as [`crate::reqwest`].
+    /// Use the `reqwest` re-exported as [`crate::reqwest`].
+    ///
+    /// # Certificates
+    ///
+    /// git's settings of TLS (see [Settings of the HTTP
+    /// client](crate::push#settings-of-the-http-client)) are applied before `configure`
+    /// runs. **Certificates added here add to those of the settings, and nothing here takes those
+    /// away**, so an application that decides itself which ones to trust also needs
+    /// [`Prepare::skip_tls_settings()`]. So does one that chooses another TLS implementation here,
+    /// as a client certificate of the settings does not fit it, and one that gives a configuration
+    /// of the implementation, with which reqwest ignores all the settings. Turning the
+    /// verification on again (`tls_danger_accept_invalid_certs(false)`) works here, but then the
+    /// certificates of the system are trusted, as `http.sslCAInfo` is not read where verification
+    /// is off.
+    ///
+    /// The settings also apply to a proxy over https that is added here: with
+    /// `http.sslVerify=false`, **the proxy is not verified either**, and is sent its credentials.
+    /// Use [`Prepare::skip_tls_settings()`] with such a proxy.
     ///
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
     /// runs. Use git's `http.followRedirects` setting instead (also per URL, as
@@ -468,6 +561,19 @@ impl<'repo> Prepare<'repo> {
     /// `WWW-Authenticate` there. Do not put credentials in them.
     pub fn with_http_client(mut self, configure: Box<ConfigureClientFn>) -> Self {
         self.configure_client = Some(configure);
+        self
+    }
+
+    /// Neither follow nor refuse the settings of git that say how the remote is verified and how
+    /// the client identifies itself: `http.ssl*`, `http.pinnedPubkey` and the variables that take
+    /// their place. The client then verifies as reqwest does by default, or as
+    /// [`Prepare::with_http_client()`] says.
+    ///
+    /// Use this where the application decides which certificates to trust, such as only its own.
+    /// Without it, those that git's settings name are trusted too, and `http.sslVerify=false` or
+    /// `GIT_SSL_NO_VERIFY` turns verification off.
+    pub fn skip_tls_settings(mut self, skip: bool) -> Self {
+        self.skip_tls_settings = skip;
         self
     }
 
@@ -549,6 +655,7 @@ impl<'repo> Prepare<'repo> {
             atomic,
             push_options,
             skip_hooks,
+            skip_tls_settings,
         } = self;
         let interrupted = || should_interrupt.load(Ordering::Relaxed);
         let updates = validate(repo, updates, &push_options).map_err(Failure::before_connecting)?;
@@ -559,7 +666,8 @@ impl<'repo> Prepare<'repo> {
             signing,
             configured_options,
             submodules,
-        } = plan(repo, &to, &updates, skip_hooks).map_err(Failure::before_connecting)?;
+        } = plan(repo, &to, &updates, skip_hooks, skip_tls_settings)
+            .map_err(Failure::before_connecting)?;
         let push_options = if push_options.is_empty() {
             check_push_options(&configured_options)
                 .map_err(|reason| Failure::before_connecting(Error::Configure(reason.into())))?;
@@ -644,6 +752,7 @@ fn plan<'repo>(
     to: &To,
     updates: &[Update],
     skip_hooks: bool,
+    skip_tls_settings: bool,
 ) -> Result<Plan<'repo>, Error> {
     let snapshot = repo.config_snapshot();
     let config = snapshot.plumbing();
@@ -701,9 +810,13 @@ fn plan<'repo>(
     }
     remote_config::check_credentials_in_urls(config, &fetch_urls).map_err(Error::Unsupported)?;
     let several = urls.len() > 1;
+    let context = Context {
+        base: repo.workdir(),
+        skip_tls: skip_tls_settings,
+    };
     let targets = urls
         .into_iter()
-        .map(|url| connection::target(Purpose::Push, config, url))
+        .map(|url| connection::target(Purpose::Push, config, url, &context))
         .collect::<Result<Vec<_>, _>>()?;
 
     for new in updates.iter().filter_map(|update| update.local) {
