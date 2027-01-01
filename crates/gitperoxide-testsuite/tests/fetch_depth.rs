@@ -571,6 +571,35 @@ fn tags_that_follow_do_not_bring_what_a_depth_leaves_out() {
     }
 }
 
+/// What is asked for is shorter than the depth, so no boundary is left.
+#[test]
+fn tags_that_follow_are_left_out_without_a_boundary_too() {
+    for version in ["0", "2"] {
+        let f = Fixture::new(Format::Sha1, version);
+        let own = f.client_with("own", "fetch = +refs/heads/one:refs/remotes/origin/one\n");
+        own.git(&[
+            "fetch",
+            "--quiet",
+            "--depth=1",
+            "--no-tags",
+            "origin",
+            "main",
+        ]);
+        std::fs::remove_file(own.git_dir.join("shallow")).expect("remove it");
+        let one = f.srv.commit_on(None, "one");
+        f.srv.git(&["update-ref", "refs/heads/one", &one]);
+
+        run(&own, Some(commits(2))).expect("fetched");
+        assert_eq!(boundary(&own), None, "v{version}");
+        assert_eq!(own.id("refs/remotes/origin/one"), one, "v{version}");
+        assert_eq!(own.git(&["tag"]), "", "v{version}");
+        git::fsck(&own.path);
+
+        run(&own, None).expect("fetched");
+        assert_eq!(history(&own, "tip"), "c5 c4 c3 c2 c1", "v{version}");
+    }
+}
+
 /// The remote does not send again what is past the boundary.
 #[test]
 fn tags_that_follow_use_what_is_past_the_boundary() {

@@ -677,9 +677,13 @@ impl Prepare<'_> {
         }
         known.extend(fetched);
         let mut left_out = Vec::new();
-        if matches!(depth, Some(Depth::Commits(_) | Depth::Deepen(_)))
-            && !receiver.boundary.is_empty()
-        {
+        let is_limited = match depth {
+            Some(Depth::Commits(_)) => true,
+            // Without a boundary, this was a fetch without a depth.
+            Some(Depth::Deepen(_)) => !receiver.boundary.is_empty(),
+            Some(Depth::Full) | None => false,
+        };
+        if is_limited {
             left_out = receiver.leave_out_incomplete(&mut tags, &mut known)?;
         }
         let (_keep_tags, tags_error) = match receiver.get(&tags, &known, false) {
