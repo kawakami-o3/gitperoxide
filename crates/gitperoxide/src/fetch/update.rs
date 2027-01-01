@@ -1,5 +1,6 @@
 //! Changing the local refs after a fetch.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -220,6 +221,38 @@ impl Updater<'_> {
                 "removing '{name}' while there is a ref that differs only in case"
             ))
         })
+    }
+
+    /// The order in which to store `mappings`, as indices: it is kept, but one whose name is a
+    /// directory of that of another comes after all that are not, and the deepest of those first.
+    ///
+    /// So the deeper ref is stored if only one of both can be, as git does. Otherwise a ref
+    /// `refs/remotes/origin` would keep all refs below it from being stored from then on. The
+    /// others are not sorted, as where the file system ignores case, the first ref below a
+    /// directory decides how that is spelled.
+    pub(super) fn order(&self, mappings: &[&Mapping]) -> Vec<usize> {
+        let names: Vec<Option<BString>> = mappings
+            .iter()
+            .map(|mapping| {
+                let local = mapping.local.as_ref()?;
+                let end = self.refs.resolve(local).ok()?.final_name;
+                Some(self.refs.key(end.as_bstr()))
+            })
+            .collect();
+        let directories: HashSet<&[u8]> = names
+            .iter()
+            .flatten()
+            .flat_map(|name| name.find_iter("/").map(|slash| &name[..slash]))
+            .collect();
+        let mut order: Vec<usize> = (0..mappings.len()).collect();
+        order.sort_by_key(|index| {
+            let name = names[*index].as_ref()?;
+            let depth = name.find_iter("/").count();
+            directories
+                .contains(name.as_slice())
+                .then_some(Reverse(depth))
+        });
+        order
     }
 
     /// Store `mapping`. Returns the value before, and what happened.

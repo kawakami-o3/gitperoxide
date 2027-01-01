@@ -3,7 +3,8 @@
 //! [`prepare()`] fetches from a configured remote what its fetch refspecs say, like
 //! `git fetch <name>`: it receives missing objects, writes `FETCH_HEAD`, removes refs the remote
 //! no longer has if pruning is on, updates refs and their reflogs, and records the branch that the
-//! remote's `HEAD` points to as `refs/remotes/<name>/HEAD`.
+//! remote's `HEAD` points to as `refs/remotes/<name>/HEAD`. [`Prepare::refspecs()`] chooses what
+//! to fetch instead, and [`prepare_url()`] fetches from a URL that need not be configured.
 //!
 //! Refs are only changed after everything they lead to was found to be there. Each is updated on
 //! its own: one that cannot be updated is reported in its [`Status`], and the others are updated
@@ -12,7 +13,29 @@
 //! # Where a fetch goes
 //!
 //! To the first `remote.<name>.url`, rewritten by `url.<base>.insteadOf`. The configuration is
-//! read as [`push`](crate::push#where-a-push-goes) reads it, with the same three exceptions.
+//! read as [`push`](crate::push#where-a-push-goes) reads it, with the same three exceptions. Or to
+//! the URL given to [`prepare_url()`], rewritten likewise.
+//!
+//! # Refspecs
+//!
+//! With [`Prepare::refspecs()`], only what they name is fetched. `remote.<name>.fetch` still says
+//! where the remote-tracking refs are: those of what is fetched are updated too. So fetching `main`
+//! from `origin` usually updates `refs/remotes/origin/main`. Each place where a ref is stored has a
+//! [`RefOutcome`] of its own, so the same [`RefOutcome::remote_ref`] may be there twice. What the
+//! caller's refspecs say comes first if both would store something in the same ref.
+//!
+//! - `FETCH_HEAD` marks all that they name as to be merged, and `branch.<name>.merge` is not used.
+//!   The additional update of a remote-tracking ref has no line of its own.
+//! - Tags that point to what is fetched follow if one of them has a destination. `tagOpt` counts.
+//! - Only refs in their destinations are pruned, so nothing is without destinations. What they or
+//!   the settings store is not pruned.
+//! - `pruneTags` and `followRemoteHEAD` are not used.
+//!
+//! If the remote does not have a ref that one of them names, the fetch fails without changing any.
+//!
+//! There is nothing like the options `--refmap`, `--tags`, `--no-tags`, `--append`, `--atomic` and
+//! `--dry-run` of git, and [`pull`](crate::pull) takes no refspecs. The refspec
+//! `refs/tags/*:refs/tags/*` fetches all tags, and `remote.<name>.tagOpt` is followed.
 //!
 //! # Settings
 //!
@@ -52,13 +75,31 @@
 //!
 //! # Differences from git
 //!
-//! Besides the refusals above, these cases have another result than in git 2.98:
+//! Besides the refusals above, and what [`prepare_url()`] tells about names of remotes, these cases
+//! have another result than in git 2.98:
 //!
 //! - Refs are pruned after objects were received, not before, so that a failed fetch removes
 //!   nothing. The branch that `HEAD` of a bare repository points to, and those that worktrees use,
-//!   are not pruned.
+//!   are not pruned. If one ref cannot be removed, the others are. git may remove none.
+//! - A tag that pruning removes and the remote still has is fetched again, as by git, but also if
+//!   another ref could not be updated. If fetching it fails, it is not removed.
+//! - A ref that a refspec stores is not pruned. git may remove a remote-tracking ref that it is
+//!   to update, if a refspec of the caller has a destination there.
 //! - With pruning, a ref that a refspec with a short source names (`main:refs/remotes/o/main`) is
 //!   updated. git removes it first, and then fails to update it.
+//! - With refspecs of the caller, a ref that a negative refspec of the settings matches has no
+//!   remote-tracking ref, and an object id in the settings is only fetched if it is given too.
+//!   git updates the one and fetches the other, against its documentation.
+//! - A pattern that stores everything outside `refs/` (`refs/heads/*:x/*`) is an
+//!   [`Error::InvalidRefspec`] if the caller gives it. git fetches nothing for it.
+//! - Nothing tells that a ref is not stored as the settings say because a refspec of the caller
+//!   stores another one there, or because the name it would have is not valid. git warns.
+//! - If a refspec stores a ref under the name of a tag that would follow, that tag is not fetched.
+//!   git fails if the tag is not there yet.
+//! - Two refs that are stored as the same one by way of a symbolic ref are both updated, so the
+//!   later one stays.
+//! - A ref that is there as a packed ref keeps those below it (`a` and `a/b`) from being stored,
+//!   as a loose one does. git fails for both.
 //! - An object id in a refspec whose object is there is stored without asking the remote for it.
 //!   Over protocol v0 and v1, git fails if another object is missing.
 //! - A ref whose file is empty is written again. git fails.
@@ -68,8 +109,10 @@
 //!   case is not stored, as both would be the same file ([`Rejection::CaseConflict`]).
 //! - Fetching into a branch that is checked out is also refused if the refspec names a symbolic
 //!   ref to it.
-//! - Tags that match a negative refspec are never fetched. git fetches those it finds only after
-//!   receiving the objects they point to.
+//! - Tags that match a negative refspec are never fetched, and not fetched again after pruning
+//!   removed them. Only the refspecs of the caller count if there are any. git fetches such tags if
+//!   it finds them only after receiving the objects they point to, or after pruning.
+//! - `refs/remotes/<name>/HEAD` is also recorded if another ref could not be updated.
 //! - `fetch.showForcedUpdates=false` is not followed. With it, git rewinds refs without `+`.
 //! - `http.sslCAInfo` takes the place of the certificates of the system everywhere, as explained
 //!   for [`push`](crate::push#differences-from-git).
@@ -113,7 +156,7 @@ use crate::remote_config::{self, Remote, Remotes};
 pub use error::Error;
 
 use connected::Stop;
-use map::{Mapping, RemoteRef};
+use map::{InFetchHead, Mapping, RemoteRef};
 use receive::{Keep, Request};
 use settings::Settings;
 use update::{InUse, RemoteHead, Updater};
@@ -155,7 +198,7 @@ pub enum Status {
     Failed(Arc<Error>),
 }
 
-/// The result for one ref of the remote.
+/// The result for one ref of the remote, or for one of the places where it is stored.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RefOutcome {
@@ -167,13 +210,17 @@ pub struct RefOutcome {
     pub old: Option<ObjectId>,
     /// The value on the remote.
     pub new: ObjectId,
-    /// Whether `FETCH_HEAD` marks it as to be merged into the current branch.
+    /// Whether `FETCH_HEAD` marks it as to be merged into the current branch. If not, it may have
+    /// no line there at all, as explained for [refspecs](self#refspecs).
     pub for_merge: bool,
     /// What happened to the local ref.
     pub status: Status,
 }
 
 /// A ref that was to be removed, as the remote no longer has what it was fetched from.
+///
+/// A tag that the remote has under its own name may be in [`Outcome::refs`] too, if it was fetched
+/// again after that.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PrunedRef {
@@ -195,7 +242,8 @@ pub struct Outcome {
     pub refs: Vec<RefOutcome>,
     /// The refs removed, if pruning is on.
     pub pruned: Vec<PrunedRef>,
-    /// The full name of the branch that the remote's `HEAD` points to, as far as the remote told.
+    /// The full name of the branch that the remote's `HEAD` points to, as far as the remote told,
+    /// which over protocol v2 is asked only for what the refspecs need.
     /// This does not say whether `refs/remotes/<name>/HEAD` was changed.
     pub remote_head: Option<BString>,
 }
@@ -233,23 +281,36 @@ impl Outcome {
 /// See the [module documentation](self) for the settings that are read. For a `gix::Remote`, pass
 /// its name; changes made to it in memory do not apply.
 pub fn prepare<'repo>(repo: &'repo gix::Repository, name: &BStr) -> Prepare<'repo> {
-    Prepare {
-        repo,
-        name: name.to_owned(),
-        credentials: Credentials::None,
-        configure_client: None,
-        prune: None,
-        skip_hooks: false,
-        skip_tls_settings: false,
-        skip_proxy_settings: false,
-        action: "fetch",
-    }
+    Prepare::new(repo, Source::Remote(name.to_owned()))
+}
+
+/// Start configuring a fetch from `url`, after rewriting, like `git fetch <url>`.
+///
+/// Without [`Prepare::refspecs()`], the remote's `HEAD` is fetched, which is only recorded in
+/// `FETCH_HEAD`. There are two exceptions, as in git: if `branch.<name>.remote` of the current
+/// branch is the URL as it is given, what `branch.<name>.merge` says is fetched, and **with
+/// `fetch.pruneTags=true`, all tags are fetched and stored instead**, and with `fetch.prune=true`
+/// or [`Prepare::prune()`] those that the remote does not have are removed. Give the refspec `HEAD`
+/// to fetch only that, whatever the settings say.
+///
+/// No remote-tracking refs are updated, even if a configured remote has the same URL. If `url` is
+/// also the name of a configured remote, git fetches from that remote. Here the fetch is from
+/// `url`, and only `remote.<url>.proxy` and `proxyAuthMethod` are followed.
+pub fn prepare_url<'repo>(repo: &'repo gix::Repository, url: &BStr) -> Prepare<'repo> {
+    Prepare::new(repo, Source::Url(url.to_owned()))
+}
+
+/// What the caller asked to fetch from.
+pub(crate) enum Source {
+    Remote(BString),
+    Url(BString),
 }
 
 /// A fetch that is being configured. Run it with [`Prepare::execute()`].
 pub struct Prepare<'repo> {
     repo: &'repo gix::Repository,
-    name: BString,
+    from: Source,
+    refspecs: Vec<BString>,
     credentials: Credentials,
     configure_client: Option<Box<ConfigureClientFn>>,
     prune: Option<bool>,
@@ -260,7 +321,41 @@ pub struct Prepare<'repo> {
     action: &'static str,
 }
 
+impl<'repo> Prepare<'repo> {
+    fn new(repo: &'repo gix::Repository, from: Source) -> Prepare<'repo> {
+        Prepare {
+            repo,
+            from,
+            refspecs: Vec::new(),
+            credentials: Credentials::None,
+            configure_client: None,
+            prune: None,
+            skip_hooks: false,
+            skip_tls_settings: false,
+            skip_proxy_settings: false,
+            action: "fetch",
+        }
+    }
+}
+
 impl Prepare<'_> {
+    /// Fetch what `refspecs` say instead of what the configuration says, like
+    /// `git fetch <name> <refspec>...`. See [Refspecs](self#refspecs) for what that changes.
+    ///
+    /// They are written as for git: `main` names no place to store the branch, so it is recorded in
+    /// `FETCH_HEAD` and updates its remote-tracking ref, if the settings have one.
+    /// `main:refs/x/main` stores it there too, `+` before it allows updates that are not fast-forwards,
+    /// `refs/heads/*:refs/x/*` is for all that match, and `^refs/heads/topic` leaves one out. For
+    /// `tag v1` on the command line of git, write `refs/tags/v1:refs/tags/v1`.
+    ///
+    /// [`Prepare::execute()`] fails with [`Error::InvalidRefspec`], before anything is sent or
+    /// changed, if one is not accepted. With no refspecs, the fetch is as without this. The last
+    /// call applies.
+    pub fn refspecs(mut self, refspecs: impl IntoIterator<Item = impl Into<BString>>) -> Self {
+        self.refspecs = refspecs.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Start the reflog lines of updated refs with `action` instead of `fetch`, as git does where
     /// another command fetches (`GIT_REFLOG_ACTION`). The line of `refs/remotes/<name>/HEAD`
     /// keeps `fetch`, as with git.
@@ -385,7 +480,8 @@ impl Prepare<'_> {
     ) -> Result<Outcome, Error> {
         let Prepare {
             repo,
-            name,
+            from,
+            refspecs,
             mut credentials,
             configure_client,
             prune,
@@ -399,7 +495,7 @@ impl Prepare<'_> {
             url,
             settings,
             mut updater,
-        } = plan(repo, name.as_bstr(), prune, skip_hooks)?;
+        } = plan(repo, &from, &refspecs, prune, skip_hooks)?;
         let context = Context {
             base: repo.workdir(),
             skip_tls: skip_tls_settings,
@@ -457,6 +553,12 @@ impl Prepare<'_> {
         // The tags of what was received, which the remote did not send along.
         let mut tags = Vec::new();
         if settings.follows_tags() {
+            // A tag that the remote still has is fetched again after pruning removes it.
+            let pruned = if settings.prune {
+                map::stale(&settings, &updater.refs, &map)
+            } else {
+                Vec::new()
+            };
             tags = map::following_tags(
                 &remote_refs,
                 &settings,
@@ -464,6 +566,7 @@ impl Prepare<'_> {
                 &map,
                 &has_object,
                 &HashSet::new(),
+                &pruned,
             );
         }
         known.extend(map.iter().map(|mapping| mapping.id));
@@ -479,7 +582,8 @@ impl Prepare<'_> {
 
         let received = map
             .iter()
-            .chain(tags.iter().filter(|_| tags_error.is_none()));
+            .chain(tags.iter().filter(|_| tags_error.is_none()))
+            .filter(|mapping| mapping.fetch_head != InFetchHead::No);
         let lines: Vec<fetch_head::Line<'_>> = received
             .map(|mapping| fetch_head::Line {
                 id: mapping.id,
@@ -491,28 +595,35 @@ impl Prepare<'_> {
         std::fs::write(&fetch_head, content).map_err(Error::FetchHead)?;
 
         let pruned = if settings.prune {
-            updater.prune(&settings, &map)
+            // A tag that could not be fetched again stays.
+            let mut kept = map.clone();
+            if tags_error.is_some() {
+                kept.extend(tags.iter().cloned());
+            }
+            updater.prune(&settings, &kept)
         } else {
             Vec::new()
         };
-        let mut refs = Vec::with_capacity(map.len() + tags.len());
-        for mapping in &map {
-            let (old, status) = updater.update(mapping);
-            refs.push(outcome(repo, mapping, old, status));
-        }
-        for tag in &tags {
+        let mappings: Vec<&Mapping> = map.iter().chain(&tags).collect();
+        let mut refs: Vec<Option<RefOutcome>> = mappings.iter().map(|_| None).collect();
+        for index in updater.order(&mappings) {
+            let mapping = mappings[index];
             let (old, status) = match &tags_error {
-                Some(err) => (None, Status::Failed(err.clone())),
-                None => updater.update(tag),
+                Some(err) if index >= map.len() => {
+                    let local = mapping.local.as_ref();
+                    let old = local.and_then(|name| updater.refs.resolve(name).ok()?.value);
+                    (old, Status::Failed(err.clone()))
+                }
+                _ => updater.update(mapping),
             };
-            refs.push(outcome(repo, tag, old, status));
+            refs[index] = Some(outcome(repo, mapping, old, status));
         }
         if let Some(head) = &remote_head {
             updater.set_remote_head(head);
         }
         Ok(Outcome {
             url,
-            refs,
+            refs: refs.into_iter().flatten().collect(),
             pruned,
             remote_head: map::head_branch(&remote_refs),
         })
@@ -521,7 +632,7 @@ impl Prepare<'_> {
 
 /// Whether `FETCH_HEAD` marks it as to be merged, which only what leads to a commit can be.
 fn is_merged(repo: &gix::Repository, mapping: &Mapping) -> bool {
-    mapping.merge && connected::commit(repo, mapping.id).is_some()
+    mapping.fetch_head == InFetchHead::Merge && connected::commit(repo, mapping.id).is_some()
 }
 
 fn outcome(
@@ -557,10 +668,11 @@ pub(crate) struct Plan<'repo> {
 }
 
 /// Read the configuration and the refs, and fail for everything that can be known before
-/// connecting.
+/// connecting. `refspecs` are those of the caller, if any.
 pub(crate) fn plan<'repo>(
     repo: &'repo gix::Repository,
-    name: &BStr,
+    from: &Source,
+    refspecs: &[BString],
     prune: Option<bool>,
     skip_hooks: bool,
 ) -> Result<Plan<'repo>, Error> {
@@ -568,17 +680,26 @@ pub(crate) fn plan<'repo>(
     let config = snapshot.plumbing();
     connection::check_repository(repo, config)?;
     let remotes = Remotes::from_config(config, repo.object_hash()).map_err(Error::Unsupported)?;
-    let shown = remote_config::shown(name);
-    if remote_config::is_group(config, name).map_err(Error::Unsupported)? {
-        return Err(Error::Unsupported(format!(
-            "the group of remotes {shown} (remotes.{shown})"
-        )));
-    }
-    let remote = remotes.find(name).ok_or(Error::RemoteNotFound)?;
-    if remote.vcs {
-        return Err(Error::Unsupported(format!("remote.{shown}.vcs")));
-    }
-    let urls = remotes.fetch_urls(remote);
+    let remote = match from {
+        Source::Remote(name) => {
+            let name = name.as_bstr();
+            let shown = remote_config::shown(name);
+            if remote_config::is_group(config, name).map_err(Error::Unsupported)? {
+                return Err(Error::Unsupported(format!(
+                    "the group of remotes {shown} (remotes.{shown})"
+                )));
+            }
+            let remote = remotes.find(name).ok_or(Error::RemoteNotFound)?;
+            if remote.vcs {
+                return Err(Error::Unsupported(format!("remote.{shown}.vcs")));
+            }
+            remote.clone()
+        }
+        Source::Url(url) => remotes.of_url(url.as_bstr()),
+    };
+    let refspecs = settings::given_refspecs(refspecs, repo.object_hash())
+        .map_err(|index| Error::InvalidRefspec { index })?;
+    let urls = remotes.fetch_urls(&remote);
     remote_config::check_credentials_in_urls(config, &urls).map_err(Error::Unsupported)?;
     let url = urls.into_iter().next().ok_or(Error::NoUrl)?;
 
@@ -592,12 +713,12 @@ pub(crate) fn plan<'repo>(
         .map_err(Error::Unsupported)?
         .unwrap_or_default();
     let refs = Refs::read(repo, ignore_case).map_err(Error::Objects)?;
-    let settings =
-        Settings::read(repo, config, &remotes, remote, &refs, prune).map_err(Error::Unsupported)?;
+    let settings = Settings::read(repo, config, &remotes, &remote, &refs, refspecs, prune)
+        .map_err(Error::Unsupported)?;
     let in_use = InUse::read(repo, &refs, ignore_case)?;
     let writer = Writer::new(repo).map_err(Error::Unsupported)?;
     Ok(Plan {
-        remote: remote.clone(),
+        remote,
         url,
         settings,
         updater: Updater {

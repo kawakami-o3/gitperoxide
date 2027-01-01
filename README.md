@@ -59,6 +59,10 @@ let outcome = gitperoxide::fetch::prepare(&repo, "origin".into())
     .execute(&mut progress, &should_interrupt)?;
 ```
 
+`refspecs(["main", "+refs/heads/*:refs/x/*"])` fetches what these say instead. The
+remote-tracking refs of what is fetched are updated too. `fetch::prepare_url(&repo, url)` fetches
+from a URL that need not be configured.
+
 `execute()` fails without having changed a ref, or returns an `Outcome` with the status of every
 ref. One that was not updated does not stop the others, so look at `Outcome::is_complete()`. Every
 fetch that receives something adds a pack, and no maintenance is started. The documentation of the

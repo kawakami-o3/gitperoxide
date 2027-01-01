@@ -245,6 +245,15 @@ impl Refs {
         }
     }
 
+    /// `name` as it is compared with others: in lower case, with `core.ignoreCase`.
+    pub(crate) fn key(&self, name: &BStr) -> BString {
+        if self.folded.is_some() {
+            fold(name)
+        } else {
+            name.to_owned()
+        }
+    }
+
     /// The refs below `refs/`, sorted by name.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&BString, &Target)> {
         self.by_name.iter()

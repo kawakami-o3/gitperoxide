@@ -32,6 +32,8 @@ pub(crate) struct Branch {
 #[derive(Debug, Clone)]
 pub(crate) struct Remote {
     pub(crate) name: BString,
+    /// Whether it stands for a URL to fetch from, and not for a section of the configuration.
+    pub(crate) is_url: bool,
     /// As configured, before rewriting.
     pub(crate) urls: Vec<BString>,
     /// As configured, before rewriting.
@@ -228,6 +230,21 @@ impl Remotes {
         &self.remotes
     }
 
+    /// A remote without settings for `url`, as git makes one. A remote that is called like the URL
+    /// only tells which proxy to use.
+    pub(crate) fn of_url(&self, url: &BStr) -> Remote {
+        let mut remote = Remote::new(url);
+        remote.is_url = true;
+        remote.urls.push(url.to_owned());
+        if let Some(named) = self.find(url) {
+            remote.proxy.clone_from(&named.proxy);
+            remote
+                .proxy_auth_method
+                .clone_from(&named.proxy_auth_method);
+        }
+        remote
+    }
+
     /// The settings of the branch with the short name `name`.
     pub(crate) fn branch(&self, name: &BStr) -> Option<&Branch> {
         self.branches
@@ -307,6 +324,7 @@ impl Remote {
     fn new(name: &BStr) -> Remote {
         Remote {
             name: name.to_owned(),
+            is_url: false,
             urls: Vec::new(),
             push_urls: Vec::new(),
             fetch: Vec::new(),

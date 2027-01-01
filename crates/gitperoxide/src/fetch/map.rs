@@ -71,8 +71,18 @@ pub(crate) struct Mapping {
     pub(crate) local: Option<FullName>,
     /// Whether the refspec allows updates that are not fast-forwards.
     pub(crate) force: bool,
-    /// Whether `FETCH_HEAD` marks it as to be merged.
-    pub(crate) merge: bool,
+    pub(crate) fetch_head: InFetchHead,
+}
+
+/// Whether and how a ref is written to `FETCH_HEAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InFetchHead {
+    /// As to be merged, if it leads to a commit.
+    Merge,
+    NotForMerge,
+    /// Not at all, as it is there for another mapping: this one updates a remote-tracking ref in
+    /// addition.
+    No,
 }
 
 /// The prefixes of the refs to ask the remote for. It may list others too.
@@ -117,29 +127,37 @@ pub(crate) fn build(
 ) -> Result<Vec<Mapping>, Error> {
     let mut map = Vec::new();
     if settings.refspecs.is_empty() && settings.merge.names.is_empty() {
-        let head = find(remote_refs, "HEAD".into()).ok_or_else(|| missing("HEAD".into()))?;
+        let head = find(remote_refs, "HEAD".into()).ok_or_else(|| missing("HEAD".into(), None))?;
         map.push(Mapping {
             remote: head.name.clone(),
             id: head.id,
             local: None,
             force: false,
-            merge: true,
+            fetch_head: InFetchHead::Merge,
         });
     }
     for (index, refspec) in settings.refspecs.iter().enumerate() {
         add(&mut map, remote_refs, refspec, refs)?;
         if index == 0
+            && settings.tracking.is_none()
             && !settings.merge.configured
             && !refspec.pattern
             && let Some(first) = map.first_mut()
         {
-            first.merge = true;
+            first.fetch_head = InFetchHead::Merge;
         }
+    }
+    let mut tracked = Vec::new();
+    if let Some(tracking) = &settings.tracking {
+        for mapping in &mut map {
+            mapping.fetch_head = InFetchHead::Merge;
+        }
+        tracked = also_stored(&map, tracking, refs)?;
     }
     for name in &settings.merge.names {
         let names = candidates(name.as_bstr());
         if let Some(mapping) = map.iter_mut().find(|entry| names.contains(&entry.remote)) {
-            mapping.merge = true;
+            mapping.fetch_head = InFetchHead::Merge;
         } else if let Some(found) = find(remote_refs, name.as_bstr()) {
             // It is fetched for the merge even if no refspec stores it. A name the remote does
             // not have is found by what reads FETCH_HEAD.
@@ -148,7 +166,7 @@ pub(crate) fn build(
                 id: found.id,
                 local: None,
                 force: false,
-                merge: true,
+                fetch_head: InFetchHead::Merge,
             });
         }
     }
@@ -156,9 +174,11 @@ pub(crate) fn build(
         add(&mut map, remote_refs, &all_tags(object_hash), refs)?;
     } else if settings.follows_tags() {
         let fetched: HashSet<gix::ObjectId> = map.iter().map(|mapping| mapping.id).collect();
-        let tags = following_tags(remote_refs, settings, refs, &map, has_object, &fetched);
+        let tags = following_tags(remote_refs, settings, refs, &map, has_object, &fetched, &[]);
         map.extend(tags);
     }
+    // After all others, which have precedence where two are stored as the same ref.
+    map.extend(tracked);
     map.retain(|mapping| !is_excluded(settings, mapping.remote.as_bstr()));
     let mut map = without_duplicates(map)?;
     use_stored_spelling(&mut map, refs);
@@ -167,7 +187,7 @@ pub(crate) fn build(
 
 /// The remote's tags that are not in `map` and point, directly or in the end, to an object that is
 /// there, as `has_object` tells, or is in `fetched`. Sorted by name. Those that exist are left out,
-/// unless their object is missing.
+/// unless their object is missing or they are among `pruned`, which are to be removed.
 pub(crate) fn following_tags(
     remote_refs: &[RemoteRef],
     settings: &Settings,
@@ -175,14 +195,18 @@ pub(crate) fn following_tags(
     map: &[Mapping],
     has_object: &dyn Fn(&gix::oid) -> bool,
     fetched: &HashSet<gix::ObjectId>,
+    pruned: &[(FullName, gix::ObjectId)],
 ) -> Vec<Mapping> {
+    let pruned: HashSet<&BStr> = pruned.iter().map(|(name, _)| name.as_bstr()).collect();
     let mapped: HashSet<&BStr> = map
         .iter()
         .filter_map(|mapping| mapping.local.as_ref().map(FullName::as_bstr))
         .collect();
     let exists = |name: &BStr| {
-        refs.get(name)
-            .is_some_and(|target| target.try_id().is_none_or(has_object))
+        !pruned.contains(name)
+            && refs
+                .get(name)
+                .is_some_and(|target| target.try_id().is_none_or(has_object))
     };
     let is_there = |id: &gix::oid| fetched.contains(id) || has_object(id);
     let mut tags: BTreeMap<&BStr, Mapping> = BTreeMap::new();
@@ -204,7 +228,7 @@ pub(crate) fn following_tags(
             id: tag.id,
             local: Some(local),
             force: false,
-            merge: false,
+            fetch_head: InFetchHead::NotForMerge,
         });
     }
     let mut tags: Vec<Mapping> = tags.into_values().collect();
@@ -219,8 +243,59 @@ fn is_excluded(settings: &Settings, name: &BStr) -> bool {
         .any(|refspec| refspec.negative && refspec.matches(name))
 }
 
-fn missing(name: &BStr) -> Error {
+fn missing(name: &BStr, destination: Option<&BString>) -> Error {
+    let [name, _] = shown([name, destination.map_or("".into(), |name| name.as_bstr())]);
     Error::RefMap(format!("the remote has no ref '{name}'"))
+}
+
+/// `names` for an error message. A URL like `user:password@host/repo` reads as a refspec, and
+/// messages must not show credentials, so none is shown if one has an `@`.
+fn shown<const N: usize>(names: [&BStr; N]) -> [&BStr; N] {
+    if names.iter().any(|name| name.contains(&b'@')) {
+        names.map(|_| "<name>".into())
+    } else {
+        names
+    }
+}
+
+/// Where `tracking` stores what is in `map`, in addition. What it names but `map` does not have is
+/// not fetched.
+fn also_stored(map: &[Mapping], tracking: &[Refspec], refs: &Refs) -> Result<Vec<Mapping>, Error> {
+    let fetched: Vec<RemoteRef> = map
+        .iter()
+        .map(|mapping| RemoteRef {
+            name: mapping.remote.clone(),
+            id: mapping.id,
+            peeled: None,
+            symbolic: None,
+        })
+        .collect();
+    let mut tracked = Vec::new();
+    for refspec in tracking {
+        let stores = refspec
+            .destination
+            .as_ref()
+            .is_some_and(|name| !name.is_empty());
+        let is_fetched = refspec.pattern
+            || match refspec.object_id {
+                Some(_) => fetched
+                    .iter()
+                    .any(|entry| entry.name.eq_ignore_ascii_case(&refspec.source)),
+                None => find(&fetched, source(refspec)).is_some(),
+            };
+        if stores && is_fetched {
+            add(&mut tracked, &fetched, refspec, refs)?;
+        }
+    }
+    tracked.retain(|mapping| {
+        !tracking
+            .iter()
+            .any(|refspec| refspec.negative && refspec.matches(mapping.remote.as_bstr()))
+    });
+    for mapping in &mut tracked {
+        mapping.fetch_head = InFetchHead::No;
+    }
+    Ok(tracked)
 }
 
 /// The ref that `name` stands for, which may be short.
@@ -255,7 +330,7 @@ fn add(
             id,
             local,
             force: refspec.force,
-            merge: false,
+            fetch_head: InFetchHead::NotForMerge,
         });
     };
     if refspec.pattern {
@@ -279,7 +354,8 @@ fn add(
         return Ok(());
     }
     let name = source(refspec);
-    let found = find(remote_refs, name).ok_or_else(|| missing(name))?;
+    let found =
+        find(remote_refs, name).ok_or_else(|| missing(name, refspec.destination.as_ref()))?;
     push(&found.name, found.id, local);
     Ok(())
 }
@@ -298,23 +374,30 @@ pub(crate) fn full_local_name(name: &BStr) -> BString {
     [prefix, name].concat().into()
 }
 
-/// Keep the first of several entries that store the same ref as the same one.
+/// Keep the first of several entries that store the same ref as the same one. One that only updates
+/// a remote-tracking ref in addition gives way to any other that stores that ref.
 fn without_duplicates(map: Vec<Mapping>) -> Result<Vec<Mapping>, Error> {
-    let mut seen: BTreeMap<FullName, BString> = BTreeMap::new();
+    let mut seen: BTreeMap<FullName, (BString, InFetchHead)> = BTreeMap::new();
     let mut out = Vec::with_capacity(map.len());
     for mapping in map {
         if let Some(local) = &mapping.local {
             match seen.get(local) {
-                Some(remote) if *remote == mapping.remote => continue,
-                Some(remote) => {
+                Some((remote, _)) if *remote == mapping.remote => continue,
+                Some((_, kept))
+                    if mapping.fetch_head == InFetchHead::No && *kept != InFetchHead::No =>
+                {
+                    continue;
+                }
+                Some((remote, _)) => {
+                    let [first, second, local] =
+                        shown([remote.as_bstr(), mapping.remote.as_bstr(), local.as_bstr()]);
                     return Err(Error::RefMap(format!(
-                        "both '{remote}' and '{}' would be stored as '{}'",
-                        mapping.remote,
-                        local.as_bstr()
+                        "both '{first}' and '{second}' would be stored as '{local}'"
                     )));
                 }
                 None => {
-                    seen.insert(local.clone(), mapping.remote.clone());
+                    let entry = (mapping.remote.clone(), mapping.fetch_head);
+                    seen.insert(local.clone(), entry);
                 }
             }
         }

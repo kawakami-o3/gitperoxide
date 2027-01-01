@@ -195,10 +195,26 @@ pub fn fetch(
     name: &str,
     configure: impl FnOnce(fetch::Prepare<'_>) -> fetch::Prepare<'_>,
 ) -> Result<fetch::Outcome, fetch::Error> {
-    tls::install_crypto_provider();
     let repo = open(repo);
-    let prepare = fetch::prepare(&repo, name.into())
-        .with_http_client(Box::new(|builder| Ok(builder.no_proxy())));
+    run(fetch::prepare(&repo, name.into()), configure)
+}
+
+/// As [`fetch()`], from `url` instead of a remote.
+pub fn fetch_url(
+    repo: &Path,
+    url: &str,
+    configure: impl FnOnce(fetch::Prepare<'_>) -> fetch::Prepare<'_>,
+) -> Result<fetch::Outcome, fetch::Error> {
+    let repo = open(repo);
+    run(fetch::prepare_url(&repo, url.into()), configure)
+}
+
+fn run<'repo>(
+    prepare: fetch::Prepare<'repo>,
+    configure: impl FnOnce(fetch::Prepare<'repo>) -> fetch::Prepare<'repo>,
+) -> Result<fetch::Outcome, fetch::Error> {
+    tls::install_crypto_provider();
+    let prepare = prepare.with_http_client(Box::new(|builder| Ok(builder.no_proxy())));
     configure(prepare).execute(&mut gix::progress::Discard, &AtomicBool::new(false))
 }
 

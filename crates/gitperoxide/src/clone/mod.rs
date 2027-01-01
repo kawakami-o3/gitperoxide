@@ -131,8 +131,8 @@ use gix::refs::FullName;
 
 pub use crate::connection::ConfigureClientFn;
 use crate::connection::{self, Credentials, Purpose};
-use crate::fetch::map::{self, Mapping};
-use crate::fetch::{self, Plan, Receiver, check_interrupt, connected, receive};
+use crate::fetch::map::{self, InFetchHead, Mapping};
+use crate::fetch::{self, Plan, Receiver, Source, check_interrupt, connected, receive};
 use crate::http_settings::Context;
 use crate::ref_update::{Resolved, Writer, without_replacements, write_new_packed_refs};
 use crate::remote_config::Tags;
@@ -352,12 +352,13 @@ impl Prepare {
         }
         let rebase = create::sets_up_rebase(repo.config_snapshot().plumbing())?;
         let default_branch = head::default_branch(repo.config_snapshot().plumbing());
+        let from = Source::Remote(name.to_owned());
         let Plan {
             remote,
             url: fetch_url,
             settings,
             ..
-        } = fetch::plan(&repo, name, None, skip_hooks)?;
+        } = fetch::plan(&repo, &from, &[], None, skip_hooks)?;
         // git is still in the directory it was started in when it reads the files of certificates.
         let context = Context {
             base: None,
@@ -389,7 +390,7 @@ impl Prepare {
             mut settings,
             updater,
             ..
-        } = fetch::plan(&repo, name, None, skip_hooks)?;
+        } = fetch::plan(&repo, &from, &[], None, skip_hooks)?;
         // git's clone gets all tags, whatever `tagOpt` says about later fetches.
         settings.tags = Tags::All;
         settings.merge = Default::default();
@@ -421,7 +422,7 @@ impl Prepare {
                 id,
                 local: None,
                 force: false,
-                merge: false,
+                fetch_head: InFetchHead::NotForMerge,
             });
         }
 

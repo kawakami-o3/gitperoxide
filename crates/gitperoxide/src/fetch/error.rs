@@ -20,6 +20,13 @@ pub enum Error {
     RemoteNotFound,
     /// The remote has no URL.
     NoUrl,
+    /// A refspec given to the fetch is not one that git accepts, or stores refs outside `refs/`.
+    /// Nothing was changed.
+    InvalidRefspec {
+        /// Which of the refspecs, counted from 0. Its text is left out, as it may be a URL with
+        /// credentials that was passed by mistake.
+        index: usize,
+    },
     /// Connecting to the remote failed.
     Connect(BoxError),
     /// The transport could not be configured.
@@ -40,7 +47,8 @@ pub enum Error {
     /// The remote sent something that does not follow the protocol.
     Protocol(String),
     /// The refspecs do not fit the remote's refs: a ref that is named does not exist, or two refs
-    /// would be stored as the same one.
+    /// would be stored as the same one. Names with an `@` are left out of the message, as they may
+    /// be part of a URL with credentials.
     RefMap(String),
     /// The ref is checked out in a worktree, or used by a rebase or bisection there, so that
     /// changing it would make the worktree and its branch differ.
@@ -67,6 +75,9 @@ impl fmt::Display for Error {
             Error::Unsupported(what) => write!(f, "not supported: {what}"),
             Error::RemoteNotFound => f.write_str("the configuration has no remote with this name"),
             Error::NoUrl => f.write_str("the remote has no URL to fetch from"),
+            Error::InvalidRefspec { index } => {
+                write!(f, "the refspec at index {index} cannot be used for a fetch")
+            }
             Error::Connect(_) => f.write_str("could not connect to the remote"),
             Error::Configure(_) => f.write_str("could not configure the transport"),
             Error::Authentication(_) => f.write_str("authentication with the remote failed"),

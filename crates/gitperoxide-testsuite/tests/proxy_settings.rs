@@ -263,6 +263,10 @@ fn in_a_process() {
                         .map(drop)
                         .map_err(Into::into)
                 }
+                Some(("fetch", url)) => configure!(fetch::prepare_url(&repo, url.into()))
+                    .execute(&mut progress, &interrupt)
+                    .map(drop)
+                    .map_err(Into::into),
                 _ => configure!(fetch::prepare(&repo, "origin".into()))
                     .execute(&mut progress, &interrupt)
                     .map(drop)
@@ -763,11 +767,15 @@ fn every_operation_uses_the_proxy_of_its_remote() {
          [url \"http://r.invalid:{{http}}/\"]\ninsteadOf = http://given.invalid/\n\
          [remote \"{HTTP}\"]\nproxy = {{c}}\n"
     );
-    let git = format!("push --quiet {given} :refs/heads/gone");
-    let (git, output) = f.run(By::Git, &git, HTTP, &config, &[]);
-    assert_eq!(git.asked[0], "b GET r.invalid:http", "{output}");
-    let (own, output) = f.run(By::Own, &format!("push {given}"), HTTP, &config, &[]);
-    assert_eq!(own.asked[0], "b GET r.invalid:http", "{output}");
+    for (git, own) in [
+        (format!("push --quiet {given} :refs/heads/gone"), "push"),
+        (format!("fetch --quiet {given} main"), "fetch"),
+    ] {
+        let (git, output) = f.run(By::Git, &git, HTTP, &config, &[]);
+        assert_eq!(git.asked[0], "b GET r.invalid:http", "{output}");
+        let (own, output) = f.run(By::Own, &format!("{own} {given}"), HTTP, &config, &[]);
+        assert_eq!(own.asked[0], "b GET r.invalid:http", "{output}");
+    }
 
     // Nothing is sent to the first URL if the proxy for the second cannot be used.
     let config = format!(
