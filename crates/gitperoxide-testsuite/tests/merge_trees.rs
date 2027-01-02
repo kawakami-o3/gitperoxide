@@ -891,3 +891,20 @@ fn union_merges_lines_as_git_does() {
         Refused("git may merge in another way"),
     );
 }
+
+/// A submodule in place of one of the three files is not read.
+#[test]
+fn lines_of_a_file_in_place_of_a_submodule_are_not_compared() {
+    let other: String = (0..40).map(|line| format!("other {line}\n")).collect();
+    let text = numbers(40, &[]);
+    let scene = [
+        with(
+            files(&[("d1/b", &text)]),
+            vec![(Submodule, "d3/b", "1".repeat(40))],
+        ),
+        files(&[("d1/b", &text), ("d3/b", &other)]),
+        files(&[("d3/b", &text)]),
+    ];
+    let union = attributes(".gitattributes", "b merge=union\n");
+    check(scene, &union, Refused("git may merge in another way"));
+}

@@ -503,12 +503,31 @@ impl<'a> Merger<'a> {
             return Ok(());
         }
         let nothing = ObjectId::empty_blob(self.repo.object_hash());
+        // What was merged, unless one of the two is no file.
         let ids = |change: &Change| match change {
-            Change::Addition { id, .. } => Some((nothing, *id)),
+            Change::Addition { id, entry_mode, .. } => {
+                entry_mode.is_blob().then_some((nothing, *id))
+            }
             Change::Modification {
-                previous_id, id, ..
-            } => Some((*previous_id, *id)),
-            Change::Rewrite { source_id, id, .. } => Some((*source_id, *id)),
+                previous_id,
+                previous_entry_mode,
+                id,
+                entry_mode,
+                ..
+            } => {
+                let are_files = previous_entry_mode.is_blob() && entry_mode.is_blob();
+                are_files.then_some((*previous_id, *id))
+            }
+            Change::Rewrite {
+                source_id,
+                source_entry_mode,
+                id,
+                entry_mode,
+                ..
+            } => {
+                let are_files = source_entry_mode.is_blob() && entry_mode.is_blob();
+                are_files.then_some((*source_id, *id))
+            }
             Change::Deletion { .. } => None,
         };
         let may_differ = match (ids(&conflict.ours), ids(&conflict.theirs)) {
