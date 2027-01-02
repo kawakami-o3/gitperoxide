@@ -189,6 +189,38 @@ impl Histories {
     }
 }
 
+impl Histories {
+    /// A file of few different lines, with moved blocks, and its versions on both sides.
+    fn lines(&mut self) -> Vec<(usize, Tree)> {
+        const LINES: [&str; 7] = ["a\n", "b\n", "env:\n", "}\n", "\n", "  }\n", "}\r\n"];
+        let base: Vec<&str> = (0..3 + self.random.below(10))
+            .map(|_| *self.random.of(&LINES))
+            .collect();
+        let mut side = || {
+            let mut lines = base.clone();
+            for _ in 0..*self.random.of(&[1, 1, 2, 3]) {
+                let at = self.random.below(lines.len() + 1);
+                let end = (at + 1 + self.random.below(3)).min(lines.len());
+                match self.random.below(4) {
+                    0 => drop(lines.drain(at..end)),
+                    1 => {
+                        let block: Vec<&str> = lines.drain(at..end).collect();
+                        let to = self.random.below(lines.len() + 1);
+                        lines.splice(to..to, block);
+                    }
+                    2 if at < lines.len() => lines[at] = self.random.of(&LINES),
+                    _ => lines.insert(at, self.random.of(&LINES)),
+                }
+            }
+            lines.concat()
+        };
+        let (ours, theirs) = (side(), side());
+        [(0, base.concat()), (1, ours), (1, theirs)]
+            .map(|(parents, text)| (parents, Tree::from([("f".to_owned(), (File, text))])))
+            .into()
+    }
+}
+
 /// Put `entry` at `path`, in place of what is in the way.
 fn put(tree: &mut Tree, path: String, entry: (EntryKind, String)) {
     tree.retain(|other, _| {
@@ -203,8 +235,24 @@ fn compare(seed: u64, similar: bool, count: usize, refused: usize) {
         random: Random(seed),
         similar,
     };
+    let histories = (0..count).map(|_| histories.history()).collect();
+    compare_histories(histories, &[], refused);
+}
+
+/// Compare 200 merges of lines, of which `refused` are refused.
+fn compare_lines(seed: u64, config: &[(&str, &str)], refused: usize) {
+    let mut histories = Histories {
+        random: Random(seed),
+        similar: false,
+    };
+    let histories = (0..200).map(|_| histories.lines()).collect();
+    compare_histories(histories, config, refused);
+}
+
+/// Compare one merge of each of `histories`, of which `refused` are refused.
+fn compare_histories(histories: Vec<Vec<(usize, Tree)>>, config: &[(&str, &str)], refused: usize) {
+    let count = histories.len();
     // All histories are in one repository, each on branches of its own.
-    let histories: Vec<_> = (0..count).map(|_| histories.history()).collect();
     let names: Vec<[String; 3]> = (0..count)
         .map(|number| ["o", "t", "b"].map(|side| format!("{side}{number}")))
         .collect();
@@ -232,6 +280,9 @@ fn compare(seed: u64, similar: bool, count: usize, refused: usize) {
     }
     let dir = tempfile::tempdir().expect("create temporary directory");
     let repo = build(&dir.path().join("repo"), Format::Sha1, &commits);
+    for (key, value) in config {
+        git::run(&repo.path, &["config", key, value]);
+    }
     let pairs: String = names
         .iter()
         .map(|[ours, theirs, _]| format!("{ours} {theirs}\n"))
@@ -258,7 +309,8 @@ fn compare(seed: u64, similar: bool, count: usize, refused: usize) {
         *counted.entry(verdict).or_insert(0) += 1;
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert_eq!(counted.get("refused"), Some(&refused), "{counted:?}");
+    let found = counted.get("refused").copied().unwrap_or(0);
+    assert_eq!(found, refused, "{counted:?}");
     let clean = counted.get("clean").copied().unwrap_or(0);
     assert!(clean * 3 > count, "{counted:?}");
 }
@@ -308,4 +360,19 @@ fn random_merges_are_those_of_git() {
 fn random_merges_of_similar_files_are_those_of_git_or_refused() {
     // Without the check of renames, a conflict is missed with this seed.
     compare(12, true, 100, 18);
+}
+
+#[test]
+fn random_merges_of_lines_are_those_of_git() {
+    compare_lines(1, &[], 0);
+}
+
+#[test]
+fn random_merges_of_lines_with_diff3_are_those_of_git_or_refused() {
+    compare_lines(2, &[("merge.conflictStyle", "diff3")], 0);
+}
+
+#[test]
+fn random_merges_of_lines_with_union_are_those_of_git_or_refused() {
+    compare_lines(3, &[("merge.default", "union")], 16);
 }

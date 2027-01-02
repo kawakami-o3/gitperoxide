@@ -89,6 +89,10 @@
 //!   identity that is not UTF-8;
 //! - where a merge driver of the configuration (`merge.<name>.*`) applies to a file whose content
 //!   is merged, or where the attribute `merge` differs between the paths of a renamed file;
+//! - where changes of both sides overlap in a file, and git may merge its lines in another way: with
+//!   the merge driver `union`, if there are several such places, or one that both sides have some
+//!   lines of in common, or any with `merge.conflictStyle` set to `diff3` or `zdiff3`; and with
+//!   these styles in other files, if the changes have the same result;
 //! - where a submodule was moved to another commit on both sides;
 //! - where git may take other files for renamed than gix, and so merge in another way: if several
 //!   removed and added files are similar to each other, if there are more than `merge.renameLimit`
@@ -143,6 +147,7 @@
 
 mod error;
 pub(crate) mod forward;
+mod lines;
 mod message;
 mod renames;
 pub(crate) mod settings;

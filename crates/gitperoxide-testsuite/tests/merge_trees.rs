@@ -819,3 +819,75 @@ fn attribute_files_of_the_index_are_checked() {
         "{result:?}"
     );
 }
+
+/// Words, each on a line of its own.
+fn words(texts: [&str; 3]) -> [Entries<'static>; 3] {
+    texts.map(|text| {
+        let lines: String = text.split(' ').map(|word| format!("{word}\n")).collect();
+        files(&[("f", &lines)])
+    })
+}
+
+#[test]
+fn lines_are_merged_as_git_merges_them() {
+    for texts in [
+        ["A B C D", "C D A B D", "A B D"],
+        ["b b a", "b b b a", "b a b a b"],
+        ["env env step4 env", "env env env", "env step0 env env"],
+    ] {
+        check(words(texts), &nothing, Conflict);
+    }
+    check(words(["b }", "c b b } }", "b } }"]), &nothing, Clean);
+}
+
+#[test]
+fn lines_are_merged_as_git_merges_them_with_diff3() {
+    let setup = |algorithm| {
+        config(&[
+            ("merge.conflictStyle", "diff3"),
+            ("diff.algorithm", algorithm),
+        ])
+    };
+    for (algorithm, texts) in [
+        ("myers", ["{ = =", "x1 { { =", "{ ="]),
+        ("histogram", ["} b a b b a", "b a a b b", "} b a a b b"]),
+    ] {
+        check(
+            words(texts),
+            &setup(algorithm),
+            Refused("git may merge in another way"),
+        );
+    }
+    // The same change on both sides is merged.
+    check(
+        words(["a b c d e", "a x c d e", "a x c d y"]),
+        &setup("histogram"),
+        Clean,
+    );
+}
+
+#[test]
+fn union_merges_lines_as_git_does() {
+    let union = attributes(".gitattributes", "f merge=union\n");
+    check(
+        words([
+            "top x y end",
+            "top o1 } = } = ) o2 end",
+            "top t1 } = } = ) t2 end",
+        ]),
+        &union,
+        Refused("git may merge in another way"),
+    );
+    // One place where nothing is in common is merged.
+    check(words(["a b c", "a x c", "a y c"]), &union, Clean);
+    // With the other styles, no place is.
+    let setup = |repo: &Repo| {
+        union(repo);
+        config(&[("merge.conflictStyle", "zdiff3")])(repo);
+    };
+    check(
+        words(["a b c", "a x c", "a y c"]),
+        &setup,
+        Refused("git may merge in another way"),
+    );
+}

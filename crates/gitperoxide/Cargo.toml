@@ -20,6 +20,7 @@ gix = { workspace = true, features = [
     "excludes",
     "merge",
 ] }
+gix-imara-diff.workspace = true
 gix-pack.workspace = true
 reqwest.workspace = true
 whoami.workspace = true

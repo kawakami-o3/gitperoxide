@@ -14,6 +14,7 @@ use merge::blob::builtin_driver::text;
 use merge::tree::{Conflict, DirectoryRenames, Resolution, TreatAsUnresolved};
 
 use super::Error;
+use super::lines::How;
 use super::renames::{self, Search, paths_of};
 use super::settings::ForCommit;
 use crate::checkout::{engine, global_attributes};
@@ -447,9 +448,11 @@ impl<'a> Merger<'a> {
                 continue;
             }
             let (mut pending, mut related) = (vec![first], BTreeSet::new());
-            let mut has_merged = false;
+            let mut merged = Vec::new();
             while let Some(at) = pending.pop() {
-                has_merged |= conflicts[at].content_merge().is_some();
+                if conflicts[at].content_merge().is_some() {
+                    merged.push(at);
+                }
                 for path in &paths[at] {
                     if related.insert(*path) {
                         for other in &with_path[path] {
@@ -460,7 +463,7 @@ impl<'a> Merger<'a> {
                     }
                 }
             }
-            if !has_merged {
+            if merged.is_empty() {
                 continue;
             }
             let mut drivers = HashMap::new();
@@ -478,8 +481,61 @@ impl<'a> Merger<'a> {
                     conflicts[first].ours.location()
                 )));
             }
+            if let Some(driver) = drivers.into_keys().next() {
+                for at in merged {
+                    self.check_lines(&conflicts[at], driver)?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Refuse a file whose lines git may merge in another way.
+    fn check_lines(&self, conflict: &Conflict, driver: Driver) -> Result<(), Error> {
+        use gix::diff::tree_with_rewrites::Change;
+
+        let how = How {
+            algorithm: self.settings.algorithm,
+            style: self.settings.conflict_style,
+            is_union: driver == Driver::Union,
+        };
+        if driver == Driver::Binary || how.is_safe() {
+            return Ok(());
+        }
+        let nothing = ObjectId::empty_blob(self.repo.object_hash());
+        let ids = |change: &Change| match change {
+            Change::Addition { id, .. } => Some((nothing, *id)),
+            Change::Modification {
+                previous_id, id, ..
+            } => Some((*previous_id, *id)),
+            Change::Rewrite { source_id, id, .. } => Some((*source_id, *id)),
+            Change::Deletion { .. } => None,
+        };
+        let may_differ = match (ids(&conflict.ours), ids(&conflict.theirs)) {
+            (Some((base, ours)), Some((same_base, theirs))) if base == same_base => {
+                let [base, ours, theirs] = [self.blob(base)?, self.blob(ours)?, self.blob(theirs)?];
+                let files = [&base[..], &ours, &theirs];
+                // git merges no lines of binary files.
+                let is_binary = |data: &&[u8]| data[..data.len().min(8000)].contains(&0);
+                !files.iter().any(is_binary) && how.may_differ(files)
+            }
+            _ => true,
+        };
+        if may_differ {
+            return Err(Error::Unsupported(format!(
+                "overlapping changes of '{}' that git may merge in another way",
+                conflict.ours.location()
+            )));
+        }
+        Ok(())
+    }
+
+    fn blob(&self, id: ObjectId) -> Result<Vec<u8>, Error> {
+        if id == ObjectId::empty_blob(self.repo.object_hash()) {
+            return Ok(Vec::new());
+        }
+        let blob = self.repo.find_object(id).map_err(Error::objects)?;
+        Ok(blob.detach().data)
     }
 
     fn driver(&mut self, path: &BStr) -> Result<Driver, Error> {

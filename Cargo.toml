@@ -24,6 +24,8 @@ license = "MIT OR Apache-2.0"
 gix = { version = "0.91", default-features = false, features = ["sha1", "sha256"] }
 # Re-exported by gitperoxide for `configure_client`; TLS is chosen through gitperoxide's features,
 # so no defaults. Proxies of git's configuration may be SOCKS ones.
+# Not used directly: older versions find other changed lines than git, and so merge differently.
+gix-imara-diff = { version = "0.3.5", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["socks"] }
 # Pack generation (`data::output`) sits behind gix-pack's `generate` feature, which gix does not
 # enable. The cache, which gix does not set up, makes reading a whole history faster.
