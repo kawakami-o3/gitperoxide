@@ -12,6 +12,7 @@ use gix::objs::tree::EntryKind;
 use super::Error;
 use crate::git_config::{entries, git_bool};
 use crate::gitmodules::{Gitmodules, Source};
+use crate::grafts;
 use crate::submodule::{self, entry_at};
 
 /// What git does with the submodules of a push.
@@ -110,10 +111,7 @@ pub(super) fn unpushed(
     if tips.is_empty() {
         return Ok(Vec::new());
     }
-    let graft_file = std::env::var_os("GIT_GRAFT_FILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo.common_dir().join("info").join("grafts"));
-    check_grafts(&graft_file, repo.object_hash())?;
+    grafts::check(repo).map_err(fail)?;
 
     let pattern = remotes_pattern(remote);
     let mut hidden = Vec::new();
@@ -313,44 +311,6 @@ fn peel_to_commit(
     }
 }
 
-/// Fail if the file at `path` has a graft that git applies, which gix does not.
-fn check_grafts(path: &Path, hash: gix::hash::Kind) -> Result<(), Error> {
-    let content = match std::fs::read(path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(failed(err)),
-    };
-    if content.lines().any(|line| is_graft(line, hash)) {
-        return Err(fail(
-            "grafts (info/grafts or GIT_GRAFT_FILE), which git applies to history and gix does \
-             not",
-        ));
-    }
-    Ok(())
-}
-
-/// git's `isspace()`.
-fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
-}
-
-/// Whether git's `read_graft_line()` takes `line` for a graft: an object id and the ids of its
-/// parents, each after one whitespace character.
-fn is_graft(line: &[u8], hash: gix::hash::Kind) -> bool {
-    let line = line.trim_end_with(|c| c.is_ascii() && is_space(c as u8));
-    if line.is_empty() || line.starts_with(b"#") {
-        return false;
-    }
-    let len = hash.len_in_hex();
-    let is_id = |hex: &[u8]| hex.len() == len && hex.iter().all(u8::is_ascii_hexdigit);
-    line.len() >= len
-        && is_id(&line[..len])
-        && (line.len() - len).is_multiple_of(len + 1)
-        && line[len..]
-            .chunks(len + 1)
-            .all(|chunk| is_space(chunk[0]) && is_id(&chunk[1..]))
-}
-
 /// A gitlink that a commit changed.
 struct Change {
     commit: gix::ObjectId,
@@ -535,10 +495,7 @@ fn needs_pushing(
         return Ok(false);
     };
     let repo = submodule::open(superproject, git_dir).map_err(Error::SubmoduleCheck)?;
-    check_grafts(
-        &repo.common_dir().join("info").join("grafts"),
-        repo.object_hash(),
-    )?;
+    grafts::check_own_file(&repo).map_err(fail)?;
 
     let mut missing = false;
     for id in ids {
@@ -773,25 +730,5 @@ mod tests {
             "https://example.com/r.git",
             "refs/remotes/https/main"
         ));
-    }
-
-    #[test]
-    fn grafts_are_lines_git_reads() {
-        let id = "1".repeat(40);
-        let parent = "2".repeat(40);
-        let sha1 = gix::hash::Kind::Sha1;
-        assert!(is_graft(id.as_bytes(), sha1));
-        assert!(is_graft(format!("{id} {parent}  \r").as_bytes(), sha1));
-        assert!(is_graft(format!("{id}\t{parent}").as_bytes(), sha1));
-        assert!(is_graft("A".repeat(40).as_bytes(), sha1));
-        assert!(!is_graft("1".repeat(64).as_bytes(), sha1));
-        assert!(!is_graft(b"   ", sha1));
-        assert!(!is_graft(format!("#{id}").as_bytes(), sha1));
-        assert!(!is_graft(format!("{id}  {parent}").as_bytes(), sha1));
-        assert!(!is_graft(
-            format!("{id} {}", "2".repeat(39)).as_bytes(),
-            sha1
-        ));
-        assert!(!is_graft(b"not a graft", sha1));
     }
 }
