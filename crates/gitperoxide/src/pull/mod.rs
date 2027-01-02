@@ -597,8 +597,13 @@ impl<'repo> Merger<'repo> {
         let outcome = match self.mode {
             Mode::Safe => {
                 let message = format!("{ACTION}: Fast-forward");
-                self.forward()
-                    .fast_forward(head, merged, &message, progress, should_interrupt)?
+                self.forward().fast_forward(
+                    head,
+                    merged,
+                    message.as_str().into(),
+                    progress,
+                    should_interrupt,
+                )?
             }
             Mode::Force => self.reset(merged, progress, should_interrupt)?,
         };

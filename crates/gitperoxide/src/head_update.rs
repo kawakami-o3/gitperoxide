@@ -131,6 +131,11 @@ impl<'repo> HeadUpdate<'repo> {
         }
     }
 
+    /// Write reflog lines with `time`, unless `GIT_COMMITTER_DATE` gives another.
+    pub(crate) fn set_time(&mut self, time: &BStr) {
+        self.writer.set_time(time);
+    }
+
     pub(crate) fn branch(&self) -> Option<&FullName> {
         self.branch.as_ref()
     }
@@ -194,7 +199,7 @@ impl<'repo> HeadUpdate<'repo> {
 
     /// The reflog lines of a move to `new`: for the ref that moves and for `HEAD`. git does not
     /// write a ref whose value stays, but adds the line of `HEAD` if that refers to a branch.
-    pub(crate) fn lines(&self, new: gix::ObjectId, message: &str) -> Result<Lines, BoxError> {
+    pub(crate) fn lines(&self, new: gix::ObjectId, message: &BStr) -> Result<Lines, BoxError> {
         let moved = self.moved();
         let mut logs: Vec<&BStr> = Vec::new();
         if self.value != Some(new) {
@@ -217,7 +222,12 @@ impl<'repo> HeadUpdate<'repo> {
     ) -> Result<T, ResetError<T, E>> {
         let locked = self.lock(new).map_err(ResetError::Lock)?;
         let prepared = new
-            .map(|new| Ok((self.lines(new, message)?, self.lock_orig_head_for_reset()?)))
+            .map(|new| {
+                Ok((
+                    self.lines(new, message.into())?,
+                    self.lock_orig_head_for_reset()?,
+                ))
+            })
             .transpose()
             .map_err(|err| ResetError::Lock(LockError::Ref(err)))?;
         let done = work().map_err(ResetError::Work)?;
@@ -276,7 +286,7 @@ impl<'repo> HeadUpdate<'repo> {
         } else {
             Some(
                 self.writer
-                    .lines(&["ORIG_HEAD".into()], (old, head), message)?,
+                    .lines(&["ORIG_HEAD".into()], (old, head), message.into())?,
             )
         };
         let transaction = self

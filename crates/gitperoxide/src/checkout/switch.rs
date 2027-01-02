@@ -92,7 +92,7 @@ pub(super) fn run(
             .map_err(Error::Unsupported)?;
         let create = policy.creates("HEAD".into());
         if create || exists {
-            let committer = reflog::Committer::resolve(&identity).map_err(Error::Unsupported)?;
+            let committer = reflog::Ident::resolve(&identity).map_err(Error::Unsupported)?;
             let path = reflog::path(repo, "HEAD".into()).map_err(Error::Unsupported)?;
             // The names go in as their bytes, as git writes them, UTF-8 or not.
             let mut message = BString::from("checkout: moving from ");

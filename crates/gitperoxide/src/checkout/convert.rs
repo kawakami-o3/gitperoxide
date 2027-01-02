@@ -221,7 +221,23 @@ fn quotes_a_macro_or_nul(line: &[u8]) -> bool {
 /// macro of that name that the repository's `.gitattributes` defines, which git applies to the
 /// lines of these files too.
 pub(crate) fn global_attribute_problem(data: &[u8]) -> Option<String> {
+    system_attribute_problem(data, &does_not_convert)
+}
+
+/// Whether the attribute `name` in `state` does not change what is written.
+fn does_not_convert(name: &str, state: gix::attrs::StateRef<'_>) -> bool {
     use gix::attrs::StateRef;
+
+    (UNCONVERTING_ATTRIBUTES.contains(&name) || name.starts_with("linguist-"))
+        && matches!(state, StateRef::Value(_) | StateRef::Unset)
+}
+
+/// As [`global_attribute_problem()`], where `is_harmless` tells for an attribute and its state
+/// whether it changes nothing.
+pub(crate) fn system_attribute_problem(
+    data: &[u8],
+    is_harmless: &dyn Fn(&str, gix::attrs::StateRef<'_>) -> bool,
+) -> Option<String> {
     use gix::attrs::parse::Kind;
 
     for line in data.lines() {
@@ -241,10 +257,7 @@ pub(crate) fn global_attribute_problem(data: &[u8]) -> Option<String> {
                 return Some("has a line that gix does not read".into());
             };
             let name = assignment.name.as_str();
-            let unconverting =
-                UNCONVERTING_ATTRIBUTES.contains(&name) || name.starts_with("linguist-");
-            let assigned = matches!(assignment.state, StateRef::Value(_) | StateRef::Unset);
-            if !unconverting || !assigned {
+            if !is_harmless(name, assignment.state) {
                 return Some(format!(
                     "assigns the attribute '{name}', which may change what is written"
                 ));

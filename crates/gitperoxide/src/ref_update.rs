@@ -377,7 +377,7 @@ pub(crate) struct Writer<'repo> {
     store: gix::refs::file::Store,
     policy: reflog::Policy,
     /// The committer of reflog lines, or why there is none, which matters only if one is written.
-    committer: Result<reflog::Committer, String>,
+    committer: Result<reflog::Ident, String>,
     timeouts: (Fail, Fail),
 }
 
@@ -392,9 +392,17 @@ impl<'repo> Writer<'repo> {
             repo,
             store,
             policy: reflog::Policy::from_config(&config, repo.is_bare())?,
-            committer: reflog::Committer::resolve(&identity),
+            committer: reflog::Ident::resolve(&identity),
             timeouts: lock_timeouts(&config)?,
         })
+    }
+
+    /// Write reflog lines with `time`, unless `GIT_COMMITTER_DATE` gives another, so that they have
+    /// the one of a commit.
+    pub(crate) fn set_time(&mut self, time: &BStr) {
+        if let Ok(committer) = &mut self.committer {
+            committer.set_time(time);
+        }
     }
 
     /// Why reflog lines cannot be written.
@@ -502,7 +510,7 @@ impl<'repo> Writer<'repo> {
         (old, new): (Option<gix::ObjectId>, gix::ObjectId),
         message: &str,
     ) -> Result<(), BoxError> {
-        let lines = self.lines(logs, (old, new), message)?;
+        let lines = self.lines(logs, (old, new), message.into())?;
         let transaction = self.lock(name, target, expected)?;
         lines.append()?;
         transaction.commit(None)?;
@@ -571,7 +579,7 @@ impl<'repo> Writer<'repo> {
         &self,
         logs: &[&BStr],
         (old, new): (Option<gix::ObjectId>, gix::ObjectId),
-        message: &str,
+        message: &BStr,
     ) -> Result<Lines, BoxError> {
         let mut to_append = Vec::new();
         for log in logs {
@@ -589,7 +597,7 @@ impl<'repo> Writer<'repo> {
         } else {
             let old = old.unwrap_or_else(|| gix::ObjectId::null(self.repo.object_hash()));
             let committer = self.committer.as_ref().map_err(String::clone)?;
-            reflog::line(&old, &new, committer, message.into())
+            reflog::line(&old, &new, committer, message)
         };
         Ok(Lines { to_append, line })
     }

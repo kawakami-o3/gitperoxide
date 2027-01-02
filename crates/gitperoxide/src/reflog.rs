@@ -8,7 +8,8 @@
 //!
 //! The committer of a line is resolved here too, as git resolves it. Where none is configured, it
 //! is made up from the login and host names. Configured identities that git would change by
-//! removing characters are refused.
+//! removing characters are refused. For a commit, which stays in the history, nothing is made up
+//! ([`Ident::given()`]).
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -151,6 +152,10 @@ pub(crate) struct IdentityConfig {
     user_email: Option<BString>,
     committer_name: Option<BString>,
     committer_email: Option<BString>,
+    author_name: Option<BString>,
+    author_email: Option<BString>,
+    /// `user.useConfigOnly`.
+    config_only: bool,
     /// Whether any of `user.email`, `author.email` and `committer.email` is set, which keeps git
     /// from reading `EMAIL`.
     email_given: bool,
@@ -198,6 +203,13 @@ impl IdentityConfig {
                         ));
                     }
                 }
+                if let Some(entry) = entries(&section)?
+                    .iter()
+                    .rfind(|entry| entry.key == "useconfigonly")
+                {
+                    let value = entry.value.as_ref().map(|value| value.as_bstr());
+                    identity.config_only = git_bool(value) == Some(true);
+                }
             }
             for key in ["name", "email"] {
                 if !body.contains_value_name(key) {
@@ -212,6 +224,8 @@ impl IdentityConfig {
                     (b"user", "email") => identity.user_email = last,
                     (b"committer", "name") => identity.committer_name = last,
                     (b"committer", "email") => identity.committer_email = last,
+                    (b"author", "name") => identity.author_name = last,
+                    (b"author", "email") => identity.author_email = last,
                     _ => {}
                 }
             }
@@ -220,33 +234,134 @@ impl IdentityConfig {
     }
 }
 
-/// The committer of reflog lines: name, e-mail and, if `GIT_COMMITTER_DATE` gives it, the date
-/// as `<seconds> <±hhmm>`.
+/// Whose identity it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    Author,
+    Committer,
+}
+
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Role::Author => "author",
+            Role::Committer => "committer",
+        }
+    }
+}
+
+/// What the environment and the configuration say about an identity, checked.
+struct Given {
+    name: Option<BString>,
+    email: Option<BString>,
+    date: Option<BString>,
+}
+
+/// The committer of reflog lines, or the author or committer of a commit: name, e-mail and, if
+/// `GIT_COMMITTER_DATE` or `GIT_AUTHOR_DATE` gives it, the date as `<seconds> <±hhmm>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Committer {
+pub(crate) struct Ident {
     name: BString,
     email: BString,
     date: Option<BString>,
 }
 
-impl Committer {
+impl Ident {
     /// Resolve the committer from the environment of the process and from `identity`, as git's
     /// `git_committer_info` does.
     ///
     /// A name that is not given is the login name, and an e-mail address that is not given is
     /// `<login name>@<host name>`. git takes the name from the user's full name and the host from
     /// `/etc/mailname` or DNS; no network is used here.
-    pub(crate) fn resolve(identity: &IdentityConfig) -> Result<Committer, String> {
-        Committer::resolve_with(identity, &|name| std::env::var_os(name), &system_names)
+    pub(crate) fn resolve(identity: &IdentityConfig) -> Result<Ident, String> {
+        Ident::resolve_with(identity, &|name| std::env::var_os(name), &system_names)
     }
 
-    /// [`Committer::resolve`] with the environment variables that `env` gives, and the login and
+    /// [`Ident::resolve`] with the environment variables that `env` gives, and the login and
     /// host names that `names` gives.
     fn resolve_with(
         identity: &IdentityConfig,
         env: &dyn Fn(&str) -> Option<OsString>,
         names: &dyn Fn() -> (BString, BString),
-    ) -> Result<Committer, String> {
+    ) -> Result<Ident, String> {
+        let given = Given::read(Role::Committer, identity, true, env)?;
+        let name = given
+            .name
+            .unwrap_or_else(|| without_crud(names().0.as_bstr()));
+        let email = given.email.unwrap_or_else(|| {
+            let (mut email, host) = names();
+            email.push_byte(b'@');
+            email.push_str(host);
+            without_crud(email.as_bstr())
+        });
+        Ok(Ident {
+            name,
+            email,
+            date: given.date,
+        })
+    }
+
+    /// The author or committer of a commit, made at `time` unless the environment gives a date.
+    ///
+    /// Where neither the environment nor the configuration has a name or an e-mail address, this
+    /// fails: git may make them up from the login and host names, and they would stay in the
+    /// history.
+    pub(crate) fn given(
+        role: Role,
+        identity: &IdentityConfig,
+        time: &BStr,
+    ) -> Result<Ident, String> {
+        Ident::given_with(role, identity, time, &|name| std::env::var_os(name))
+    }
+
+    fn given_with(
+        role: Role,
+        identity: &IdentityConfig,
+        time: &BStr,
+        env: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Result<Ident, String> {
+        // `EMAIL` counts as made up with `user.useConfigOnly`.
+        let given = Given::read(role, identity, !identity.config_only, env)?;
+        let require = |value: Option<BString>, what: &str, key: &str| {
+            let role = role.name();
+            let value = value.ok_or_else(|| {
+                format!("no {role} {what} is configured, as by {role}.{key} or user.{key}")
+            })?;
+            if value.to_str().is_err() {
+                return Err(format!("the {role} {what} '{value}', which is not UTF-8"));
+            }
+            Ok(value)
+        };
+        Ok(Ident {
+            name: require(given.name, "name", "name")?,
+            email: require(given.email, "e-mail address", "email")?,
+            date: Some(given.date.unwrap_or_else(|| time.to_owned())),
+        })
+    }
+
+    /// Use `time` ([`now()`]) as the date, unless the environment gave one.
+    pub(crate) fn set_time(&mut self, time: &BStr) {
+        self.date.get_or_insert_with(|| time.to_owned());
+    }
+}
+
+impl Given {
+    /// Read the identity of `role` as git reads it, with the environment variable `EMAIL` if
+    /// `use_email` says so.
+    fn read(
+        role: Role,
+        identity: &IdentityConfig,
+        use_email: bool,
+        env: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Result<Given, String> {
+        let (own_name, own_email, prefix) = match role {
+            Role::Author => (&identity.author_name, &identity.author_email, "GIT_AUTHOR"),
+            Role::Committer => (
+                &identity.committer_name,
+                &identity.committer_email,
+                "GIT_COMMITTER",
+            ),
+        };
         let var = |name: &str| -> Result<Option<BString>, String> {
             env(name)
                 .map(|value| {
@@ -258,60 +373,48 @@ impl Committer {
         let non_empty = |value: &Option<BString>| value.clone().filter(|value| !value.is_empty());
         // What is configured counts before what is made up, also if it is empty, which is refused
         // below.
-        let configured = |committer: &Option<BString>, user: &Option<BString>| {
-            non_empty(committer)
+        let configured = |own: &Option<BString>, user: &Option<BString>| {
+            non_empty(own)
                 .or_else(|| user.clone())
-                .or_else(|| committer.clone())
+                .or_else(|| own.clone())
         };
-        let name = match var("GIT_COMMITTER_NAME")? {
+        let name = match var(&format!("{prefix}_NAME"))? {
             Some(name) => Some(name),
-            None => configured(&identity.committer_name, &identity.user_name),
+            None => configured(own_name, &identity.user_name),
         };
-        let email = match var("GIT_COMMITTER_EMAIL")? {
+        let email = match var(&format!("{prefix}_EMAIL"))? {
             Some(email) => Some(email),
-            None => match configured(&identity.committer_email, &identity.user_email) {
-                None if !identity.email_given => non_empty(&var("EMAIL")?),
+            None => match configured(own_email, &identity.user_email) {
+                None if use_email && !identity.email_given => non_empty(&var("EMAIL")?),
                 email => email,
             },
         };
-        let name = match name {
-            Some(name) => {
-                check_ident_part(name.as_bstr(), "name")?;
-                name
+        for (value, what) in [(&name, "name"), (&email, "e-mail")] {
+            if let Some(value) = value {
+                check_ident_part(value.as_bstr(), role, what)?;
             }
-            None => without_crud(names().0.as_bstr()),
-        };
-        let email = match email {
-            Some(email) => {
-                check_ident_part(email.as_bstr(), "e-mail")?;
-                email
-            }
-            None => {
-                let (mut email, host) = names();
-                email.push_byte(b'@');
-                email.push_str(host);
-                without_crud(email.as_bstr())
-            }
-        };
-        let date = var("GIT_COMMITTER_DATE")?
+        }
+        let date = var(&format!("{prefix}_DATE"))?
             .map(|date| {
                 parse_date(date.as_bstr()).ok_or_else(|| {
-                    format!(
-                        "GIT_COMMITTER_DATE={date}: only the form @<seconds> <+hhmm> is supported"
-                    )
+                    format!("{prefix}_DATE={date}: only the form @<seconds> <+hhmm> is supported")
                 })
             })
             .transpose()?;
-        Ok(Committer { name, email, date })
+        Ok(Given { name, email, date })
     }
+}
 
-    /// `Name <email> <seconds> <±hhmm>`, with the date of `GIT_COMMITTER_DATE` or the current time
-    /// and offset of the local time zone.
-    fn signature(&self) -> BString {
-        let date = match &self.date {
-            Some(date) => date.clone(),
-            None => format_time(gix::date::Time::now_local_or_utc()),
-        };
+/// The current time with the offset of the local time zone, as `<seconds> <±hhmm>`.
+pub(crate) fn now() -> BString {
+    format_time(gix::date::Time::now_local_or_utc())
+}
+
+impl Ident {
+    /// `Name <email> <seconds> <±hhmm>`, with the date of the environment or the current time and
+    /// offset of the local time zone.
+    pub(crate) fn signature(&self) -> BString {
+        let date = self.date.clone().unwrap_or_else(now);
         let mut out = self.name.clone();
         out.push_str(" <");
         out.push_str(&self.email);
@@ -354,24 +457,25 @@ fn without_crud(value: &BStr) -> BString {
 
 /// Refuse a name or e-mail that git would write otherwise: empty, with a character git removes
 /// at either end (bytes up to 0x20 and `,:;<>"\'`), or with `<`, `>` or a line feed in it.
-fn check_ident_part(value: &BStr, what: &str) -> Result<(), String> {
+fn check_ident_part(value: &BStr, role: Role, what: &str) -> Result<(), String> {
+    let role = role.name();
     if value.is_empty() {
-        return Err(format!("an empty committer {what}"));
+        return Err(format!("an empty {role} {what}"));
     }
     if value.first().is_some_and(is_crud) || value.last().is_some_and(is_crud) {
         return Err(format!(
-            "the committer {what} '{value}', from whose ends git removes characters"
+            "the {role} {what} '{value}', from whose ends git removes characters"
         ));
     }
     if value.contains(&b'<') || value.contains(&b'>') || value.contains(&b'\n') {
         return Err(format!(
-            "the committer {what} '{value}', from which git removes characters"
+            "the {role} {what} '{value}', from which git removes characters"
         ));
     }
     Ok(())
 }
 
-/// Read `GIT_COMMITTER_DATE` of the form `@<seconds> <±hhmm>` and return `<seconds> <±hhmm>`.
+/// Read `GIT_COMMITTER_DATE` or `GIT_AUTHOR_DATE` of the form `@<seconds> <±hhmm>` and return `<seconds> <±hhmm>`.
 ///
 /// The seconds are decimal without leading zeros (`0` itself is accepted) and at most
 /// `i64::MAX`. The offset has four digits, minutes below 60, and is not `-0000`. git reads other
@@ -410,12 +514,7 @@ fn format_time(time: gix::date::Time) -> BString {
 
 /// The reflog line `<old> <new> <committer>\t<message>\n`, with the message's whitespace
 /// collapsed as git's `copy_reflog_msg` does. An empty message has no tab.
-pub(crate) fn line(
-    old: &gix::oid,
-    new: &gix::oid,
-    committer: &Committer,
-    message: &BStr,
-) -> BString {
+pub(crate) fn line(old: &gix::oid, new: &gix::oid, committer: &Ident, message: &BStr) -> BString {
     let mut out = BString::from(format!("{} {} ", old.to_hex(), new.to_hex()));
     out.push_str(committer.signature());
     let message = collapse_whitespace(message);
@@ -480,7 +579,7 @@ mod tests {
         IdentityConfig::from_config(&file)
     }
 
-    fn committer(config: &str, env: &[(&str, &str)]) -> Result<Committer, String> {
+    fn committer(config: &str, env: &[(&str, &str)]) -> Result<Ident, String> {
         let identity = identity(config)?;
         let env: Vec<(String, OsString)> = env
             .iter()
@@ -491,7 +590,7 @@ mod tests {
                 .find(|(var, _)| var == name)
                 .map(|(_, value)| value.clone())
         };
-        Committer::resolve_with(&identity, &var, &|| ("login".into(), "host".into()))
+        Ident::resolve_with(&identity, &var, &|| ("login".into(), "host".into()))
     }
 
     fn name_and_email(config: &str, env: &[(&str, &str)]) -> Result<(String, String), String> {
@@ -621,6 +720,76 @@ mod tests {
         }
     }
 
+    /// The author and the committer of a commit, or why there is none.
+    fn of_commit(config: &str, env: &[(&str, &str)]) -> [Result<String, String>; 2] {
+        let identity = identity(config).expect("readable identities");
+        let var = |name: &str| {
+            env.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| OsString::from(value))
+        };
+        [Role::Author, Role::Committer].map(|role| {
+            Ident::given_with(role, &identity, "5 +0000".into(), &var)
+                .map(|ident| ident.signature().to_string())
+        })
+    }
+
+    #[test]
+    fn identities_of_commits_are_read_from_their_own_settings_first() {
+        let both = |value: &str| [Ok(value.to_owned()), Ok(value.to_owned())];
+        let user = "[user]\n\tname = U\n\temail = u@x\n";
+        assert_eq!(of_commit(user, &[]), both("U <u@x> 5 +0000"));
+        let config = format!(
+            "{user}[author]\n\tname = A\n\temail = a@x\n[committer]\n\tname = C\n\temail =\n"
+        );
+        assert_eq!(
+            of_commit(&config, &[]),
+            [Ok("A <a@x> 5 +0000".into()), Ok("C <u@x> 5 +0000".into())]
+        );
+        let env = [
+            ("GIT_AUTHOR_NAME", "E"),
+            ("GIT_COMMITTER_EMAIL", "e@x"),
+            ("GIT_AUTHOR_DATE", "@7 +0100"),
+            ("GIT_COMMITTER_DATE", "@8 -0100"),
+        ];
+        assert_eq!(
+            of_commit(&config, &env),
+            [Ok("E <a@x> 7 +0100".into()), Ok("C <e@x> 8 -0100".into())]
+        );
+    }
+
+    #[test]
+    fn identities_of_commits_are_not_made_up() {
+        let fails =
+            |config: &str, env: &[(&str, &str)]| of_commit(config, env).map(|ident| ident.is_err());
+        assert_eq!(fails("", &[]), [true, true]);
+        assert_eq!(fails("[user]\n\tname = U\n", &[]), [true, true]);
+        assert_eq!(fails("[user]\n\temail = u@x\n", &[]), [true, true]);
+        assert_eq!(
+            fails("[author]\n\tname = A\n\temail = a@x\n", &[]),
+            [false, true]
+        );
+        // `EMAIL` counts only without any e-mail key, and not with `user.useConfigOnly`.
+        let env = [("EMAIL", "env@x")];
+        assert_eq!(fails("[user]\n\tname = U\n", &env), [false, false]);
+        for more in ["useConfigOnly", "useConfigOnly = true"] {
+            let config = format!("[user]\n\tname = U\n\t{more}\n");
+            assert_eq!(fails(&config, &env), [true, true], "{more}");
+        }
+        let config = "[user]\n\tname = U\n\tuseConfigOnly\n\tuseConfigOnly = no\n";
+        assert_eq!(fails(config, &env), [false, false]);
+        let config = "[user]\n\tname = U\n[author]\n\temail = a@x\n";
+        assert_eq!(fails(config, &env), [false, true]);
+        let user = "[user]\n\tname = U\n\temail = u@x\n";
+        for (name, value) in [
+            ("GIT_AUTHOR_NAME", ""),
+            ("GIT_AUTHOR_EMAIL", "<a@x>"),
+            ("GIT_AUTHOR_DATE", "yesterday"),
+        ] {
+            assert_eq!(fails(user, &[(name, value)]), [true, false], "{name}");
+        }
+    }
+
     #[test]
     fn missing_identities_are_made_up_and_empty_ones_refused() {
         assert_eq!(name_and_email("", &[]), pair("login", "login@host"));
@@ -643,7 +812,7 @@ mod tests {
     fn made_up_identities_have_no_characters_that_git_removes() {
         let identity = IdentityConfig::default();
         let names = || (" a<b>\n, ".into(), "host.".into());
-        let made_up = Committer::resolve_with(&identity, &|_| None, &names).expect("a committer");
+        let made_up = Ident::resolve_with(&identity, &|_| None, &names).expect("a committer");
         assert_eq!(made_up.name, "ab");
         assert_eq!(made_up.email, "ab, @host.");
     }
@@ -728,7 +897,7 @@ mod tests {
 
     #[test]
     fn lines_have_the_form_git_writes() {
-        let committer = Committer {
+        let committer = Ident {
             name: "C".into(),
             email: "c@x".into(),
             date: Some("1700000000 +0000".into()),

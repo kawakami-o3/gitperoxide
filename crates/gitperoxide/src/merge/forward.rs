@@ -3,6 +3,8 @@
 
 use std::sync::atomic::AtomicBool;
 
+use gix::bstr::BStr;
+
 use crate::checkout::{self, Mode};
 use crate::head_update::{HeadUpdate, LockError};
 use crate::ref_update::BoxError;
@@ -82,7 +84,7 @@ impl Forward<'_, '_> {
         &self,
         head: gix::ObjectId,
         merged: gix::ObjectId,
-        message: &str,
+        message: &BStr,
         progress: &mut dyn gix::DynNestedProgress,
         should_interrupt: &AtomicBool,
     ) -> Result<checkout::Outcome, Error> {
@@ -112,7 +114,7 @@ impl Forward<'_, '_> {
         let locked = self.head.lock(Some(merged))?;
         let lines = self
             .head
-            .lines(merged, "initial pull")
+            .lines(merged, "initial pull".into())
             .map_err(Error::Ref)?;
         let outcome = self.checkout(merged, for_filters, progress, should_interrupt)?;
         updated(outcome, || {
@@ -129,7 +131,7 @@ pub(crate) fn remove_state(head: &HeadUpdate<'_>) {
 }
 
 /// Write the refs with `write` after the checkout, whose `outcome` the error has if that fails.
-fn updated(
+pub(crate) fn updated(
     outcome: checkout::Outcome,
     write: impl FnOnce() -> Result<(), BoxError>,
 ) -> Result<checkout::Outcome, Error> {

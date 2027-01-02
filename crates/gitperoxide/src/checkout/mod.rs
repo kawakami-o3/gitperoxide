@@ -607,8 +607,11 @@ pub(crate) mod global_attributes;
 mod restore;
 mod switch;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+
+use gix::bstr::BString;
 
 pub use error::{Error, FilterError, LocalChange, LocalChangeKind, Operation, PathError};
 pub use restore::{Restore, restore};
@@ -881,6 +884,84 @@ pub(crate) fn commit_over(
     )
 }
 
+/// Why [`merged()`] failed.
+pub(crate) enum MergedError {
+    /// The index has other entries than `HEAD` at these paths. Nothing was changed.
+    Staged(Vec<BString>),
+    Checkout(Error),
+}
+
+impl From<Error> for MergedError {
+    fn from(err: Error) -> Self {
+        MergedError::Checkout(err)
+    }
+}
+
+/// Check out `merged_tree`, the result of a merge into `head_tree`, without changing `HEAD`. As
+/// git's merge, this keeps changes in the worktree, and refuses any in the index. A filter process
+/// gets neither a ref nor a commit.
+pub(crate) fn merged(
+    repo: &gix::Repository,
+    head_tree: gix::ObjectId,
+    merged_tree: gix::ObjectId,
+    run_filters: bool,
+    progress: &mut dyn gix::DynNestedProgress,
+    should_interrupt: &AtomicBool,
+) -> Result<Outcome, MergedError> {
+    let workdir = repo.workdir().ok_or(Error::NoWorktree)?.to_owned();
+    let filters = engine::Filters {
+        run: run_filters,
+        metadata: Default::default(),
+    };
+    run_engine_if(
+        repo,
+        &workdir,
+        Start::Tree(head_tree),
+        merged_tree,
+        (Mode::Safe, filters),
+        |index, head| match staged(index, head) {
+            paths if paths.is_empty() => Ok(()),
+            paths => Err(MergedError::Staged(paths)),
+        },
+        progress,
+        should_interrupt,
+    )
+}
+
+/// The paths at which `index` has another entry than `head`, the index of the tree of `HEAD`, among
+/// them those added with intent-to-add. Empty if there are unmerged entries, which are refused as
+/// such.
+pub(crate) fn staged(index: &gix::index::State, head: &gix::index::State) -> Vec<BString> {
+    use gix::index::entry::Flags;
+
+    if index.entries().iter().any(|entry| entry.stage_raw() != 0) {
+        return Vec::new();
+    }
+    let entries = |state: &'_ gix::index::State| -> BTreeMap<BString, _> {
+        state
+            .entries()
+            .iter()
+            .map(|entry| {
+                let is_intent = entry.flags.contains(Flags::INTENT_TO_ADD);
+                (
+                    entry.path(state).to_owned(),
+                    (entry.mode, entry.id, is_intent),
+                )
+            })
+            .collect()
+    };
+    let (mut ours, head) = (entries(index), entries(head));
+    let mut paths: Vec<BString> = Vec::new();
+    for (path, entry) in head {
+        if ours.remove(&path) != Some(entry) {
+            paths.push(path);
+        }
+    }
+    paths.extend(ours.into_keys());
+    paths.sort();
+    paths
+}
+
 /// What the index and the worktree are taken to have before a checkout.
 enum Start {
     /// The tree of `HEAD`, as it is once the index is locked.
@@ -900,6 +981,31 @@ fn run_engine(
     progress: &mut dyn gix::DynNestedProgress,
     should_interrupt: &AtomicBool,
 ) -> Result<Outcome, Error> {
+    run_engine_if(
+        repo,
+        workdir,
+        start,
+        target_tree,
+        (mode, filters),
+        |_, _| Ok(()),
+        progress,
+        should_interrupt,
+    )
+}
+
+/// As [`run_engine()`], if `check` allows it for the index and that of the tree of `HEAD`, which
+/// it gets once the index is locked.
+#[expect(clippy::too_many_arguments)]
+fn run_engine_if<E: From<Error>>(
+    repo: &gix::Repository,
+    workdir: &Path,
+    start: Start,
+    target_tree: gix::ObjectId,
+    (mode, filters): (Mode, engine::Filters),
+    check: impl FnOnce(&gix::index::State, &gix::index::State) -> Result<(), E>,
+    progress: &mut dyn gix::DynNestedProgress,
+    should_interrupt: &AtomicBool,
+) -> Result<Outcome, E> {
     let lock = lock_index(repo)?;
 
     // With the lock held, read the index and HEAD again: they may have changed since `repo`
@@ -914,9 +1020,10 @@ fn run_engine(
     let head = repo
         .index_from_tree(&head_tree)
         .map_err(Error::boxed(Error::Objects))?;
+    check(&index, &head)?;
     let target = index_of_tree(repo, target_tree)?;
 
-    engine::update(
+    Ok(engine::update(
         engine::Update {
             repo,
             workdir,
@@ -932,7 +1039,7 @@ fn run_engine(
         },
         progress,
         should_interrupt,
-    )
+    )?)
 }
 
 /// The index that has what `tree` has, if git allows its names in an index.

@@ -1559,24 +1559,40 @@ pub(crate) fn check_attribute_files(
     workdir: &Path,
     states: &[&gix::index::State],
 ) -> Result<(), Error> {
-    let mut blobs: BTreeMap<&BStr, BTreeSet<gix::ObjectId>> = BTreeMap::new();
-    let mut dirs: BTreeSet<&BStr> = BTreeSet::new();
+    check_attribute_blobs(repo, states)?;
+    let paths = states.iter().flat_map(|state| entry_paths(state));
+    check_worktree_attribute_files(workdir, &directories(paths))
+}
+
+/// The directories of `paths` at any level, with the root as an empty path.
+pub(crate) fn directories<'a>(paths: impl IntoIterator<Item = &'a BStr>) -> BTreeSet<&'a BStr> {
+    let mut dirs = BTreeSet::new();
     dirs.insert("".into());
+    for path in paths {
+        dirs.extend(
+            path_and_parents(path)
+                .filter(|(_, is_dir)| *is_dir)
+                .map(|(dir, _)| dir),
+        );
+    }
+    dirs
+}
+
+/// The part of [`check_attribute_files()`] for the blobs of `states`.
+pub(crate) fn check_attribute_blobs(
+    repo: &gix::Repository,
+    states: &[&gix::index::State],
+) -> Result<(), Error> {
+    let mut blobs: BTreeMap<&BStr, BTreeSet<gix::ObjectId>> = BTreeMap::new();
     for state in states {
         for entry in state.entries() {
             let path = entry.path(state);
-            dirs.extend(
-                path_and_parents(path)
-                    .filter(|(_, is_dir)| *is_dir)
-                    .map(|(dir, _)| dir),
-            );
             let is_blob = convert::mode_to_read(entry.mode) == EntryMode::FILE;
             if is_blob && split_parent(path).1 == ".gitattributes" {
                 blobs.entry(path).or_default().insert(entry.id);
             }
         }
     }
-    let refuse = |what: String, problem: &str| Error::Unsupported(format!("{what} {problem}"));
     for (path, ids) in blobs {
         for id in ids {
             let header = repo.find_header(id).map_err(Error::boxed(Error::Objects))?;
@@ -1590,10 +1606,20 @@ pub(crate) fn check_attribute_files(
                 ),
             };
             if let Some(problem) = problem {
-                return Err(refuse(format!("the blob of '{path}'"), problem));
+                return Err(Error::Unsupported(format!(
+                    "the blob of '{path}' {problem}"
+                )));
             }
         }
     }
+    Ok(())
+}
+
+/// The part of [`check_attribute_files()`] for the files in the directories `dirs` of the worktree.
+pub(crate) fn check_worktree_attribute_files(
+    workdir: &Path,
+    dirs: &BTreeSet<&BStr>,
+) -> Result<(), Error> {
     for dir in dirs {
         let name = attributes_path(dir);
         let file = worktree_path(workdir, name.as_bstr())?;
@@ -1608,7 +1634,9 @@ pub(crate) fn check_attribute_files(
             None => convert::content_problem(&std::fs::read(&file).map_err(Error::Worktree)?),
         };
         if let Some(problem) = problem {
-            return Err(refuse(format!("'{name}' in the worktree"), problem));
+            return Err(Error::Unsupported(format!(
+                "'{name}' in the worktree {problem}"
+            )));
         }
     }
     Ok(())
@@ -1632,17 +1660,15 @@ pub(crate) fn check_attribute_links(
     workdir: &Path,
     states: &[&gix::index::State],
 ) -> Result<(), Error> {
-    let mut dirs: BTreeSet<&BStr> = BTreeSet::new();
-    dirs.insert("".into());
-    for state in states {
-        for path in entry_paths(state) {
-            dirs.extend(
-                path_and_parents(path)
-                    .filter(|(_, is_dir)| *is_dir)
-                    .map(|(dir, _)| dir),
-            );
-        }
-    }
+    let paths = states.iter().flat_map(|state| entry_paths(state));
+    check_attribute_links_in(workdir, &directories(paths))
+}
+
+/// As [`check_attribute_links()`], for the directories `dirs`.
+pub(crate) fn check_attribute_links_in(
+    workdir: &Path,
+    dirs: &BTreeSet<&BStr>,
+) -> Result<(), Error> {
     for dir in dirs {
         let name = attributes_path(dir);
         match std::fs::symlink_metadata(worktree_path(workdir, name.as_bstr())?) {
