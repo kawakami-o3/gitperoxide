@@ -22,8 +22,8 @@ pub(crate) struct HeadUpdate<'repo> {
 
 /// Why the ref to move could not be locked.
 pub(crate) enum LockError {
-    /// It or `ORIG_HEAD` is locked or cannot be read, it conflicts with another ref, or it changed
-    /// since it was read.
+    /// It, `HEAD` or `ORIG_HEAD` is locked or cannot be read, it conflicts with another ref, or it
+    /// changed since it was read.
     Ref(BoxError),
     /// `HEAD` could not be read again.
     Head(checkout::Error),
@@ -40,11 +40,12 @@ pub(crate) enum ResetError<T, E> {
     NotUpdated { done: T, source: BoxError },
 }
 
-/// The locked ref to move.
+/// The locked ref to move, and the locked `HEAD`.
 pub(crate) struct Locked<'a> {
-    /// Gives it the new value, if it gets one.
+    /// Gives the ref the new value, if it gets one.
     transaction: Option<Transaction<'a, 'a>>,
-    /// The lock of a ref that keeps its value, or stays unborn.
+    /// The locks of refs that keep their value, or stay unborn: `HEAD` if it refers to a branch,
+    /// and the ref to move if it does not move.
     _locks: Vec<gix::lock::Marker>,
 }
 
@@ -130,6 +131,11 @@ impl<'repo> HeadUpdate<'repo> {
         }
     }
 
+    /// Write reflog lines with `time`, unless `GIT_COMMITTER_DATE` gives another.
+    pub(crate) fn set_time(&mut self, time: &BStr) {
+        self.writer.set_time(time);
+    }
+
     pub(crate) fn branch(&self) -> Option<&FullName> {
         self.branch.as_ref()
     }
@@ -147,9 +153,18 @@ impl<'repo> HeadUpdate<'repo> {
 
     /// Lock the ref to move, to set it to `new` once the lock is committed. Without `new`, `HEAD`
     /// has to be unborn and stays so.
+    ///
+    /// A `HEAD` that refers to a branch is locked too, so that nothing switches to another branch
+    /// while the worktree is checked out. Like git where it updates a branch through `HEAD`, this
+    /// locks `HEAD` first, so that the two never wait for each other.
     pub(crate) fn lock(&self, new: Option<gix::ObjectId>) -> Result<Locked<'_>, LockError> {
         let moved = self.moved();
-        let locked = match new {
+        let mut locks = if self.branch.is_some() {
+            self.writer.hold(&["HEAD".into()]).map_err(LockError::Ref)?
+        } else {
+            Vec::new()
+        };
+        let transaction = match new {
             Some(new) if self.value != Some(new) => {
                 let expected = match self.value {
                     Some(value) => PreviousValue::MustExistAndMatch(Target::Object(value)),
@@ -158,31 +173,33 @@ impl<'repo> HeadUpdate<'repo> {
                         PreviousValue::MustNotExist
                     }
                 };
-                self.writer
+                let transaction = self
+                    .writer
                     .lock(&moved, Target::Object(new), expected)
-                    .map(|transaction| Locked {
-                        transaction: Some(transaction),
-                        _locks: Vec::new(),
-                    })
+                    .map_err(LockError::Ref)?;
+                Some(transaction)
             }
-            _ => self.writer.hold(&[moved.as_bstr()]).map(|_locks| Locked {
-                transaction: None,
-                _locks,
-            }),
-        }
-        .map_err(LockError::Ref)?;
+            _ => {
+                let held = self.writer.hold(&[moved.as_bstr()]);
+                locks.extend(held.map_err(LockError::Ref)?);
+                None
+            }
+        };
         let now = checkout::read_head(self.repo).map_err(LockError::Head)?;
         if now.raw != self.raw || now.value != self.value {
             return Err(LockError::Ref(
                 "HEAD changed since it was read, before the ref to move was locked".into(),
             ));
         }
-        Ok(locked)
+        Ok(Locked {
+            transaction,
+            _locks: locks,
+        })
     }
 
     /// The reflog lines of a move to `new`: for the ref that moves and for `HEAD`. git does not
     /// write a ref whose value stays, but adds the line of `HEAD` if that refers to a branch.
-    pub(crate) fn lines(&self, new: gix::ObjectId, message: &str) -> Result<Lines, BoxError> {
+    pub(crate) fn lines(&self, new: gix::ObjectId, message: &BStr) -> Result<Lines, BoxError> {
         let moved = self.moved();
         let mut logs: Vec<&BStr> = Vec::new();
         if self.value != Some(new) {
@@ -205,7 +222,12 @@ impl<'repo> HeadUpdate<'repo> {
     ) -> Result<T, ResetError<T, E>> {
         let locked = self.lock(new).map_err(ResetError::Lock)?;
         let prepared = new
-            .map(|new| Ok((self.lines(new, message)?, self.lock_orig_head_for_reset()?)))
+            .map(|new| {
+                Ok((
+                    self.lines(new, message.into())?,
+                    self.lock_orig_head_for_reset()?,
+                ))
+            })
             .transpose()
             .map_err(|err| ResetError::Lock(LockError::Ref(err)))?;
         let done = work().map_err(ResetError::Work)?;
@@ -264,7 +286,7 @@ impl<'repo> HeadUpdate<'repo> {
         } else {
             Some(
                 self.writer
-                    .lines(&["ORIG_HEAD".into()], (old, head), message)?,
+                    .lines(&["ORIG_HEAD".into()], (old, head), message.into())?,
             )
         };
         let transaction = self

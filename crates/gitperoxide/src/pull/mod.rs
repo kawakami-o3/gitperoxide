@@ -56,9 +56,9 @@
 //! `git reset --hard <id>` does. Where the commit is `HEAD`'s already, the branch
 //! is not written, and the line is added to the reflog of `HEAD` alone, also as with git.
 //!
-//! The ref to move is locked before the checkout and set after it, if it still has the value it
-//! had. A reflog line of `ORIG_HEAD` is written where `core.logAllRefUpdates=always` says so or
-//! its reflog exists, and only if its value changes.
+//! `HEAD` and the ref to move are locked before the checkout, and the ref is set after it, if both
+//! still have the value they had. A reflog line of `ORIG_HEAD` is written where
+//! `core.logAllRefUpdates=always` says so or its reflog exists, and only if its value changes.
 //!
 //! # Refusals before the fetch
 //!
@@ -143,6 +143,7 @@ use gix::refs::FullName;
 
 pub use crate::checkout::Mode;
 pub use crate::connection::ConfigureClientFn;
+pub use crate::merge::Merge;
 pub use error::{Error, NoMergeReason};
 
 use crate::checkout;
@@ -150,41 +151,13 @@ use crate::connection::Credentials;
 use crate::fetch;
 use crate::head_update::{self, HeadUpdate, LockError, ResetError};
 use crate::hooks;
-use crate::ref_update::{BoxError, is_ancestor};
+use crate::merge::forward::{self, Forward};
+use crate::ref_update::is_ancestor;
 use crate::remote_config::{Remote, Remotes};
 use crate::shallow::Boundary;
 
 /// The reflog action of a pull with fast-forwards only, as git names it.
 const ACTION: &str = "pull --ff-only";
-
-/// The reflog message of `ORIG_HEAD` that git's merge writes.
-const ORIG_HEAD_MESSAGE: &str = "updating ORIG_HEAD";
-
-/// The files that git removes from the git directory after a merge (`remove_merge_branch_state`).
-const MERGE_STATE: [&str; 4] = ["MERGE_LABELS", "MERGE_MSG", "MERGE_MODE", "MERGE_RR"];
-
-/// What was merged.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Merge {
-    /// `HEAD` had the fetched commit already, as its own or among those it leads to.
-    UpToDate {
-        /// The commit of `HEAD`.
-        head: gix::ObjectId,
-    },
-    /// `HEAD` was moved forward.
-    FastForward {
-        /// The commit `HEAD` had.
-        old: gix::ObjectId,
-        /// The commit it has now.
-        new: gix::ObjectId,
-    },
-    /// The unborn branch was created.
-    Initial {
-        /// The commit of the branch.
-        new: gix::ObjectId,
-    },
-}
 
 /// The result of a pull.
 #[derive(Debug)]
@@ -526,25 +499,14 @@ struct Merger<'repo> {
     head_tree: gix::ObjectId,
 }
 
-impl Merger<'_> {
-    fn checkout(
-        &self,
-        commit: gix::ObjectId,
-        progress: &mut dyn gix::DynNestedProgress,
-        should_interrupt: &AtomicBool,
-    ) -> Result<checkout::Outcome, Error> {
-        let (commit, tree) =
-            checkout::commit_and_tree(self.repo, commit).map_err(Error::Checkout)?;
-        checkout::commit_over(
-            self.repo,
-            self.head_tree,
-            tree,
-            (None, Some(commit)),
-            (self.mode, self.run_filters),
-            progress,
-            should_interrupt,
-        )
-        .map_err(Error::Checkout)
+impl<'repo> Merger<'repo> {
+    fn forward(&self) -> Forward<'_, 'repo> {
+        Forward {
+            repo: self.repo,
+            head: &self.head,
+            head_tree: self.head_tree,
+            run_filters: self.run_filters,
+        }
     }
 
     /// Reset `HEAD`, the index and the worktree to `commit`, as `git reset --hard <commit>` does.
@@ -555,19 +517,32 @@ impl Merger<'_> {
         should_interrupt: &AtomicBool,
     ) -> Result<checkout::Outcome, Error> {
         let message = format!("reset: moving to {commit}");
-        let outcome = self
-            .head
-            .reset(Some(commit), &message, || {
-                self.checkout(commit, progress, should_interrupt)
-            })
-            .map_err(|err| match err {
-                ResetError::Lock(err) => err.into(),
-                ResetError::Work(err) => err,
-                ResetError::NotUpdated { done, source } => Error::NotUpdated {
-                    checkout: done,
-                    source,
-                },
-            })?;
+        let checkout = || {
+            let (commit, tree) =
+                checkout::commit_and_tree(self.repo, commit).map_err(Error::Checkout)?;
+            checkout::commit_over(
+                self.repo,
+                self.head_tree,
+                tree,
+                (None, Some(commit)),
+                (Mode::Force, self.run_filters),
+                progress,
+                should_interrupt,
+            )
+            .map_err(Error::Checkout)
+        };
+        let outcome =
+            self.head
+                .reset(Some(commit), &message, checkout)
+                .map_err(|err| match err {
+                    ResetError::Lock(LockError::Ref(err)) => Error::Ref(err),
+                    ResetError::Lock(LockError::Head(err)) => Error::Checkout(err),
+                    ResetError::Work(err) => err,
+                    ResetError::NotUpdated { done, source } => Error::NotUpdated {
+                        checkout: done,
+                        source,
+                    },
+                })?;
         self.head.remove_files(&checkout::BRANCH_STATE);
         Ok(outcome)
     }
@@ -579,17 +554,14 @@ impl Merger<'_> {
         progress: &mut dyn gix::DynNestedProgress,
         should_interrupt: &AtomicBool,
     ) -> Result<(Merge, Option<checkout::Outcome>), Error> {
-        let merge = Merge::UpToDate { head };
-        match self.mode {
+        let outcome = match self.mode {
             Mode::Safe => {
-                self.head
-                    .write_orig_head(head, ORIG_HEAD_MESSAGE)
-                    .map_err(Error::OrigHead)?;
-                self.head.remove_files(&MERGE_STATE);
-                Ok((merge, None))
+                self.forward().up_to_date(head)?;
+                None
             }
-            Mode::Force => Ok((merge, Some(self.reset(head, progress, should_interrupt)?))),
-        }
+            Mode::Force => Some(self.reset(head, progress, should_interrupt)?),
+        };
+        Ok((Merge::UpToDate { head }, outcome))
     }
 
     /// Move from `head` forward to `merged`.
@@ -600,27 +572,23 @@ impl Merger<'_> {
         progress: &mut dyn gix::DynNestedProgress,
         should_interrupt: &AtomicBool,
     ) -> Result<(Merge, Option<checkout::Outcome>), Error> {
+        let outcome = match self.mode {
+            Mode::Safe => {
+                let message = format!("{ACTION}: Fast-forward");
+                self.forward().fast_forward(
+                    head,
+                    merged,
+                    message.as_str().into(),
+                    progress,
+                    should_interrupt,
+                )?
+            }
+            Mode::Force => self.reset(merged, progress, should_interrupt)?,
+        };
         let merge = Merge::FastForward {
             old: head,
             new: merged,
         };
-        if self.mode == Mode::Force {
-            return Ok((merge, Some(self.reset(merged, progress, should_interrupt)?)));
-        }
-        let locked = self.head.lock(Some(merged))?;
-        let lines = self
-            .head
-            .lines(merged, &format!("{ACTION}: Fast-forward"))
-            .map_err(Error::Ref)?;
-        self.head
-            .write_orig_head(head, ORIG_HEAD_MESSAGE)
-            .map_err(Error::OrigHead)?;
-        let outcome = self.checkout(merged, progress, should_interrupt)?;
-        let outcome = updated(outcome, || {
-            lines.append()?;
-            locked.commit()
-        })?;
-        self.head.remove_files(&MERGE_STATE);
         Ok((merge, Some(outcome)))
     }
 
@@ -631,43 +599,25 @@ impl Merger<'_> {
         progress: &mut dyn gix::DynNestedProgress,
         should_interrupt: &AtomicBool,
     ) -> Result<(Merge, Option<checkout::Outcome>), Error> {
-        let merge = Merge::Initial { new: merged };
-        if self.mode == Mode::Force {
-            return Ok((merge, Some(self.reset(merged, progress, should_interrupt)?)));
-        }
-        let locked = self.head.lock(Some(merged))?;
-        let lines = self
-            .head
-            .lines(merged, "initial pull")
-            .map_err(Error::Ref)?;
-        let outcome = self.checkout(merged, progress, should_interrupt)?;
-        let outcome = updated(outcome, || {
-            lines.append()?;
-            locked.commit()
-        })?;
-        Ok((merge, Some(outcome)))
+        let outcome = match self.mode {
+            Mode::Safe => self
+                .forward()
+                .initial(merged, true, progress, should_interrupt)?,
+            Mode::Force => self.reset(merged, progress, should_interrupt)?,
+        };
+        Ok((Merge::Initial { new: merged }, Some(outcome)))
     }
 }
 
-/// Write the refs with `write` after the checkout, whose `outcome` the error has if that fails.
-fn updated(
-    outcome: checkout::Outcome,
-    write: impl FnOnce() -> Result<(), BoxError>,
-) -> Result<checkout::Outcome, Error> {
-    match write() {
-        Ok(()) => Ok(outcome),
-        Err(source) => Err(Error::NotUpdated {
-            checkout: outcome,
-            source,
-        }),
-    }
-}
-
-impl From<LockError> for Error {
-    fn from(err: LockError) -> Self {
+impl From<forward::Error> for Error {
+    fn from(err: forward::Error) -> Self {
         match err {
-            LockError::Ref(err) => Error::Ref(err),
-            LockError::Head(err) => Error::Checkout(err),
+            forward::Error::Checkout(err) => Error::Checkout(err),
+            forward::Error::OrigHead(err) => Error::OrigHead(err),
+            forward::Error::Ref(err) => Error::Ref(err),
+            forward::Error::NotUpdated { checkout, source } => {
+                Error::NotUpdated { checkout, source }
+            }
         }
     }
 }

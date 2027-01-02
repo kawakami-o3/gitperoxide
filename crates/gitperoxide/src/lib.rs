@@ -5,6 +5,7 @@
 //! - [`clone`]: cloning over HTTP(S), as one operation
 //! - [`checkout`]: checkout into an existing worktree (including switch / detach)
 //! - [`pull`]: fast-forward-only pull
+//! - [`merge`]: merging a commit into the current branch, if it does not conflict
 //! - [`reset`]: resetting `HEAD`, the index and the worktree to a commit
 //! - [`index`]: updating the index by path or pattern, and writing its tree
 
@@ -39,10 +40,12 @@ mod connection;
 pub mod fetch;
 mod git_config;
 mod gitmodules;
+mod grafts;
 mod head_update;
 mod hooks;
 mod http_settings;
 pub mod index;
+pub mod merge;
 pub mod pull;
 pub mod push;
 mod redact;

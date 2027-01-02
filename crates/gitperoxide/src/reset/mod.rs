@@ -44,8 +44,8 @@
 //! With an unborn `HEAD`, [`Target::Head`] stands for an empty tree: the index is emptied, and with
 //! [`hard()`], its files are removed. No ref is written then.
 //!
-//! The ref to move and `ORIG_HEAD` are locked first, and written last. If anything fails before the
-//! index or the worktree is changed, everything is as it was.
+//! `HEAD`, the ref to move and `ORIG_HEAD` are locked first, and written last. If anything fails
+//! before the index or the worktree is changed, everything is as it was.
 //!
 //! # What is refused
 //!
@@ -70,9 +70,9 @@
 //!   lists files that have the content of their entry until something refreshes the index.
 //! - [`mixed()`] replaces an intent-to-add entry that the commit has as an empty file. git leaves
 //!   the entry as it is.
-//! - The ref and `ORIG_HEAD` are locked before anything is changed, and nothing is if that fails.
-//!   git locks them after the index was written: if the ref is locked then, only the index and the
-//!   worktree are reset, and an `ORIG_HEAD` that is locked or broken is left as it is.
+//! - `HEAD`, the ref and `ORIG_HEAD` are locked before anything is changed, and nothing is if that
+//!   fails. git locks them after the index was written: if the ref is locked then, only the index
+//!   and the worktree are reset, and an `ORIG_HEAD` that is locked or broken is left as it is.
 //! - Where the repository has packed refs and a branch moves to another commit, `packed-refs` is
 //!   locked as long as the ref. A `git pack-refs` at the same time fails then, and a
 //!   `packed-refs.lock` stops the reset before anything is changed.

@@ -75,7 +75,7 @@ pub(crate) fn update(
         // Like git, the refs are locked while the lines are written, in git's order: the
         // symbolic refs, the ref, `HEAD`. What was read is read again under the locks.
         let lines = writer
-            .lines(&logs, (Some(new), new), REFLOG_MESSAGE)
+            .lines(&logs, (Some(new), new), REFLOG_MESSAGE.into())
             .map_err(Error::TrackingRef)?;
         let _locks = writer
             .hold(&lock_order(&resolved, &logs))
@@ -126,7 +126,7 @@ pub(crate) fn delete(
     } else {
         Some(
             writer
-                .lines(&logs, (resolved.value, null), "")
+                .lines(&logs, (resolved.value, null), "".into())
                 .map_err(Error::TrackingRef)?,
         )
     };

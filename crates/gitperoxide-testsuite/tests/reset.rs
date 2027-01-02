@@ -805,7 +805,11 @@ fn settings_that_are_not_supported_are_refused() {
 
 #[test]
 fn a_locked_ref_stops_the_reset_before_anything_changes() {
-    for (detached, lock) in [(false, "refs/heads/main.lock"), (true, "HEAD.lock")] {
+    for (detached, lock) in [
+        (false, "refs/heads/main.lock"),
+        (false, "HEAD.lock"),
+        (true, "HEAD.lock"),
+    ] {
         for kind in ALL {
             // To another commit, and to the same one.
             for target in ["later", "HEAD"] {

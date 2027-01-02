@@ -44,14 +44,16 @@ pub enum Error {
         /// The commit to merge.
         fetched: gix::ObjectId,
     },
-    /// The checkout refused, or failed before it changed the worktree. Refusals that do not depend
+    /// The checkout refused or failed. The worktree is unchanged, unless it failed as it wrote
+    /// files ([`checkout::Error::Write`](crate::checkout::Error::Write)) or the index after them
+    /// ([`checkout::Error::Index`](crate::checkout::Error::Index)). Refusals that do not depend
     /// on what is fetched come before the fetch, and change nothing; the others come after it,
     /// and with [`Mode::Safe`](crate::checkout::Mode::Safe) after `ORIG_HEAD` was written, as git
     /// writes it.
     Checkout(crate::checkout::Error),
     /// `ORIG_HEAD` could not be written. Nothing was changed after the fetch.
     OrigHead(BoxError),
-    /// The ref to move could not be locked, or it changed since it was read, or with
+    /// `HEAD` or the ref to move could not be locked, or it changed since it was read, or with
     /// [`Mode::Force`](crate::checkout::Mode::Force), `ORIG_HEAD` is locked or cannot be read.
     /// Nothing was changed after the fetch.
     Ref(BoxError),

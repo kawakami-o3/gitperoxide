@@ -7,6 +7,7 @@ A pure-Rust library built on [gitoxide](https://github.com/GitoxideLabs/gitoxide
 - clone (over HTTP(S), as one operation that leaves nothing behind if it fails)
 - checkout into an existing worktree (switch / detach)
 - pull (fast-forward only)
+- merge (of one commit into the current branch, where nothing conflicts)
 - reset (soft, mixed and hard), unstaging and restoring files
 - index updates by path (add / remove, or `git rm` with the file) or pattern (`git add --all`,
   `git add --update`), and trees written from the index
@@ -103,6 +104,26 @@ With `Mode::Safe`, local changes are kept, and the pull is refused where they wo
 diverged are refused in both modes. What can be refused without the fetched commit is refused
 before anything is fetched. The documentation of the `pull` module lists what is fetched and
 written, the settings with which a pull is refused, and the differences from git.
+
+## Merging
+
+`merge::prepare(&repo, theirs)` merges a branch, a tag or a commit into the current branch, like
+`git merge --no-edit`: `HEAD` is moved forward if it can be, and a merge commit is made otherwise:
+
+```rust,ignore
+use gitperoxide::merge::{self, Error};
+
+match merge::prepare(&repo, "side").execute(&mut progress, &should_interrupt) {
+    Ok(outcome) => println!("{:?}", outcome.merge),
+    Err(Error::Conflicts { paths, .. }) => println!("conflicts in {paths:?}"),
+    Err(err) => return Err(err.into()),
+}
+```
+
+If the merge conflicts, nothing is changed. Local changes are kept, and the merge is refused where
+they would be lost. Where git may merge in another way than gix, such as with several renamed files
+that are similar to each other, the merge is refused, too. The documentation of the `merge` module
+lists what is refused, what is written, and the differences from git.
 
 ## Resetting
 

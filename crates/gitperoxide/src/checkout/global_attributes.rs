@@ -11,7 +11,9 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use gix::bstr::{BStr, BString, ByteSlice};
 
 use super::Error;
-use super::convert::{content_problem, global_attribute_problem, size_problem};
+use super::convert::{
+    content_problem, global_attribute_problem, size_problem, system_attribute_problem,
+};
 use super::engine::is_absent;
 use crate::git_config::{entries, git_bool};
 
@@ -261,8 +263,41 @@ enum Use {
 /// what is written ([`global_attribute_problem`]). Files that the options the repository was
 /// opened with leave out are not looked at.
 pub(crate) fn check(repo: &gix::Repository) -> Result<(), Error> {
+    check_with(repo, &global_attribute_problem)
+}
+
+/// Refuse a system attribute file that git may read, but gix does not, or the other way round, if
+/// it may change how files are merged: with the attributes `merge` and `conflict-marker-size`, and
+/// with `diff` where it decides that a file is binary, which changes the similarity of renamed
+/// files. `has_binary` tells whether a diff driver has the setting `binary`. [`check()`] refuses
+/// the other attributes that matter.
+pub(crate) fn check_for_merge(
+    repo: &gix::Repository,
+    has_binary: &dyn Fn(&BStr) -> bool,
+) -> Result<(), Error> {
+    check_with(repo, &|data| merge_problem(data, has_binary))
+}
+
+fn merge_problem(data: &[u8], has_binary: &dyn Fn(&BStr) -> bool) -> Option<String> {
+    use gix::attrs::StateRef;
+
+    let is_harmless = |name: &str, state: StateRef<'_>| match (name, state) {
+        ("merge" | "conflict-marker-size", _) => false,
+        ("diff", StateRef::Value(driver)) => !has_binary(driver.as_bstr()),
+        ("diff", _) => false,
+        _ => true,
+    };
+    system_attribute_problem(data, &is_harmless)
+}
+
+/// Refuse the files that git and gix read differently, and those that only one of them may read if
+/// `problem` finds one in their content.
+fn check_with(
+    repo: &gix::Repository,
+    problem: &dyn Fn(&[u8]) -> Option<String>,
+) -> Result<(), Error> {
     let global = locate(repo)?;
-    check_file(&global, Use::Applied)?;
+    check_file(&global, Use::Applied, problem)?;
     let read: Vec<PathBuf> = apply(repo)?
         .attribute_global_paths()
         .map_err(Error::boxed(Error::Attributes))?
@@ -287,7 +322,7 @@ pub(crate) fn check(repo: &gix::Repository) -> Result<(), Error> {
         installed,
         read,
     ) {
-        check_file(&path, how)?;
+        check_file(&path, how, problem)?;
     }
     Ok(())
 }
@@ -334,7 +369,11 @@ fn system_files(
 /// Refuse the attribute file at `path` as `how` says. git follows symbolic links to these files,
 /// and ignores one that is missing or not a file. One that cannot be read is an error, where git
 /// warns and goes on without it.
-fn check_file(path: &Path, how: Use) -> Result<(), Error> {
+fn check_file(
+    path: &Path,
+    how: Use,
+    uncertain: &dyn Fn(&[u8]) -> Option<String>,
+) -> Result<(), Error> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if is_absent(&err) => return Ok(()),
@@ -353,7 +392,7 @@ fn check_file(path: &Path, how: Use) -> Result<(), Error> {
                 .map(String::from)
                 .or_else(|| match how {
                     Use::Applied => None,
-                    Use::Uncertain => global_attribute_problem(data),
+                    Use::Uncertain => uncertain(data),
                 })
         }
     };
@@ -470,6 +509,25 @@ mod tests {
 
     fn default_file(vars: &[(&str, &str)], windows: bool) -> Option<PathBuf> {
         with(vars, windows, unchanged, |env| env.default_file())
+    }
+
+    #[test]
+    fn attributes_that_change_a_merge_are_a_problem() {
+        let has_problem =
+            |text: &str| merge_problem(text.as_bytes(), &|driver| driver == "image").is_some();
+        for text in [
+            "* merge=union",
+            "* -merge",
+            "* conflict-marker-size=9",
+            "* diff",
+            "* -diff",
+            "* diff=image",
+        ] {
+            assert!(has_problem(text), "{text}");
+        }
+        for text in ["* diff=cpp", "* whitespace=cr-at-eol", "# merge"] {
+            assert!(!has_problem(text), "{text}");
+        }
     }
 
     #[test]
