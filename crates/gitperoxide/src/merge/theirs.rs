@@ -198,19 +198,27 @@ fn value_of(
 /// Whether the git directory has a file `name` that reads as a ref, such as `ORIG_HEAD`, which
 /// git takes before any ref below `refs/`.
 fn is_root_ref(repo: &gix::Repository, name: &BStr) -> Result<bool, Error> {
-    // git reads the refs of other worktrees with these names.
-    if name.starts_with(b"main-worktree/") || name.starts_with(b"worktrees/") {
-        return Ok(true);
-    }
     // A name that no ref can have may lead out of the directory.
     if gix::validate::reference::name_partial(name).is_err() {
         return Ok(false);
     }
-    let Ok(file) = gix::path::from_bstr(name) else {
-        return Ok(false);
+    let mut files = vec![(repo.git_dir(), name), (repo.common_dir(), name)];
+    // With these names, git reads the refs of other worktrees.
+    let of_worktree = if let Some(rest) = name.strip_prefix(b"main-worktree/") {
+        files.push((repo.common_dir(), rest.as_bstr()));
+        Some(rest)
+    } else {
+        name.strip_prefix(b"worktrees/")
+            .and_then(|name| name.splitn_str(2, "/").nth(1))
     };
-    for dir in [repo.git_dir(), repo.common_dir()] {
-        let path = dir.join(&file);
+    if of_worktree.is_some_and(|rest| rest.starts_with(b"refs/")) {
+        return Ok(true);
+    }
+    for (dir, name) in files {
+        let Ok(name) = gix::path::from_bstr(name) else {
+            continue;
+        };
+        let path = dir.join(name);
         if !path.is_file() {
             continue;
         }

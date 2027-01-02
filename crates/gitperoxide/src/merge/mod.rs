@@ -12,9 +12,10 @@
 //!   first of `refs/<name>`, `refs/tags/<name>`, `refs/heads/<name>`, `refs/remotes/<name>` and
 //!   `refs/remotes/<name>/HEAD` is taken.
 //!
-//! Anything else that git reads is [`Error::NotFound`]: expressions such as `side~2`, abbreviated
-//! ids, `HEAD`, `@`, `-`, and refs in the git directory such as `FETCH_HEAD` and `ORIG_HEAD`, also
-//! if there is a branch of that name. Pass the id of the commit instead. The message and the reflog
+//! The id of a tag is refused, and that of another object is [`Error::NotACommit`]. Anything else
+//! that git reads is [`Error::NotFound`]: expressions such as `side~2`, abbreviated
+//! ids, `HEAD`, `@`, `-`, and refs in the git directory such as `FETCH_HEAD` and `ORIG_HEAD` or of other worktrees
+//! (`worktrees/<id>/HEAD`), also if there is a branch of that name. Pass the id of the commit instead. The message and the reflog
 //! have the name as it was passed.
 //!
 //! Objects that the repository has only in memory are not found.
@@ -38,13 +39,16 @@
 //! have no changes ([`Error::Staged`]).
 //!
 //! `HEAD` and the branch are locked before the files are checked out, and the branch is set after
-//! it, if both still have the value they had.
+//! it, if both still have the value they had. What an earlier merge left in the git directory
+//! (`MERGE_MSG`, `MERGE_MODE`, `MERGE_RR`, `MERGE_LABELS` and `AUTO_MERGE`) is removed at the end.
 //!
 //! # The merge commit
 //!
 //! The author and the committer are those that the environment (`GIT_AUTHOR_NAME` and so on) or the
 //! configuration gives (`author.*`, `committer.*`, `user.*`). Nothing is made up from the login and
 //! host names: without a name or an e-mail address, the merge fails with [`Error::Identity`].
+//! `GIT_AUTHOR_DATE` and `GIT_COMMITTER_DATE` are followed in the form `@<seconds> <+hhmm>`, and
+//! refused in any other.
 //!
 //! Without [`Prepare::message()`], the message is that of git, such as `Merge branch 'side' into
 //! topic`, with the message of an annotated tag. `merge.suppressDest` and `commit.cleanup` are
@@ -78,8 +82,8 @@
 //! A merge that makes a commit is also refused:
 //!
 //! - with `commit.gpgSign`, unless [`Prepare::skip_signing()`] is used, `merge.log`,
-//!   `merge.renormalize`, `commit.cleanup=strip`, `diff.algorithm=patience`, or an
-//!   `i18n.commitEncoding` other than UTF-8;
+//!   `merge.renormalize`, `commit.cleanup=strip`, `diff.algorithm=patience`,
+//!   `diff.default.binary`, or an `i18n.commitEncoding` other than UTF-8;
 //! - for a signed tag, which git verifies and writes into the commit, and a message, name or
 //!   identity that is not UTF-8;
 //! - where a merge driver of the configuration (`merge.<name>.*`) applies to a file whose content
@@ -122,8 +126,14 @@
 //!   another history.
 //! - Where a merge would lose changes to a file marked as assume-unchanged, they are kept and the
 //!   merge is refused. git refuses it and loses them.
-//! - `ORIG_HEAD` is not written for a merge that is refused before files are checked out.
+//! - `ORIG_HEAD` is written once the trees are merged and the refs are locked, so that it stays
+//!   where a merge is refused before that. git writes it first.
+//! - With an empty message, `HEAD` is moved forward all the same. git then checks out the files and
+//!   leaves `HEAD` where it was.
+//! - A ref that cannot be read fails the merge. git goes on with the next ref that the name may
+//!   stand for.
 //! - Characters that git does not take for UTF-8, such as U+FFFE, are written as they are.
+//! - `core.maxTreeDepth` is not followed.
 //! - Values that git cannot read of settings that every command reads, such as `core.*`, do not
 //!   fail the merge.
 //! - Only one commit can be merged, always with the strategy `ort` and without its options. There
@@ -454,6 +464,8 @@ impl Prepare<'_> {
         let locked = head
             .lock(Some(commit))
             .map_err(|err| from_forward(err.into(), commit))?;
+        // Another merge may have begun while the trees were merged.
+        checkout::check_operations(repo.git_dir())?;
         let lines = head.lines(commit, message).map_err(Error::Ref)?;
         head.write_orig_head(old, forward::ORIG_HEAD_MESSAGE)
             .map_err(Error::OrigHead)?;
@@ -600,5 +612,124 @@ fn from_forward(err: forward::Error, new: ObjectId) -> Error {
             checkout,
             source,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory of its own for a test, which is removed with it.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let unique = format!("gitperoxide-merge-{name}-{}", std::process::id());
+            let path = std::env::temp_dir().join(unique);
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir(&path).expect("create a directory");
+            Scratch(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Move `main` to a new commit, where `change` changes the repository before the locks are
+    /// taken. Nothing may move then.
+    fn move_after(name: &str, change: impl FnOnce(&gix::Repository)) -> Error {
+        let scratch = Scratch::new(name);
+        gix::init(&scratch.0).expect("a repository");
+        let git_dir = scratch.0.join(".git");
+        let config = git_dir.join("config");
+        let mut text = std::fs::read_to_string(&config).expect("the configuration");
+        text += "[user]\nname = N\nemail = e@example.com\n";
+        std::fs::write(&config, text).expect("write the configuration");
+        let repo = gix::open_opts(&scratch.0, gix::open::Options::isolated()).expect("open");
+
+        let tree = repo.empty_tree().id;
+        repo.objects
+            .write_buf(gix::objs::Kind::Tree, b"")
+            .expect("write the tree");
+        let commit = |message: &str| {
+            let who = "N <e@example.com> 1 +0000";
+            let text = format!("tree {tree}\nauthor {who}\ncommitter {who}\n\n{message}\n");
+            repo.objects
+                .write_buf(gix::objs::Kind::Commit, text.as_bytes())
+                .expect("write a commit")
+        };
+        let (old, new) = (commit("old"), commit("new"));
+        let heads = git_dir.join("refs/heads");
+        for branch in ["main", "twin"] {
+            std::fs::write(heads.join(branch), format!("{old}\n")).expect("write a ref");
+        }
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+
+        let Ok(Before { head, .. }) = check(&repo) else {
+            panic!("the repository is refused");
+        };
+        change(&repo);
+        let err = prepare(&repo, "side")
+            .move_to(
+                &repo,
+                &head,
+                (old, tree),
+                (new, tree),
+                "merge".into(),
+                &mut gix::progress::Discard,
+                &AtomicBool::new(false),
+            )
+            .expect_err("the change is noticed");
+        for branch in ["main", "twin"] {
+            let value = std::fs::read_to_string(heads.join(branch)).expect("read a ref");
+            assert_eq!(value, format!("{old}\n"), "{branch}");
+        }
+        err
+    }
+
+    #[test]
+    fn a_switch_before_the_locks_is_noticed() {
+        let err = move_after("switch", |repo| {
+            std::fs::write(repo.git_dir().join("HEAD"), "ref: refs/heads/twin\n").expect("write");
+        });
+        assert!(matches!(err, Error::Ref(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_merge_that_began_before_the_locks_is_noticed() {
+        let err = move_after("operation", |repo| {
+            std::fs::write(repo.git_dir().join("MERGE_HEAD"), "").expect("write");
+        });
+        assert!(
+            matches!(
+                err,
+                Error::Checkout(checkout::Error::OperationInProgress(_))
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn changes_staged_before_the_locks_are_noticed() {
+        let err = move_after("staged", |repo| {
+            let mut state = gix::index::State::new(repo.object_hash());
+            state.dangerously_push_entry(
+                Default::default(),
+                repo.empty_blob().id,
+                gix::index::entry::Flags::empty(),
+                gix::index::entry::Mode::FILE,
+                "new".into(),
+            );
+            gix::index::File::from_state(state, repo.index_path())
+                .write(Default::default(), Default::default())
+                .expect("write the index");
+        });
+        match err {
+            Error::Staged { paths } => assert_eq!(paths, ["new"]),
+            other => panic!("{other:?}"),
+        }
     }
 }

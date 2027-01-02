@@ -116,9 +116,13 @@ fn kind(mode: EntryMode) -> EntryKind {
 }
 
 /// Looks for similar files.
-pub(super) struct Search<'a> {
+pub(super) struct Search<'a, 'b> {
     pub(super) repo: &'a gix::Repository,
     pub(super) diff: &'a mut gix::diff::blob::Platform,
+    /// The attributes that [`Self::diff`] uses.
+    pub(super) attributes: &'a mut gix::AttributeStack<'b>,
+    /// The diff drivers of the configuration.
+    pub(super) diff_drivers: &'a HashSet<BString>,
     pub(super) should_interrupt: &'a AtomicBool,
 }
 
@@ -144,7 +148,7 @@ impl tracker::Change for Candidate {
     }
 }
 
-impl Search<'_> {
+impl Search<'_, '_> {
     /// Each of `destinations` that is similar to any of `sources`, with one of those.
     ///
     /// gix compares them, as another measure would differ from that of the merge close to the
@@ -221,24 +225,21 @@ impl Search<'_> {
                      to a path that both added",
                 ));
             }
-            if self.pairs_differ(tree, side, other, limit)? {
-                return Ok(Some(
-                    "renamed files of which several are similar to each other, so that it is not \
-                     certain which became which",
-                ));
+            if let Some(problem) = self.pairs_differ(tree, side, other, limit)? {
+                return Ok(Some(problem));
             }
         }
         Ok(None)
     }
 
-    /// Whether git may pair files that `side` (whose tree is `tree`) renamed in another way.
+    /// Why git may pair files that `side` (whose tree is `tree`) renamed in another way.
     fn pairs_differ(
         &mut self,
         tree: ObjectId,
         side: &(Entries, Entries),
         other: &(Entries, Entries),
         limit: u32,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<&'static str>, Error> {
         let empty = ObjectId::empty_blob(self.repo.object_hash());
         let only_in = |entries: &'_ Entries, others: &Entries| -> Vec<BString> {
             entries
@@ -256,7 +257,7 @@ impl Search<'_> {
         };
         let (gone, new) = (files(&gone, &side.0), files(&new, &side.1));
         if gone.is_empty() || new.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let moved_into = self.removed_directories_with_additions(tree, other)?;
         let is_relevant = |path: &BString| {
@@ -293,14 +294,46 @@ impl Search<'_> {
             .filter(|(path, _)| is_relevant(path))
             .collect();
         if wanted.is_empty() {
-            return Ok(false);
+            return Ok(None);
+        }
+        for file in gone.iter().chain(&new) {
+            if self.is_text_to_gix_only(file)? {
+                return Ok(Some(
+                    "a renamed binary file with CRLF line ends, whose attribute diff names a \
+                     driver that is not configured",
+                ));
+            }
         }
         // git counts without the sources that are not relevant, so only gix may leave out the
         // comparison.
-        if product > u64::from(limit) * u64::from(limit) {
-            return Ok(true);
+        let is_over_limit = product > u64::from(limit) * u64::from(limit);
+        Ok((is_over_limit || self.is_ambiguous(&wanted, &gone, &new)?).then_some(
+            "renamed files of which several are similar to each other, so that it is not certain \
+             which became which",
+        ))
+    }
+
+    /// Whether gix compares a file as text that git takes for binary, and the two differ on how
+    /// similar it is to others: CR before LF counts in binary files only. gix takes any value of the
+    /// attribute `diff` for text, and git looks at the content if there is no driver of that name.
+    fn is_text_to_gix_only(&mut self, (path, (mode, id)): &File<'_>) -> Result<bool, Error> {
+        if kind(*mode) != EntryKind::Blob {
+            return Ok(false);
         }
-        self.is_ambiguous(&wanted, &gone, &new)
+        let mut found = self.attributes.selected_attribute_matches(["diff"]);
+        self.attributes
+            .at_entry(path.as_bstr(), None)
+            .map_err(Error::objects)?
+            .matching_attributes(&mut found);
+        let state = found.iter_selected().next().map(|m| m.assignment.state);
+        let Some(gix::attrs::StateRef::Value(name)) = state else {
+            return Ok(false);
+        };
+        if self.diff_drivers.contains(name.as_bstr()) {
+            return Ok(false);
+        }
+        let data = &self.repo.find_object(*id).map_err(Error::objects)?.data;
+        Ok(data[..data.len().min(8000)].contains(&0) && data.contains_str("\r\n"))
     }
 
     /// Whether any of `wanted`, which are among `gone`, is similar to several of `new`, or to one

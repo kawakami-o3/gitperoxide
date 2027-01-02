@@ -169,9 +169,12 @@ impl State {
     }
 }
 
-/// The commit of `HEAD`, without the times of the author and the committer.
+/// The commit of `HEAD`, without the times of the author and the committer, but with all line ends
+/// of the message.
 pub fn commit_without_times(repo: &Repo) -> String {
-    let text = repo.git(&["cat-file", "commit", "HEAD"]);
+    let out = git::output(&repo.path, &["cat-file", "commit", "HEAD"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).expect("a commit in UTF-8");
     let (header, message) = text.split_once("\n\n").unwrap_or((&text, ""));
     let header: Vec<&str> = header
         .lines()

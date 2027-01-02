@@ -1,6 +1,7 @@
 //! Merges compared with `git merge --no-edit`, each run in a copy of the same repository.
 
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
@@ -14,6 +15,7 @@ use gitperoxide_testsuite::merge::{
 };
 
 type Configure = fn(Prepare<'_>) -> Prepare<'_>;
+type Make = fn(&Path, Format) -> Repo;
 
 /// `main` and `side`, which both changed the file `f` and added one.
 fn diverged(path: &Path, format: Format) -> Repo {
@@ -61,7 +63,7 @@ fn behind(path: &Path, format: Format) -> Repo {
 /// merged.
 #[track_caller]
 fn compare(
-    make: fn(&Path, Format) -> Repo,
+    make: Make,
     setup: &dyn Fn(&Repo),
     name: &str,
     args: &[&str],
@@ -121,12 +123,7 @@ fn compare_commit(setup: &dyn Fn(&Repo), name: &str, args: &[&str], configure: C
 
 /// Merge with gitperoxide alone, which must fail and leave everything as it is, objects included.
 #[track_caller]
-fn fails(
-    make: fn(&Path, Format) -> Repo,
-    setup: &dyn Fn(&Repo),
-    name: &str,
-    configure: Configure,
-) -> Error {
+fn fails(make: Make, setup: &dyn Fn(&Repo), name: &str, configure: Configure) -> Error {
     let dir = tempfile::tempdir().expect("create temporary directory");
     let repo = make(&dir.path().join("repo"), Format::Sha1);
     setup(&repo);
@@ -139,12 +136,7 @@ fn fails(
 
 /// As [`fails()`], where the merge is refused with a text that has `what`.
 #[track_caller]
-fn refused(
-    make: fn(&Path, Format) -> Repo,
-    setup: &dyn Fn(&Repo),
-    configure: Configure,
-    what: &str,
-) {
+fn refused(make: Make, setup: &dyn Fn(&Repo), configure: Configure, what: &str) {
     match fails(make, setup, "side", configure) {
         Error::Unsupported(text) => assert!(text.contains(what), "{text}"),
         other => panic!("{what}: {other:?}"),
@@ -317,6 +309,16 @@ fn names_that_are_no_refs_are_not_found() {
         }
         repo.git(&["update-ref", "ORIG_HEAD", "side"]);
         repo.git(&["update-ref", "refs/main/x", "side"]);
+        for name in [
+            "worktrees/x/HEAD",
+            "main-worktree/HEAD",
+            "worktrees/x/refs/a",
+        ] {
+            repo.git(&["update-ref", &format!("refs/heads/{name}"), "side"]);
+        }
+        let linked = repo.git_dir.join("worktrees/x");
+        std::fs::create_dir_all(&linked).expect("create directories");
+        std::fs::write(linked.join("HEAD"), repo.id("main")).expect("write");
     };
     for name in [
         "HEAD",
@@ -333,6 +335,9 @@ fn names_that_are_no_refs_are_not_found() {
         "",
         "..",
         "../config",
+        "worktrees/x/HEAD",
+        "worktrees/x/refs/a",
+        "main-worktree/HEAD",
         "1111111111111111111111111111111111111111",
     ] {
         match fails(diverged, &setup, name, default) {
@@ -344,6 +349,16 @@ fn names_that_are_no_refs_are_not_found() {
     let short = diverged(&dir.path().join("repo"), Format::Sha1).id("side")[..10].to_owned();
     let err = fails(diverged, &setup, &short, default);
     assert!(matches!(err, Error::NotFound(_)), "{err:?}");
+}
+
+#[test]
+fn branches_named_like_the_refs_of_worktrees_are_merged() {
+    for name in ["worktrees/x", "worktrees/x/y", "main-worktree/x"] {
+        let setup = |repo: &Repo| {
+            repo.git(&["update-ref", &format!("refs/heads/{name}"), "side"]);
+        };
+        compare_commit(&setup, name, &[], default);
+    }
 }
 
 #[test]
@@ -566,8 +581,8 @@ fn local_changes_that_would_be_lost_are_refused() {
             let dir = tempfile::tempdir().expect("create temporary directory");
             let repo = make(&dir.path().join("repo"), Format::Sha1);
             write(&repo, path, content);
-            assert!(!git_merge(&repo.path, &["side"]).status.success());
-            std::fs::remove_file(repo.git_dir.join("AUTO_MERGE")).ok();
+            let other = copy(&repo, &dir.path().join("git"));
+            assert!(!git_merge(&other.path, &["side"]).status.success());
             let before = State::take(&repo);
             let err = own_merge(&repo.path, "side", default).expect_err("refused");
             assert!(
@@ -639,6 +654,20 @@ fn staged_changes_are_refused_for_a_merge_commit() {
 }
 
 #[test]
+fn entries_marked_skip_worktree_are_refused() {
+    let setup = |repo: &Repo| {
+        repo.git(&["update-index", "--skip-worktree", "same"]);
+    };
+    for make in [diverged, behind] {
+        let err = fails(make, &setup, "side", default);
+        assert!(
+            matches!(err, Error::Checkout(checkout::Error::Unsupported(_))),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
 fn a_linked_worktree_is_merged_into() {
     for format in Format::ALL {
         let dir = tempfile::tempdir().expect("create temporary directory");
@@ -687,6 +716,7 @@ fn settings_that_are_not_followed_are_refused() {
         ("merge.renameLimit", "bogus", "merge.renameLimit"),
         ("merge.renameLimit", "-2", "merge.renameLimit"),
         ("diff.algorithm", "patience", "diff.algorithm"),
+        ("diff.default.binary", "true", "diff.default.binary"),
     ];
     for (key, value, what) in commit_only {
         refused(diverged, &config(key, value), default, what);
@@ -852,9 +882,87 @@ fn the_author_and_the_committer_may_differ() {
     assert!(commit.contains(&committer), "{commit}");
 }
 
+const CHILD: &str = "GITPEROXIDE_TEST_MERGE";
+
+/// Merge in the repository that the environment names, for
+/// [`the_dates_of_the_environment_are_followed()`].
+#[test]
+fn in_a_process() {
+    if let Some(repo) = std::env::var_os(CHILD) {
+        own_merge(Path::new(&repo), "side", default).expect("merge");
+    }
+}
+
+/// With them, even the ids of the commits are the same.
+#[test]
+fn the_dates_of_the_environment_are_followed() {
+    let run = |cmd: &mut Command| {
+        let out = cmd
+            .env("GIT_AUTHOR_DATE", "@1700000000 +0530")
+            .env("GIT_COMMITTER_DATE", "@1700000001 -0130")
+            .output()
+            .expect("run a process");
+        assert!(out.status.success(), "{out:?}");
+    };
+    for make in [diverged, behind] {
+        let dir = tempfile::tempdir().expect("create temporary directory");
+        let theirs = make(&dir.path().join("git"), Format::Sha1);
+        let ours = copy(&theirs, &dir.path().join("own"));
+        let mut by_git = Command::new("git");
+        git::isolate(&mut by_git);
+        run(by_git
+            .args(["merge", "--no-edit", "side"])
+            .current_dir(&theirs.path));
+        let mut by_own = Command::new(std::env::current_exe().expect("this program"));
+        git::isolate(&mut by_own);
+        run(by_own
+            .args(["--exact", "in_a_process"])
+            .env(CHILD, &ours.path));
+        assert_eq!(ours.id("HEAD"), theirs.id("HEAD"));
+        for log in ["logs/HEAD", "logs/refs/heads/main"] {
+            let [ours, theirs] =
+                [&ours, &theirs].map(|repo| std::fs::read_to_string(repo.git_dir.join(log)).ok());
+            assert_eq!(ours, theirs, "{log}");
+        }
+    }
+}
+
+/// Without dates in the environment, the commit and the reflogs have the same one.
+#[test]
+fn the_date_is_that_of_the_merge() {
+    let now = || {
+        let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        since.expect("after 1970").as_secs()
+    };
+    let dir = tempfile::tempdir().expect("create temporary directory");
+    let repo = diverged(&dir.path().join("repo"), Format::Sha1);
+    let before = now();
+    own_merge(&repo.path, "side", default).expect("merge");
+    let after = now();
+    let commit = repo.git(&["cat-file", "commit", "HEAD"]);
+    let logs = ["logs/HEAD", "logs/refs/heads/main"].map(|log| {
+        let text = std::fs::read_to_string(repo.git_dir.join(log)).expect("a reflog");
+        text.lines().last().expect("a line").to_owned()
+    });
+    let times: Vec<&str> = commit
+        .lines()
+        .filter(|line| line.starts_with("author ") || line.starts_with("committer "))
+        .chain(
+            logs.iter()
+                .map(|line| line.split('\t').next().expect("a part")),
+        )
+        .map(|line| line.rsplit_once("> ").expect("a time").1)
+        .collect();
+    assert_eq!(times.len(), 4);
+    assert!(times.iter().all(|time| time == &times[0]), "{times:?}");
+    let seconds = times[0].split(' ').next().expect("seconds").parse::<u64>();
+    assert!((before..=after).contains(&seconds.expect("a number")));
+}
+
 // Failures on the way.
 
-fn soft_reset(repo: &Repo, to: gix::ObjectId) {
+fn soft_reset(repo: &Repo, to: &str) {
+    let to = gix::ObjectId::from_hex(to.as_bytes()).expect("an id");
     reset::soft(&open(&repo.path), to)
         .execute(&mut gix::progress::Discard, &AtomicBool::new(false))
         .expect("reset");
@@ -891,35 +999,84 @@ fn locks_of_others_stop_the_merge_before_files_are_written() {
 
 #[test]
 fn a_soft_reset_completes_a_merge_whose_refs_were_not_written() {
-    let dir = tempfile::tempdir().expect("create temporary directory");
-    let repo = diverged(&dir.path().join("repo"), Format::Sha1);
-    let main = repo.id("main");
-    let log = repo.git_dir.join("logs/refs/heads/main");
-    std::fs::create_dir_all(log.parent().expect("a parent")).expect("create directories");
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log)
-        .expect("create the reflog");
-    let writable = std::fs::metadata(&log).expect("metadata").permissions();
-    let mut read_only = writable.clone();
-    read_only.set_readonly(true);
-    std::fs::set_permissions(&log, read_only).expect("make it read-only");
-    let result = own_merge(&repo.path, "side", default);
-    std::fs::set_permissions(&log, writable).expect("make it writable");
-    let new = match result {
-        Err(Error::NotUpdated { new, .. }) => new,
-        // Files are writable to some users whatever their permissions.
-        Ok(_) => return,
-        other => panic!("{other:?}"),
+    let unborn = |path: &Path, format| {
+        let repo = diverged(path, format);
+        repo.git(&["switch", "--quiet", "--orphan", "unborn"]);
+        repo
     };
-    assert_eq!(repo.id("main"), main);
-    let again = own_merge(&repo.path, "side", default);
-    assert!(matches!(again, Err(Error::Staged { .. })), "{again:?}");
-    soft_reset(&repo, new);
-    assert_eq!(repo.id("main"), new.to_string());
-    assert_eq!(repo.git(&["status", "--porcelain"]), "");
-    git::fsck(&repo.path);
+    let cases: [(Make, &str); 3] = [(diverged, "main"), (behind, "main"), (unborn, "unborn")];
+    for (make, branch) in cases {
+        let dir = tempfile::tempdir().expect("create temporary directory");
+        let repo = make(&dir.path().join("repo"), Format::Sha1);
+        let old = repo.git(&["for-each-ref", "refs/heads"]);
+        let log = repo.git_dir.join("logs/refs/heads").join(branch);
+        std::fs::create_dir_all(log.parent().expect("a parent")).expect("create directories");
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .expect("create the reflog");
+        let writable = std::fs::metadata(&log).expect("metadata").permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&log, read_only).expect("make it read-only");
+        let result = own_merge(&repo.path, "side", default);
+        std::fs::set_permissions(&log, writable).expect("make it writable");
+        let new = match result {
+            Err(Error::NotUpdated { new, .. }) => new.to_string(),
+            // Files are writable to some users whatever their permissions.
+            Ok(_) => return,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(repo.git(&["for-each-ref", "refs/heads"]), old);
+        if make(&dir.path().join("other"), Format::Sha1).id("side") != new {
+            let again = own_merge(&repo.path, "side", default);
+            assert!(matches!(again, Err(Error::Staged { .. })), "{again:?}");
+        }
+        soft_reset(&repo, &new);
+        assert_eq!(repo.id(branch), new);
+        assert_eq!(repo.git(&["status", "--porcelain"]), "");
+        git::fsck(&repo.path);
+    }
+}
+
+/// The index and the refs stay, and so do the files that were written.
+#[cfg(unix)]
+#[test]
+fn files_that_cannot_be_written_fail_the_merge() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for make in [diverged, behind] {
+        let dir = tempfile::tempdir().expect("create temporary directory");
+        let repo = make(&dir.path().join("repo"), Format::Sha1);
+        let old = repo.id("HEAD");
+        let locked = repo.path.join("dir");
+        std::fs::create_dir(&locked).expect("create a directory");
+        let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode));
+        mode(0o555).expect("chmod");
+        let result = own_merge(&repo.path, "side", default);
+        mode(0o755).expect("chmod");
+        match result {
+            Err(Error::Checkout(checkout::Error::Write { failed, .. })) => {
+                assert_eq!(failed.len(), 1, "{failed:?}");
+            }
+            // To some users, they are writable whatever their permissions.
+            Ok(_) => return,
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(repo.id("HEAD"), old);
+        assert_eq!(repo.git(&["diff", "--name-only"]), "f");
+        let again = own_merge(&repo.path, "side", default);
+        assert!(
+            matches!(
+                again,
+                Err(Error::Checkout(checkout::Error::LocalChanges(_)))
+            ),
+            "{again:?}"
+        );
+        repo.git(&["restore", "f"]);
+        own_merge(&repo.path, "side", default).expect("merge");
+    }
 }
 
 #[test]
@@ -937,6 +1094,30 @@ fn an_interrupted_merge_changes_nothing() {
 }
 
 // Objects.
+
+#[test]
+fn objects_of_an_alternate_are_merged() {
+    let dir = tempfile::tempdir().expect("create temporary directory");
+    let source = diverged(&dir.path().join("source"), Format::Sha1);
+    let repo = Repo::init(&dir.path().join("repo"), Format::Sha1, false);
+    let objects = source.git_dir.join("objects");
+    let line = objects.to_str().expect("UTF-8").replace('\\', "/") + "\n";
+    std::fs::write(repo.git_dir.join("objects/info/alternates"), line).expect("write");
+    for branch in ["main", "side"] {
+        let id = source.id(branch);
+        repo.git(&["update-ref", &format!("refs/heads/{branch}"), &id]);
+    }
+    repo.git(&["reset", "--quiet", "--hard", "main"]);
+    let before = object_files(&source);
+    own_merge(&repo.path, "side", default).expect("merge");
+    own_merge(&source.path, "side", default).expect("merge");
+    assert_eq!(
+        repo.git(&["ls-tree", "-r", "HEAD"]),
+        source.git(&["ls-tree", "-r", "HEAD"])
+    );
+    assert!(object_files(&source).len() > before.len());
+    git::fsck(&repo.path);
+}
 
 #[test]
 fn only_objects_of_the_merge_commit_are_written() {

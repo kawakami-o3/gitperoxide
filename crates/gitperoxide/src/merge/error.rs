@@ -13,8 +13,12 @@ pub enum Error {
     /// The repository, its configuration or the commits need something gitperoxide does not
     /// support. Nothing was changed.
     Unsupported(String),
-    /// The checkout refused, or failed before it changed the worktree. Where it depends on the
-    /// merged files, `ORIG_HEAD` was written before, and for a merge commit its objects.
+    /// The checkout refused or failed. The index and the refs are unchanged. So is the worktree,
+    /// unless it failed as it wrote files ([`checkout::Error::Write`](crate::checkout::Error::Write))
+    /// or the index after them ([`checkout::Error::Index`](crate::checkout::Error::Index)): the
+    /// files that were written then count as local changes, with which another merge is refused.
+    /// Where it depends on the merged files, `ORIG_HEAD` was written before, and for a merge commit
+    /// its objects.
     Checkout(crate::checkout::Error),
     /// Nothing has this name, or not in a way that [a merge takes](super#what-is-merged). Nothing
     /// was changed.
@@ -49,7 +53,8 @@ pub enum Error {
     /// The message of the merge commit is empty once it is cleaned up. Nothing was changed.
     EmptyMessage,
     /// There is no name or e-mail address for the author or the committer of the merge commit, or
-    /// one that git does not write as it is. Nothing was changed.
+    /// one that git does not write as it is, or `GIT_AUTHOR_DATE` or `GIT_COMMITTER_DATE` has
+    /// another form than `@<seconds> <+hhmm>`. Nothing was changed.
     Identity(String),
     /// The merge was interrupted. The worktree, the index and the branch are unchanged.
     Interrupted,

@@ -28,23 +28,12 @@ pub(super) fn bases(
     ours: ObjectId,
     theirs: ObjectId,
 ) -> Result<Vec<ObjectId>, Error> {
-    let cache = commit_graph(repo, boundary)?;
+    // gix does not use it in shallow repositories, as it has the parents beyond the boundary.
+    let cache = repo.commit_graph_if_enabled().map_err(Error::objects)?;
     let mut graph = Graph::new(Cut { repo, boundary }, cache.as_ref());
     let bases =
         gix::revision::plumbing::merge_base(ours, &[theirs], &mut graph).map_err(Error::objects)?;
     Ok(bases.into_iter().flatten().collect())
-}
-
-/// The commit-graph, which has parents beyond the boundary of a shallow repository.
-fn commit_graph(
-    repo: &gix::Repository,
-    boundary: &Boundary,
-) -> Result<Option<gix::commitgraph::Graph>, Error> {
-    if boundary.is_empty() {
-        repo.commit_graph_if_enabled().map_err(Error::objects)
-    } else {
-        Ok(None)
-    }
 }
 
 /// The commits to merge.
@@ -74,7 +63,7 @@ pub(super) fn merge(
     })?;
     let mut repo = global_attributes::apply(repo)?.with_object_memory();
     repo.object_cache_size_if_unset(64 * 1024 * 1024);
-    let cache = commit_graph(&repo, boundary)?;
+    let cache = repo.commit_graph_if_enabled().map_err(Error::objects)?;
     let tree = {
         let graph = Graph::new(
             Cut {
@@ -171,6 +160,8 @@ struct Merger<'a> {
     diff: gix::diff::blob::Platform,
     /// The attributes by which git merges: those of the files in the worktree.
     attributes: gix::AttributeStack<'a>,
+    /// Those by which it finds renamed files: also those of the index.
+    diff_attributes: gix::AttributeStack<'a>,
     /// The directories whose attribute files were checked, and the trees they are from.
     checked_dirs: BTreeSet<BString>,
     checked_trees: HashSet<ObjectId>,
@@ -211,14 +202,14 @@ impl<'a> Merger<'a> {
         let head_tree = tree_of(repo, sides.ours)?;
         let index = repo.index_from_tree(&head_tree).map_err(Error::objects)?;
         engine::check_attribute_blobs(repo, &[&index])?;
-        let similarity = repo
-            .attributes_only(&index, Source::WorktreeThenIdMapping)
-            .map_err(Error::objects)?
-            .detach();
+        let similarity = || {
+            repo.attributes_only(&index, Source::WorktreeThenIdMapping)
+                .map_err(Error::objects)
+        };
         let diff = gix::diff::resource_cache(
             repo,
             gix::diff::blob::pipeline::Mode::ToGit,
-            similarity,
+            similarity()?.detach(),
             Default::default(),
         )
         .map_err(Error::objects)?;
@@ -254,6 +245,7 @@ impl<'a> Merger<'a> {
             blobs,
             diff,
             attributes: attributes()?,
+            diff_attributes: similarity()?,
             checked_dirs: BTreeSet::new(),
             checked_trees: HashSet::new(),
         })
@@ -422,6 +414,8 @@ impl<'a> Merger<'a> {
         let mut search = Search {
             repo: self.repo,
             diff: &mut self.diff,
+            attributes: &mut self.diff_attributes,
+            diff_drivers: &self.settings.diff_drivers,
             should_interrupt: self.should_interrupt,
         };
         if let Some(problem) = search.problem(out.merge_base_tree_id, trees, limit)? {

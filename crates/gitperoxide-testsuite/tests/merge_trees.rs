@@ -11,7 +11,7 @@ use gitperoxide_testsuite::merge::{
     Commit, Entries, State, build, copy, files, git_merge, numbers, object_files, own_merge,
 };
 
-use EntryKind::{File, Submodule, Symlink};
+use EntryKind::{Executable, File, Submodule, Symlink};
 use Expected::{Clean, Conflict, Refused};
 
 #[derive(Debug, Clone, Copy)]
@@ -424,6 +424,69 @@ fn files_are_binary_for_renames_as_their_diff_attribute_says() {
     check_both(scene(Some("* diff=x\n")), &nothing, Conflict);
 }
 
+/// The attributes of where a file was, in a directory that both sides moved away, tell whether its
+/// renames are found.
+#[test]
+fn attribute_files_of_directories_that_are_gone_are_checked() {
+    let scene = || {
+        [
+            files(&[("d/f", &numbers(40, &[]))]),
+            files(&[("e/f", &numbers(40, &[(3, "ours")]))]),
+            files(&[("e/f", &numbers(40, &[(30, "theirs")]))]),
+        ]
+    };
+    check_both(scene(), &nothing, Clean);
+
+    let dir = tempfile::tempdir().expect("create temporary directory");
+    let [base, ours, theirs] = scene();
+    let commits = [
+        ("base", &[][..], base),
+        ("main", &[0], ours),
+        ("side", &[0], theirs),
+    ];
+    let repo = build(&dir.path().join("repo"), Format::Sha1, &commits);
+    let long: &str = format!("f x{}\n", " a".repeat(1100)).leak();
+    attributes("d/.gitattributes", long)(&repo);
+    let result = own_merge(&repo.path, "side", |prepare| prepare);
+    assert!(
+        matches!(
+            result,
+            Err(Error::Checkout(checkout::Error::Unsupported(_)))
+        ),
+        "{result:?}"
+    );
+}
+
+/// Identical files are paired first, so that others that are similar to them do not matter.
+#[test]
+fn renames_of_similar_files_without_changes_are_followed() {
+    let (one, two) = (numbers(40, &[]), numbers(40, &[(20, "two")]));
+    let edited = numbers(40, &[(3, "theirs")]);
+    let scene = [
+        files(&[("a", &one), ("b", &two)]),
+        files(&[("c", &one), ("d", &two)]),
+        files(&[("a", &edited), ("b", &two)]),
+    ];
+    check_both(scene, &nothing, Clean);
+}
+
+/// A change of theirs stays in the file they changed, and is not made in our copy of it.
+#[test]
+fn copies_are_not_followed() {
+    let text = numbers(40, &[]);
+    let ours = numbers(40, &[(3, "ours")]);
+    let theirs = numbers(40, &[(30, "theirs")]);
+    let scene = || {
+        [
+            files(&[("f", &text)]),
+            files(&[("f", &ours), ("g", &text)]),
+            files(&[("f", &theirs)]),
+        ]
+    };
+    check_both(scene(), &nothing, Clean);
+    check_both(scene(), &config(&[("merge.renames", "copies")]), Clean);
+}
+
 #[test]
 fn attribute_files_that_are_read_differently_are_refused() {
     let long: &str = format!("f merge=union{}\n", " a".repeat(1100)).leak();
@@ -676,4 +739,26 @@ fn merge_bases_without_a_common_history_are_refused() {
         ),
     ];
     check_history(&commits, &nothing, Refused("no history in common"));
+}
+
+/// gix takes files with any value of the attribute `diff` for text.
+#[test]
+fn renamed_binary_files_whose_diff_driver_is_not_configured_are_refused() {
+    let text = |end: &str| format!("\0\n{}", numbers(50, &[]).replace('\n', end));
+    let (lf, crlf) = (text("\n"), text("\r\n"));
+    let scene = || {
+        [
+            files(&[("f.bin", &lf)]),
+            files(&[("g.bin", &crlf)]),
+            vec![(Executable, "f.bin", lf.clone())],
+        ]
+    };
+    let named = attributes(".gitattributes", "*.bin diff=exif\n");
+    check_both(scene(), &nothing, Conflict);
+    check_both(scene(), &named, Refused("driver that is not configured"));
+    let configured = |repo: &Repo| {
+        named(repo);
+        config(&[("diff.exif.textconv", "exif")])(repo);
+    };
+    check_both(scene(), &configured, Conflict);
 }
