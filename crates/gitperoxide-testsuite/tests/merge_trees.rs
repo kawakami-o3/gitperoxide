@@ -959,3 +959,16 @@ fn binary_files_conflict_with_diff3_too() {
         Conflict,
     );
 }
+
+#[test]
+fn symbolic_links_conflict_with_diff3_too() {
+    let link = |target: &str| vec![(Symlink, "f", target.to_owned())];
+    let diff3 = config(&[("merge.conflictStyle", "diff3")]);
+    check(["a", "b", "c"].map(link), &diff3, Conflict);
+    // Both replace a file.
+    check(
+        [files(&[("f", "a\n")]), link("b"), link("c")],
+        &diff3,
+        Conflict,
+    );
+}

@@ -518,6 +518,13 @@ impl<'a> Merger<'a> {
         if driver == Driver::Binary || how.is_safe() {
             return Ok(());
         }
+        // Symbolic links have no lines: one that both sides changed is a conflict.
+        if [&conflict.ours, &conflict.theirs]
+            .iter()
+            .all(|change| change.entry_mode().is_link())
+        {
+            return Ok(());
+        }
         let nothing = ObjectId::empty_blob(self.repo.object_hash());
         // Without a file to start from, git and gix merge with an empty one.
         let before = |mode: &EntryMode, id: &ObjectId| if mode.is_blob() { *id } else { nothing };

@@ -93,9 +93,9 @@
 //!   the merge driver `union`, if there are several such places, or one that both sides have some
 //!   lines of in common, or any with `merge.conflictStyle` set to `diff3` or `zdiff3`; and with
 //!   these styles in other files, if the changes have the same result;
-//! - with one of these styles, or any driver but `text`, where one side removed or renamed a file
-//!   that the other changed, and both added something at one path; and where it is not clear which
-//!   files are merged at a path;
+//! - where one side removed or renamed a file that the other changed, and both added something at
+//!   one path, if one of these styles is set or another driver than `text` is for any of these
+//!   paths; and with these styles or `union`, where it is not clear which files are merged;
 //! - where a submodule was moved to another commit on both sides;
 //! - where git may take other files for renamed than gix, and so merge in another way: if several
 //!   removed and added files are similar to each other, if there are more than `merge.renameLimit`

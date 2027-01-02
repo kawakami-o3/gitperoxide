@@ -208,8 +208,8 @@ impl Histories {
                         let to = self.random.below(lines.len() + 1);
                         lines.splice(to..to, block);
                     }
-                    2 if at < lines.len() => lines[at] = self.random.of(&LINES),
-                    _ => lines.insert(at, self.random.of(&LINES)),
+                    2 if at < lines.len() => lines[at] = *self.random.of(&LINES),
+                    _ => lines.insert(at, *self.random.of(&LINES)),
                 }
             }
             lines.concat()
