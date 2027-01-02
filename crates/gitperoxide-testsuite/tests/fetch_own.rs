@@ -700,6 +700,137 @@ fn shallow_repositories_can_fetch() {
     }
 }
 
+/// A client of `f` with protocol `version`, which git made shallow with `args`.
+fn shallow_client(f: &Fixture, name: &str, format: Format, version: &str, args: &[&str]) -> Repo {
+    let client = Repo::init(&f.dir.path().join(name), format, false);
+    client.configure(&format!(
+        "[protocol]\nversion = {version}\n[remote \"origin\"]\nurl = {}\n\
+         fetch = +refs/heads/*:refs/remotes/origin/*\n",
+        f.server.url("srv.git")
+    ));
+    let mut all = vec!["fetch", "--quiet"];
+    all.extend(args);
+    all.push("origin");
+    client.git(&all);
+    client
+}
+
+/// The remote is not told of commits past the boundary, as what they lead to may be missing.
+#[test]
+fn commits_past_the_boundary_are_not_taken_as_there() {
+    for (format, version) in [(Format::Sha1, "2"), (Format::Sha256, "0")] {
+        let f = Fixture::new(format);
+        for message in ["c3", "c4", "c5"] {
+            f.srv.commit("refs/heads/main", message);
+        }
+        let third = f.srv.id("main~2");
+        // `c4` is at the boundary, and stays as the parent of a local commit that takes its place.
+        let client = shallow_client(&f, "past", format, version, &["--depth=2"]);
+        let local = client.commit_on(Some(&f.srv.id("main~1")), "local");
+        client.git(&["update-ref", "refs/heads/local", &local]);
+        for name in ["main", "topic"] {
+            client.git(&["update-ref", "-d", &format!("refs/remotes/origin/{name}")]);
+        }
+        client.git(&["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+        std::fs::write(client.git_dir.join("shallow"), format!("{local}\n")).expect("write it");
+
+        // Nothing that is fetched is there already, or everything would be asked for.
+        f.srv.commit("refs/heads/main", "c6");
+        f.srv.git(&["update-ref", "refs/heads/side", &third]);
+        f.srv.commit("refs/heads/side", "s1");
+        let outcome = fetch(&client.path, "origin", |prepare| prepare).expect("fetched");
+        assert!(outcome.is_complete(), "{outcome:#?}");
+        git::fsck(&client.path);
+    }
+}
+
+/// gix reads the boundary again only if the time of its file is later.
+#[test]
+fn the_boundary_is_read_again_whatever_its_time() {
+    gitperoxide_testsuite::tls::install_crypto_provider();
+    let f = Fixture::new(Format::Sha1);
+    for message in ["c3", "c4", "c5", "c6"] {
+        f.srv.commit("refs/heads/main", message);
+    }
+    let client = shallow_client(&f, "time", Format::Sha1, "2", &["--depth=1"]);
+    let shallow = client.git_dir.join("shallow");
+    let time = std::fs::metadata(&shallow)
+        .and_then(|data| data.modified())
+        .expect("it is shallow");
+    let repo = open(&client.path);
+    assert!(repo.shallow_commits().expect("readable").is_some());
+
+    // With the old boundary, the value set here is not in the history of the new one.
+    client.git(&["fetch", "--quiet", "--depth=4", "origin"]);
+    client.git(&["update-ref", MAIN, &f.srv.id("main~2")]);
+    std::fs::File::options()
+        .write(true)
+        .open(&shallow)
+        .and_then(|file| file.set_modified(time))
+        .expect("set the time");
+    let outcome = gitperoxide::fetch::prepare(&repo, "origin".into())
+        .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
+        .execute(&mut gix::progress::Discard, &AtomicBool::new(false))
+        .expect("fetched");
+    assert!(
+        matches!(status(&outcome, "refs/heads/main"), Status::FastForward),
+        "{outcome:#?}"
+    );
+}
+
+/// The remote is shallow, and the client more so. Before protocol v2, the remote tells its boundary
+/// whatever is fetched.
+#[test]
+fn shallow_repositories_can_fetch_from_shallow_remotes() {
+    for version in ["0", "1", "2"] {
+        let f = Fixture::new(Format::Sha1);
+        f.srv.git(&["update-ref", "-d", "refs/heads/topic"]);
+        for message in ["c3", "c4", "c5"] {
+            f.srv.commit("refs/heads/main", message);
+        }
+        let end = f.srv.id("main~2");
+        std::fs::write(f.srv.git_dir.join("shallow"), format!("{end}\n")).expect("write it");
+        let client = shallow_client(&f, "shallow", Format::Sha1, version, &["--depth=1"]);
+        let shallow = || std::fs::read(client.git_dir.join("shallow")).expect("it is shallow");
+        let before = shallow();
+
+        let tip = f.srv.commit("refs/heads/main", "c6");
+        let outcome = fetch(&client.path, "origin", |prepare| prepare).expect("fetched");
+        assert!(outcome.is_complete(), "v{version}: {outcome:#?}");
+        assert_eq!(client.id(MAIN), tip);
+        assert_eq!(shallow(), before, "v{version}");
+        git::fsck(&client.path);
+
+        // This leads to the boundary of the remote, which the client does not have.
+        f.srv.git(&["update-ref", "refs/heads/side", &end]);
+        f.srv.commit("refs/heads/side", "s1");
+        let refs = git::refs(&client.path);
+        let err =
+            fetch(&client.path, "origin", |prepare| prepare).expect_err("parents are missing");
+        assert!(
+            matches!(err, Error::Transport(_) | Error::Incomplete),
+            "v{version}: {err:?}"
+        );
+        assert_eq!(git::refs(&client.path), refs, "v{version}");
+        assert_eq!(shallow(), before, "v{version}");
+        assert!(client.leftovers().is_empty(), "v{version}");
+    }
+}
+
+#[test]
+fn a_remote_that_never_sends_a_pack_is_an_error() {
+    for version in ["0", "1"] {
+        let f = Fixture::new(Format::Sha1);
+        f.client.git(&["config", "protocol.version", version]);
+        f.srv.commit("refs/heads/main", "c3");
+        f.server.on_fetch(OnFetch::Body(b"0008NAK\n".to_vec()));
+        let refs = f.refs();
+        let err = f.fetch().expect_err("there is no pack");
+        assert!(matches!(err, Error::Protocol(_)), "v{version}: {err:?}");
+        assert_eq!(f.refs(), refs);
+    }
+}
+
 #[test]
 fn failures_to_connect_leave_fetch_head_empty() {
     let f = Fixture::new(Format::Sha1);

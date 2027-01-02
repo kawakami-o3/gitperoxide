@@ -443,9 +443,23 @@ where git stops at the boundary. That history may be incomplete, and git does no
 - **Affects:** Whether an update is a fast-forward, in push, fetch and pull from a shallow
   repository whose commits past the boundary are present.
 - **Handling:** In a shallow repository, gitperoxide tells whether a commit is an ancestor of
-  another with a revision walk, which stops at the boundary.
+  another with a walk of its own, which stops at the boundary.
 - **Category:** Worked around
 - **Scenarios:** `shallow_repositories_send_their_boundary`
+
+### Changes of the shallow boundary
+
+A `gix::Repository` of gix 0.91 reads the boundary of a shallow repository again only if the time of
+its file is later than before. A change is missed if the file system keeps times only coarsely, or
+if the clock was set back.
+
+- **Affects:** Fetch, pull and push with a repository that was opened before the boundary changed.
+  What is missed can make an update look like one that is not a fast-forward, or the other way
+  around.
+- **Handling:** Fetch and pull read the file themselves. Push uses the boundary that gix knows, as
+  what it sends goes by that too. Open the repository again before a push to be sure.
+- **Category:** Worked around for fetch and pull, deferred for push
+- **Scenarios:** `the_boundary_is_read_again_whatever_its_time`
 
 ### `core.logAllRefUpdates` in new repositories
 
@@ -528,6 +542,64 @@ not offer `include-tag`.
   otherwise.
 - **Category:** Worked around
 - **Scenarios:** `tags_follow_if_the_remote_cannot_include_them`
+
+### Commits past the shallow boundary
+
+When gix 0.91 tells the remote which commits are there, it goes on past the boundary of a shallow
+repository. The remote then leaves out what these commits lead to, which may be missing.
+
+- **Affects:** Fetches into shallow repositories that have commits past the boundary, such as after
+  their history was shortened.
+- **Handling:** gitperoxide gives gix the commits at the boundary without their parents, and does
+  not use the commit-graph there.
+- **Category:** Worked around
+- **Scenarios:** `commits_past_the_boundary_are_not_taken_as_there`
+
+### Shallow remotes before protocol v2
+
+Over protocol v0 and v1, gix-protocol 0.69 can refuse a fetch from a shallow remote, but not only
+where the fetch would change the local boundary.
+
+- **Affects:** Shallow repositories that were fetched from a shallow remote: no later fetch works.
+- **Handling:** In a shallow repository, gitperoxide leaves out the boundary that the remote tells,
+  and checks afterwards that the received history is complete down to the local one.
+- **Category:** Worked around
+- **Scenarios:** `shallow_repositories_can_fetch_from_shallow_remotes`,
+  `a_shallow_remote_does_not_make_the_repository_shallow`
+
+### Depth before protocol v2
+
+Over protocol v0 and v1, gix-protocol 0.69 always asks for `deepen-relative` if the remote offers
+it. The remote then counts a depth from the present boundary instead of from the tips. To extend the
+history, gix sends a line of protocol v2, on which the remote fails.
+
+- **Affects:** Limiting and extending the history over these protocols.
+- **Handling:** gitperoxide hides the capability from gix unless the history is to be extended, and
+  then asks for that by the capability alone.
+- **Category:** Worked around
+- **Scenarios:** `history_is_limited_and_extended`
+
+### Shallow boundary of incomplete packs
+
+gix-protocol 0.69 writes the new boundary of a shallow repository before it is known whether the
+pack has all objects that are needed for it.
+
+- **Affects:** Fetches with a depth: with an incomplete pack, the history of refs would be broken.
+- **Handling:** gitperoxide lets gix change a copy of the file, and writes the boundary itself, as
+  git does, after it checked that everything is there.
+- **Category:** Worked around
+- **Scenarios:** `incomplete_packs_do_not_change_the_boundary`,
+  `histories_of_other_refs_stay_complete`
+
+### Remotes that do not send a pack
+
+gix-protocol 0.69 asks a remote of protocol v0 or v1 again without end if it does not send a pack
+after it was told that nothing more comes.
+
+- **Affects:** Fetches and clones from such remotes, which never end, or panic in debug builds.
+- **Handling:** gitperoxide fails with `Error::Protocol`.
+- **Category:** Worked around
+- **Scenarios:** `a_remote_that_never_sends_a_pack_is_an_error`
 
 ## Checkout: worktree and index
 

@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gix::ObjectId;
 use gix::object::Kind;
 
+use super::Error;
+use crate::shallow::{Boundary, Cut};
+
 /// git's default for `core.deltaBaseCacheLimit`.
 const PACK_CACHE_BYTES: usize = 96 << 20;
 
@@ -15,6 +18,15 @@ pub(crate) enum Stop {
     /// An object is missing or cannot be read.
     Incomplete,
     Interrupted,
+}
+
+impl From<Stop> for Error {
+    fn from(stop: Stop) -> Error {
+        match stop {
+            Stop::Incomplete => Error::Incomplete,
+            Stop::Interrupted => Error::Interrupted,
+        }
+    }
 }
 
 /// The commit `id` leads to, directly or through tags. `None` also if an object cannot be read.
@@ -32,10 +44,12 @@ fn end_of_tags(repo: &gix::Repository, id: ObjectId) -> Option<(ObjectId, Kind)>
 
 /// Check that everything `ids` lead to is there, as far as it is not reachable from `known`, the
 /// values of the repository's refs. Those that lead to no commit that can be read are left out.
+/// History ends at `shallow`, the boundary of a shallow repository.
 pub(crate) fn check(
     repo: &gix::Repository,
     ids: impl IntoIterator<Item = ObjectId>,
     known: impl IntoIterator<Item = ObjectId>,
+    shallow: &Boundary,
     should_interrupt: &AtomicBool,
 ) -> Result<(), Stop> {
     // Trees of one history are mostly stored as differences from each other. Keeping what they are
@@ -49,6 +63,7 @@ pub(crate) fn check(
     let repo = &repo;
     let mut objects = Objects {
         repo,
+        shallow,
         seen: HashSet::new(),
         should_interrupt,
     };
@@ -74,11 +89,6 @@ pub(crate) fn check(
         commits => commits?,
     };
     let walked: HashSet<ObjectId> = commits.iter().copied().collect();
-    let shallow = repo
-        .shallow_commits()
-        .map_err(|_| Stop::Incomplete)?
-        .map(|commits| commits.iter().copied().collect::<HashSet<_>>())
-        .unwrap_or_default();
 
     let mut trees = Vec::with_capacity(commits.len());
     let mut boundary = HashSet::new();
@@ -114,6 +124,7 @@ pub(crate) fn check(
 
 struct Objects<'a> {
     repo: &'a gix::Repository,
+    shallow: &'a Boundary,
     /// The objects that are known to be there, with what is below them.
     seen: HashSet<ObjectId>,
     should_interrupt: &'a AtomicBool,
@@ -129,13 +140,13 @@ impl Objects<'_> {
 
     /// The commits reachable from `tips` but not from `hidden`.
     fn walk(&self, tips: &[ObjectId], hidden: &HashSet<ObjectId>) -> Result<Vec<ObjectId>, Stop> {
-        // The commit-graph may have commits whose objects are gone.
-        let walk = self
-            .repo
-            .rev_walk(tips.iter().copied())
-            .with_hidden(hidden.iter().copied())
-            .use_commit_graph(false)
-            .all()
+        // This does not use the commit-graph, which may have commits whose objects are gone.
+        let objects = Cut {
+            repo: self.repo,
+            boundary: self.shallow,
+        };
+        let walk = gix::traverse::commit::Simple::new(tips.iter().copied(), objects)
+            .hide(hidden.iter().copied())
             .map_err(|_| Stop::Incomplete)?;
         let mut commits = Vec::new();
         for info in walk {

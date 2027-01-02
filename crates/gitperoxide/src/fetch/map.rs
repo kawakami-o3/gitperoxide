@@ -117,13 +117,13 @@ fn source(refspec: &Refspec) -> &BStr {
 }
 
 /// Find what to fetch. Tags that follow are added for what is there, as `has_object` tells, and
-/// for what this fetch gets.
+/// for what this fetch gets. Without `has_object`, they are left for [`following_tags()`].
 pub(crate) fn build(
     remote_refs: &[RemoteRef],
     settings: &Settings,
     refs: &Refs,
     object_hash: gix::hash::Kind,
-    has_object: &dyn Fn(&gix::oid) -> bool,
+    has_object: Option<&dyn Fn(&gix::oid) -> bool>,
 ) -> Result<Vec<Mapping>, Error> {
     let mut map = Vec::new();
     if settings.refspecs.is_empty() && settings.merge.names.is_empty() {
@@ -172,7 +172,9 @@ pub(crate) fn build(
     }
     if settings.tags == Tags::All {
         add(&mut map, remote_refs, &all_tags(object_hash), refs)?;
-    } else if settings.follows_tags() {
+    } else if settings.follows_tags()
+        && let Some(has_object) = has_object
+    {
         let fetched: HashSet<gix::ObjectId> = map.iter().map(|mapping| mapping.id).collect();
         let tags = following_tags(remote_refs, settings, refs, &map, has_object, &fetched, &[]);
         map.extend(tags);

@@ -4,7 +4,8 @@
 //! `git fetch <name>`: it receives missing objects, writes `FETCH_HEAD`, removes refs the remote
 //! no longer has if pruning is on, updates refs and their reflogs, and records the branch that the
 //! remote's `HEAD` points to as `refs/remotes/<name>/HEAD`. [`Prepare::refspecs()`] chooses what
-//! to fetch instead, and [`prepare_url()`] fetches from a URL that need not be configured.
+//! to fetch instead, [`prepare_url()`] fetches from a URL that need not be configured, and
+//! [`Prepare::depth()`] limits or extends the history.
 //!
 //! Refs are only changed after everything they lead to was found to be there. Each is updated on
 //! its own: one that cannot be updated is reported in its [`Status`], and the others are updated
@@ -36,6 +37,31 @@
 //! There is nothing like the options `--refmap`, `--tags`, `--no-tags`, `--append`, `--atomic` and
 //! `--dry-run` of git, and [`pull`](crate::pull) takes no refspecs. The refspec
 //! `refs/tags/*:refs/tags/*` fetches all tags, and `remote.<name>.tagOpt` is followed.
+//!
+//! # Depth
+//!
+//! With [`Prepare::depth()`], the history of what is fetched ends at a boundary, which makes the
+//! repository shallow. The repository has one boundary for all its refs and worktrees, in the file
+//! `shallow`, which later fetches keep.
+//!
+//! - Refs that are not fetched, and local branches, may show less history afterwards too, as far
+//!   as they share it with what is fetched.
+//! - An update is not a fast-forward if the old value is past the new boundary. So a refspec
+//!   without `+` may be rejected, but the boundary stays changed then.
+//! - The remote is asked even if all refs have its values already.
+//! - Tags that follow are fetched afterwards, without the depth. With [`Depth::Commits`] and
+//!   [`Depth::Deepen`], a tag is left out if that would bring history that the depth leaves out,
+//!   which git limits for the tag too. That happens for a commit that is there without its
+//!   history, such as after an interrupted fetch. A later fetch without a depth gets the tag.
+//! - From a remote that is shallow itself, the history ends at its boundary at the latest, also
+//!   with [`Depth::Full`]. In a repository that is not shallow, [`Depth::Deepen`] and
+//!   [`Depth::Full`] fail then, as a fetch without a depth does.
+//! - Shorter history does not free space: the objects stay until git's maintenance removes them.
+//! - Open the repository again before you [`push`](crate::push) or walk through history with gix,
+//!   which may still go by the boundary from before.
+//!
+//! There is nothing like the options `--shallow-since`, `--shallow-exclude` and `--update-shallow`
+//! of git, and [`clone`](crate::clone) and [`pull`](crate::pull) take no depth.
 //!
 //! # Settings
 //!
@@ -70,8 +96,10 @@
 //! It fails after the remote's refs were listed, before objects are received, if a reflog line is
 //! to be written and the configured committer is empty or has characters that git removes.
 //!
+//! It fails then too if a depth is given that the remote does not support.
+//!
 //! The remote being a shallow repository makes it fail too, if that would make the local one
-//! shallow.
+//! shallow and no depth is given.
 //!
 //! # Differences from git
 //!
@@ -113,6 +141,18 @@
 //!   removed them. Only the refspecs of the caller count if there are any. git fetches such tags if
 //!   it finds them only after receiving the objects they point to, or after pruning.
 //! - `refs/remotes/<name>/HEAD` is also recorded if another ref could not be updated.
+//! - A depth applies to all refs that are fetched, and not to tags that follow. If the remote has
+//!   new values for some refs, or new tags that follow, git applies it only to those, so the
+//!   result depends on what happened on the remote.
+//! - A fetch with a depth succeeds if the remote has nothing that the refspecs match. git fails.
+//! - If the file `shallow` is a symbolic link, a new boundary takes its place. git writes to what
+//!   the link names.
+//! - Whether an update is a fast-forward goes by the history after a depth was applied. If that got
+//!   longer, git may still go by the one before, so that it rejects an update that it does the next
+//!   time.
+//! - [`Depth::Full`] is accepted in a repository that is not shallow, where git fails.
+//! - If the remote extends the history of a ref that is not fetched, but does not send what that
+//!   needs, the fetch is [`Error::Incomplete`]. git leaves a broken repository.
 //! - `fetch.showForcedUpdates=false` is not followed. With it, git rewinds refs without `+`.
 //! - `http.sslCAInfo` takes the place of the certificates of the system everywhere, as explained
 //!   for [`push`](crate::push#differences-from-git).
@@ -138,7 +178,8 @@ pub(crate) mod receive;
 pub(crate) mod settings;
 mod update;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -152,6 +193,7 @@ use crate::hooks;
 use crate::http_settings::Context;
 use crate::ref_update::{Refs, Writer, without_replacements};
 use crate::remote_config::{self, Remote, Remotes};
+use crate::shallow::{Boundary, Locked};
 
 pub use error::Error;
 
@@ -306,11 +348,36 @@ pub(crate) enum Source {
     Url(BString),
 }
 
+/// How much history a fetch gets, set with [`Prepare::depth()`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Depth {
+    /// This many commits of the history of each ref that is fetched, like `git fetch --depth`.
+    ///
+    /// This also shortens history that is there already, and makes a complete repository shallow.
+    Commits(NonZeroU32),
+    /// This many commits more, like `git fetch --deepen`.
+    ///
+    /// The remote does the counting. One with git 2.54 or later counts from the ref with the
+    /// shortest history of those that are fetched, and gives **all of them** the depth that
+    /// results. If `main` has five commits and `topic` has one, `Deepen` with two leaves three
+    /// commits of each, or more where they share history. To have another depth for each, fetch
+    /// them one by one with [`Prepare::refspecs()`].
+    ///
+    /// If the history of none of them ends at the boundary, everything is fetched. In a repository
+    /// that is empty or not shallow, this is the same as no depth.
+    Deepen(NonZeroU32),
+    /// All that the remote has, like `git fetch --unshallow`. In a repository that is not shallow,
+    /// this is the same as no depth.
+    Full,
+}
+
 /// A fetch that is being configured. Run it with [`Prepare::execute()`].
 pub struct Prepare<'repo> {
     repo: &'repo gix::Repository,
     from: Source,
     refspecs: Vec<BString>,
+    depth: Option<Depth>,
     credentials: Credentials,
     configure_client: Option<Box<ConfigureClientFn>>,
     prune: Option<bool>,
@@ -327,6 +394,7 @@ impl<'repo> Prepare<'repo> {
             repo,
             from,
             refspecs: Vec::new(),
+            depth: None,
             credentials: Credentials::None,
             configure_client: None,
             prune: None,
@@ -353,6 +421,12 @@ impl Prepare<'_> {
     /// call applies.
     pub fn refspecs(mut self, refspecs: impl IntoIterator<Item = impl Into<BString>>) -> Self {
         self.refspecs = refspecs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Limit or extend the history that is fetched. See [Depth](self#depth). The last call applies.
+    pub fn depth(mut self, depth: Depth) -> Self {
+        self.depth = Some(depth);
         self
     }
 
@@ -472,7 +546,8 @@ impl Prepare<'_> {
     /// Fetch.
     ///
     /// If this fails, no ref was changed. `FETCH_HEAD` is emptied before connecting, and stays
-    /// empty after a failure, so that what an earlier fetch got is not merged by mistake.
+    /// empty after a failure, so that what an earlier fetch got is not merged by mistake. With
+    /// [`Prepare::depth()`], the history may have been limited or extended already.
     pub fn execute(
         self,
         progress: &mut dyn gix::DynNestedProgress,
@@ -482,6 +557,7 @@ impl Prepare<'_> {
             repo,
             from,
             refspecs,
+            depth,
             mut credentials,
             configure_client,
             prune,
@@ -532,15 +608,38 @@ impl Prepare<'_> {
             &settings,
             &updater.refs,
             repo.object_hash(),
-            &has_object,
+            // A depth is for what was asked for. The remote would count from a tag that follows
+            // too, so that a new one on an old commit shortens the history.
+            depth.is_none().then_some(&has_object as _),
         )?;
         update::check_not_checked_out(&map, &updater.refs, &updater.in_use)?;
         let remote_head = RemoteHead::new(repo, &remote, &settings, &remote_refs);
         updater.check_committer(&map, &settings, remote_head.as_ref())?;
 
+        // What follows by what is known already. Without a depth, `map` has these.
+        let fetched: HashSet<ObjectId> = map.iter().map(|mapping| mapping.id).collect();
+        let first_tags: HashSet<BString> = if depth.is_some() && settings.follows_tags() {
+            let refs = &updater.refs;
+            map::following_tags(
+                &remote_refs,
+                &settings,
+                refs,
+                &map,
+                &has_object,
+                &fetched,
+                &[],
+            )
+            .into_iter()
+            .map(|mapping| mapping.remote)
+            .collect()
+        } else {
+            HashSet::new()
+        };
+
         let mut known: HashSet<ObjectId> = updater.refs.ids().collect();
         let mut receiver = Receiver {
             repo: &stored,
+            boundary: Boundary::read(repo).map_err(Error::Shallow)?,
             connection,
             remote_refs: &remote_refs,
             settings: &settings,
@@ -548,7 +647,12 @@ impl Prepare<'_> {
             should_interrupt,
         };
         // Packs are kept until refs point to what is in them.
-        let _keep = receiver.get(&map, &known, settings.follows_tags())?;
+        let _keep = match depth {
+            Some(depth) if !map.is_empty() => {
+                receiver.get_to_depth(depth, &map, &known, settings.follows_tags())?
+            }
+            _ => receiver.get(&map, &known, settings.follows_tags())?,
+        };
 
         // The tags of what was received, which the remote did not send along.
         let mut tags = Vec::new();
@@ -568,14 +672,26 @@ impl Prepare<'_> {
                 &HashSet::new(),
                 &pruned,
             );
+            // The order in which git writes them to `FETCH_HEAD`.
+            tags.sort_by_key(|mapping| !first_tags.contains(&mapping.remote));
         }
-        known.extend(map.iter().map(|mapping| mapping.id));
+        known.extend(fetched);
+        let mut left_out = Vec::new();
+        let is_limited = match depth {
+            Some(Depth::Commits(_)) => true,
+            // Without a boundary, this was a fetch without a depth.
+            Some(Depth::Deepen(_)) => !receiver.boundary.is_empty(),
+            Some(Depth::Full) | None => false,
+        };
+        if is_limited {
+            left_out = receiver.leave_out_incomplete(&mut tags, &mut known)?;
+        }
         let (_keep_tags, tags_error) = match receiver.get(&tags, &known, false) {
             Ok(keep) => (keep, None),
             Err(Error::Interrupted) => return Err(Error::Interrupted),
             Err(err) => (Keep::default(), Some(Arc::new(err))),
         };
-        drop(receiver);
+        updater.boundary = receiver.boundary;
         check_interrupt(should_interrupt)?;
 
         updater.in_use.refresh(repo, &updater.refs)?;
@@ -597,6 +713,7 @@ impl Prepare<'_> {
         let pruned = if settings.prune {
             // A tag that could not be fetched again stays.
             let mut kept = map.clone();
+            kept.extend(left_out);
             if tags_error.is_some() {
                 kept.extend(tags.iter().cloned());
             }
@@ -726,6 +843,7 @@ pub(crate) fn plan<'repo>(
             refs,
             writer,
             in_use,
+            boundary: Boundary::default(),
             action: "fetch",
         },
     })
@@ -750,6 +868,8 @@ pub(crate) fn target(
 /// Gets objects from the remote and checks that they are complete.
 pub(crate) struct Receiver<'a> {
     pub(crate) repo: &'a gix::Repository,
+    /// Where history ends in a shallow repository.
+    pub(crate) boundary: Boundary,
     pub(crate) connection: Connection,
     pub(crate) remote_refs: &'a [RemoteRef],
     pub(crate) settings: &'a Settings,
@@ -766,26 +886,16 @@ impl Receiver<'_> {
         known: &HashSet<ObjectId>,
         include_tag: bool,
     ) -> Result<Keep, Error> {
-        let mut seen = HashSet::new();
-        let ids: Vec<ObjectId> = map
-            .iter()
-            .map(|mapping| mapping.id)
-            .filter(|id| seen.insert(*id))
-            .collect();
+        let ids = ids(map);
         let (present, mut missing): (Vec<_>, Vec<_>) =
             ids.iter().partition(|id| self.repo.has_object(**id));
-        let commits = |ids: &mut dyn Iterator<Item = ObjectId>| -> Vec<ObjectId> {
-            let mut seen = HashSet::new();
-            ids.filter_map(|id| connected::commit(self.repo, id))
-                .filter(|id| seen.insert(*id))
-                .collect()
-        };
         let mut common = Vec::new();
         let mut tips = Vec::new();
         match connected::check(
             self.repo,
             present.iter().copied(),
             known.iter().copied(),
+            &self.boundary,
             self.should_interrupt,
         ) {
             Ok(()) => {
@@ -794,13 +904,13 @@ impl Receiver<'_> {
                 }
                 let present: HashSet<ObjectId> = present.into_iter().collect();
                 common = commits(
-                    &mut self
-                        .remote_refs
+                    self.repo,
+                    self.remote_refs
                         .iter()
                         .map(|entry| entry.id)
                         .filter(|id| present.contains(id) || known.contains(id)),
                 );
-                tips = commits(&mut known.iter().copied());
+                tips = commits(self.repo, known.iter().copied());
             }
             // Something is there without what it leads to. If the remote were told what is there,
             // it could leave out what is missing, so ask for everything.
@@ -813,6 +923,8 @@ impl Receiver<'_> {
             tips,
             include_tag,
             algorithm: self.settings.algorithm,
+            boundary: &self.boundary,
+            depth: None,
         };
         let keep = receive::receive(
             self.repo,
@@ -821,12 +933,150 @@ impl Receiver<'_> {
             &mut *self.progress,
             self.should_interrupt,
         )?;
-        connected::check(self.repo, ids, known.iter().copied(), self.should_interrupt).map_err(
-            |stop| match stop {
-                Stop::Incomplete => Error::Incomplete,
-                Stop::Interrupted => Error::Interrupted,
-            },
-        )?;
+        let (ids, known) = (ids, known.iter().copied());
+        connected::check(self.repo, ids, known, &self.boundary, self.should_interrupt)?;
         Ok(keep)
     }
+
+    /// Remove the `tags` that point to something whose history is not all there, and return them.
+    /// What the others point to is added to `known`, so that the remote does not send it again.
+    fn leave_out_incomplete(
+        &self,
+        tags: &mut Vec<Mapping>,
+        known: &mut HashSet<ObjectId>,
+    ) -> Result<Vec<Mapping>, Error> {
+        let peeled: HashMap<&BStr, ObjectId> = self
+            .remote_refs
+            .iter()
+            .filter_map(|entry| Some((entry.name.as_bstr(), entry.peeled?)))
+            .collect();
+        let target = |tag: &Mapping| *peeled.get(tag.remote.as_bstr()).unwrap_or(&tag.id);
+        let is_complete = |ids: Vec<ObjectId>, known: &HashSet<ObjectId>| {
+            let known = known.iter().copied();
+            match connected::check(self.repo, ids, known, &self.boundary, self.should_interrupt) {
+                Ok(()) => Ok(true),
+                Err(Stop::Incomplete) => Ok(false),
+                Err(Stop::Interrupted) => Err(Error::Interrupted),
+            }
+        };
+        // Mostly all are complete, which takes one walk.
+        let targets: Vec<ObjectId> = tags.iter().map(target).collect();
+        if is_complete(targets.clone(), known)? {
+            known.extend(targets);
+            return Ok(Vec::new());
+        }
+        let mut left_out = Vec::new();
+        for tag in std::mem::take(tags) {
+            let id = target(&tag);
+            if is_complete(vec![id], known)? {
+                known.insert(id);
+                tags.push(tag);
+            } else {
+                left_out.push(tag);
+            }
+        }
+        Ok(left_out)
+    }
+
+    /// As [`Receiver::get()`], with the history of what `map` leads to limited to `depth`, or
+    /// extended.
+    fn get_to_depth(
+        &mut self,
+        depth: Depth,
+        map: &[Mapping],
+        known: &HashSet<ObjectId>,
+        include_tag: bool,
+    ) -> Result<Keep, Error> {
+        // Nothing else can change the boundary while objects are received for it.
+        let shallow = Locked::acquire(self.repo).map_err(Error::Shallow)?;
+        self.boundary = shallow.boundary().clone();
+        // There is no history to extend. Asked for more, a remote with git 2.54 would limit it.
+        if self.boundary.is_empty() && !matches!(depth, Depth::Commits(_)) {
+            drop(shallow);
+            return self.get(map, known, include_tag);
+        }
+        receive::check_depth(&self.connection, depth)?;
+
+        // gix writes the boundary before it is known whether all objects are there.
+        let copy = shallow.copy().map_err(Error::Shallow)?;
+        let ids = ids(map);
+        let request = Request {
+            // Only the remote knows what a depth changes, so ask even if all refs are as before.
+            wants: ids.clone(),
+            common: Vec::new(),
+            tips: commits(self.repo, known.iter().copied()),
+            include_tag,
+            algorithm: self.settings.algorithm,
+            boundary: &self.boundary,
+            depth: Some((depth, copy.path())),
+        };
+        let keep = receive::receive(
+            self.repo,
+            &mut self.connection,
+            &request,
+            &mut *self.progress,
+            self.should_interrupt,
+        )?;
+        let boundary = copy.read().map_err(Error::Shallow)?;
+        check_boundary(self.repo, boundary.without(&self.boundary))?;
+
+        // Refs that are not fetched may lead to a commit that is no longer at the boundary too, so
+        // what it leads to has to be there. No ref is known to be complete, as what was known goes
+        // by the old boundary.
+        let parents = self
+            .boundary
+            .without(&boundary)
+            .filter_map(|id| self.repo.find_commit(id).ok())
+            .flat_map(|commit| commit.parent_ids().map(gix::Id::detach).collect::<Vec<_>>());
+        connected::check(
+            self.repo,
+            ids.into_iter().chain(parents),
+            [],
+            &boundary,
+            self.should_interrupt,
+        )?;
+        // Before the refs, or they would lead to commits without parents for a moment.
+        shallow.commit(&boundary).map_err(Error::Shallow)?;
+        self.boundary = boundary;
+        Ok(keep)
+    }
+}
+
+/// Fail if one of the `added` commits cannot be at the boundary of `repo`: git could not use the
+/// repository then.
+fn check_boundary(
+    repo: &gix::Repository,
+    added: impl Iterator<Item = ObjectId>,
+) -> Result<(), Error> {
+    for id in added {
+        // One that is not there does no harm.
+        let is_commit = id.kind() == repo.object_hash()
+            && repo
+                .try_find_header(id)
+                .map_err(|err| Error::Objects(err.into()))?
+                .is_none_or(|header| header.kind().is_commit());
+        if !is_commit {
+            return Err(Error::Protocol(format!(
+                "the history cannot end at {id}, which is not a commit"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The ids that `map` has, each once.
+fn ids(map: &[Mapping]) -> Vec<ObjectId> {
+    let mut seen = HashSet::new();
+    map.iter()
+        .map(|mapping| mapping.id)
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
+/// The commits that `ids` lead to, each once.
+fn commits(repo: &gix::Repository, ids: impl Iterator<Item = ObjectId>) -> Vec<ObjectId> {
+    let mut seen = HashSet::new();
+    ids.filter_map(|id| connected::commit(repo, id))
+        .filter(|id| seen.insert(*id))
+        .collect()
 }

@@ -136,6 +136,7 @@ use crate::fetch::{self, Plan, Receiver, Source, check_interrupt, connected, rec
 use crate::http_settings::Context;
 use crate::ref_update::{Resolved, Writer, without_replacements, write_new_packed_refs};
 use crate::remote_config::Tags;
+use crate::shallow::Boundary;
 use crate::{checkout, hooks};
 
 pub use error::Error;
@@ -409,7 +410,7 @@ impl Prepare {
                 &settings,
                 &updater.refs,
                 repo.object_hash(),
-                &|_| false,
+                Some(&|_| false),
             )?
         };
         let choice =
@@ -434,6 +435,7 @@ impl Prepare {
             destination.check()?;
             let mut receiver = Receiver {
                 repo: &stored,
+                boundary: Boundary::default(),
                 connection,
                 remote_refs: &listed.refs,
                 settings: &settings,

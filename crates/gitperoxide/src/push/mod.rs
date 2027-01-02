@@ -233,6 +233,9 @@
 //! for what is sent. A remote that lacks the history past the boundary refuses the push, or takes
 //! the boundary, as its `receive.shallowUpdate` says.
 //!
+//! The boundary is the one that gix knows. If it changed since the repository was opened, such as
+//! by a [`fetch`](crate::fetch) with a depth, open the repository again before you push.
+//!
 //! # Git LFS
 //!
 //! `git-lfs` installs a `pre-push` hook, and that hook is what sends the content of LFS files: a
@@ -324,6 +327,7 @@ use crate::hooks;
 use crate::http_settings::Context;
 use crate::ref_update::{Writer, is_ancestor, without_replacements};
 use crate::remote_config::{self, Remotes};
+use crate::shallow::Boundary;
 
 pub use error::{Error, Failure};
 
@@ -1374,7 +1378,9 @@ fn decide(
     ) else {
         return rejected(Rejection::NeedsForce);
     };
-    if !is_ancestor(repo, old_commit, new_commit).map_err(Error::Objects)? {
+    // What is sent goes by the boundary that gix knows too.
+    let boundary = Boundary::known_to_gix(repo).map_err(Error::Objects)?;
+    if !is_ancestor(repo, &boundary, old_commit, new_commit).map_err(Error::Objects)? {
         return rejected(Rejection::NonFastForward);
     }
     Ok(None)

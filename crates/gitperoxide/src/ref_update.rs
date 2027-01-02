@@ -8,6 +8,7 @@ use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 use gix::refs::{FullName, Target};
 
 use crate::reflog;
+use crate::shallow::{Boundary, Cut};
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -129,17 +130,19 @@ pub(crate) fn without_replacements(repo: &gix::Repository) -> gix::Repository {
 
 /// Whether an update from the commit `ancestor` to `descendant` is a fast-forward.
 ///
-/// In a shallow repository, the history past the shallow boundary does not count, as in git: the
+/// In a shallow repository, the history past the `boundary` does not count, as in git: the
 /// commits there may be missing, and those that are present are not part of the history.
 pub(crate) fn is_ancestor(
     repo: &gix::Repository,
+    boundary: &Boundary,
     ancestor: gix::ObjectId,
     descendant: gix::ObjectId,
 ) -> Result<bool, BoxError> {
-    if repo.is_shallow()? {
-        // gix's merge base walks past the boundary; its revision walk stops there. A shallow
-        // repository has little history, so walking all of it is acceptable.
-        for info in repo.rev_walk([descendant]).all()? {
+    if !boundary.is_empty() {
+        // gix's merge base walks past the boundary. A shallow repository has little history, so
+        // walking all of it is acceptable.
+        let walk = gix::traverse::commit::Simple::new([descendant], Cut { repo, boundary });
+        for info in walk {
             if info?.id == ancestor {
                 return Ok(true);
             }
