@@ -143,6 +143,7 @@ use gix::refs::FullName;
 
 pub use crate::checkout::Mode;
 pub use crate::connection::ConfigureClientFn;
+pub use crate::merge::Merge;
 pub use error::{Error, NoMergeReason};
 
 use crate::checkout;
@@ -157,29 +158,6 @@ use crate::shallow::Boundary;
 
 /// The reflog action of a pull with fast-forwards only, as git names it.
 const ACTION: &str = "pull --ff-only";
-
-/// What was merged.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Merge {
-    /// `HEAD` had the fetched commit already, as its own or among those it leads to.
-    UpToDate {
-        /// The commit of `HEAD`.
-        head: gix::ObjectId,
-    },
-    /// `HEAD` was moved forward.
-    FastForward {
-        /// The commit `HEAD` had.
-        old: gix::ObjectId,
-        /// The commit it has now.
-        new: gix::ObjectId,
-    },
-    /// The unborn branch was created.
-    Initial {
-        /// The commit of the branch.
-        new: gix::ObjectId,
-    },
-}
 
 /// The result of a pull.
 #[derive(Debug)]
