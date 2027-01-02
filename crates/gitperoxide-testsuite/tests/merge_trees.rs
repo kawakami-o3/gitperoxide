@@ -762,3 +762,60 @@ fn renamed_binary_files_whose_diff_driver_is_not_configured_are_refused() {
     };
     check_both(scene(), &configured, Conflict);
 }
+
+/// Of three files that one side removed, the first and the last are similar to the one it added.
+#[test]
+fn another_similar_source_is_found_wherever_it_is() {
+    let other: String = (0..40).map(|line| format!("other {line}\n")).collect();
+    let (first, last) = (numbers(40, &[]), numbers(40, &[(10, "last")]));
+    let scene = [
+        files(&[("a", &first), ("b", &other), ("c", &last)]),
+        files(&[("x", &numbers(40, &[(20, "ours")]))]),
+        files(&[
+            ("a", &numbers(40, &[(30, "theirs")])),
+            ("b", &other),
+            ("c", &last),
+        ]),
+    ];
+    check_both(scene, &nothing, Refused("similar to each other"));
+}
+
+/// The commit of a submodule is not read as a tree.
+#[test]
+fn files_in_place_of_a_submodule_are_merged() {
+    let submodule = || (Submodule, "s", "1".repeat(40));
+    let scene = [
+        with(files(&[("a", &numbers(40, &[]))]), vec![submodule()]),
+        with(
+            files(&[("b", &numbers(40, &[(3, "ours")]))]),
+            vec![submodule()],
+        ),
+        files(&[("a", &numbers(40, &[(30, "theirs")])), ("s/d/f", "f\n")]),
+    ];
+    check(scene, &nothing, Clean);
+}
+
+/// The file in the index counts where the worktree has none.
+#[test]
+fn attribute_files_of_the_index_are_checked() {
+    let long = format!("* -diff{}\n", " a".repeat(1100));
+    let scene = |path, edit: &[(usize, &str)]| {
+        files(&[(path, &numbers(40, edit)), (".gitattributes", &long)])
+    };
+    let dir = tempfile::tempdir().expect("create temporary directory");
+    let commits = [
+        ("base", &[][..], scene("f", &[])),
+        ("main", &[0], scene("g", &[(3, "ours")])),
+        ("side", &[0], scene("f", &[(30, "theirs")])),
+    ];
+    let repo = build(&dir.path().join("repo"), Format::Sha1, &commits);
+    std::fs::remove_file(repo.path.join(".gitattributes")).expect("remove the attributes");
+    let result = own_merge(&repo.path, "side", |prepare| prepare);
+    assert!(
+        matches!(
+            result,
+            Err(Error::Checkout(checkout::Error::Unsupported(_)))
+        ),
+        "{result:?}"
+    );
+}

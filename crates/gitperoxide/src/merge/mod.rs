@@ -59,7 +59,8 @@
 //! Files that one side renamed and the other changed are compared with each other, more often than
 //! git does, to find out whether it is certain which file became which. With hundreds of files that
 //! were renamed and changed, this takes seconds. Files that were only renamed take almost no time.
-//! The merge of the trees cannot be interrupted, but what comes before and after it can.
+//! An interruption is noticed between the steps, but not during any of these: looking for the merge
+//! bases, merging the trees, and comparing files.
 //!
 //! # Refusals
 //!
@@ -291,8 +292,8 @@ impl Prepare<'_> {
 
     /// Merge.
     ///
-    /// `should_interrupt` stops the merge until the checkout changes the first file, except while
-    /// the trees are merged.
+    /// `should_interrupt` stops the merge until the checkout changes the first file, but not [in the
+    /// middle of a long step](self#how-long-it-takes).
     pub fn execute(
         self,
         progress: &mut dyn gix::DynNestedProgress,
