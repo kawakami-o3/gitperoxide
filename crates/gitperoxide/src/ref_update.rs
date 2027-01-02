@@ -370,8 +370,8 @@ impl Lines {
 
 /// Writes refs and their reflogs as git does.
 ///
-/// The ref transactions of gix 0.92 leave out reflog lines that git writes, so a line is appended
-/// here while the ref is locked, before the new value is.
+/// The ref transactions of gix 0.92 leave out reflog lines that git writes (see [`reflog`]), so a
+/// line is appended here while the ref is locked, before the new value is.
 pub(crate) struct Writer<'repo> {
     repo: &'repo gix::Repository,
     store: gix::refs::file::Store,

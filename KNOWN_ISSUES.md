@@ -419,7 +419,44 @@ with the disk where `core.fsync` asks for it. By default, git does not do so eit
 - **Category:** Deferred
 - **Scenarios:** none
 
+## Objects
+
+### Packs that another process adds
+
+A `gix::Repository` of gix 0.92 looks for new packs at most once a second when an object is missing.
+git looks whenever one is. An object that another process just fetched or packed would not be found.
+
+- **Affects:** Every operation, while git or another process changes the same repository.
+- **Handling:** Operations work on a copy of the repository that looks for packs whenever an object
+  is missing.
+- **Category:** Worked around
+- **Scenarios:** `objects_packed_by_another_process_are_found`
+
+### Pack indices that cannot be read
+
+gix 0.92 fails if an object is not found and an index of a pack cannot be read. git reports the
+index and goes on as if the object was not there.
+
+- **Affects:** Fetches, and other operations that ask whether an object exists, in a repository with
+  a broken `.idx`.
+- **Handling:** gitperoxide takes an object that is not found for one that does not exist, whatever
+  the reason. The broken index is not reported.
+- **Category:** Worked around
+- **Scenarios:** `pack_indices_that_cannot_be_read_do_not_stop_a_fetch`
+
 ## Push
+
+### Remotes with an unknown object format
+
+gix-protocol 0.70 fails in the handshake if a remote has an object format that it does not know. git
+reads the ids of such a remote as SHA-1 ones, and fails on that URL alone.
+
+- **Affects:** Pushes to several URLs, one of which leads to such a remote. git goes on with the
+  next URL.
+- **Handling:** The push stops with `push::Error::Handshake`. `Failure::not_tried` has the URLs that
+  are left.
+- **Category:** Accepted
+- **Scenarios:** `named_pushes_stop_or_continue_after_failures_as_git_does`
 
 ### Broken `.gitmodules`
 
@@ -506,9 +543,9 @@ then leaves out what these commits lead to, which may be missing.
 
 ### Shallow remotes before protocol v2
 
-gitperoxide has gix-protocol 0.70 refuse a fetch that would bring a boundary which was not asked for.
-gix then refuses any boundary that the remote tells. Over protocol v0 and v1, a shallow remote tells
-all of its boundary every time, also what is part of the local one.
+gitperoxide has gix-protocol 0.70 refuse a fetch that would bring a boundary which was not asked
+for. gix then refuses any boundary that the remote tells. Over protocol v0 and v1, a shallow remote
+tells all of its boundary every time, also what is part of the local one.
 
 - **Affects:** Shallow repositories that were fetched from a shallow remote: no later fetch would
   work.
@@ -570,6 +607,17 @@ a symbolic link at the path being written (#2811).
 - **Scenarios:** `executable_bit_removed`, `executable_bit_added_hard_link`,
   `filemode_off_new_executable`, `untracked_link_at_new_file`,
   `executable_files_with_a_filter_are_not_supported`
+
+### Files below a junction
+
+On Windows, gix-status 0.39 looks at the files that a junction leads to if one is at a parent of a
+tracked file, and can find them unchanged. git takes a junction for a symbolic link, below which no
+tracked file is.
+
+- **Affects:** Checkout where a directory with tracked files was replaced by a junction.
+- **Handling:** Files below one count as removed, so nothing is written or removed through it.
+- **Category:** Worked around
+- **Scenarios:** `files_below_a_junction_are_not_touched`
 
 ### Entries marked assume-unchanged
 

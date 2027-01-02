@@ -170,9 +170,8 @@ pub(crate) fn target(
             url.scheme
         )));
     }
-    // gix reads `http.*` from `[http]` alone, and fails on values git passes over. The settings
-    // are read here, by URL, as git reads them: the two the reqwest backend applies, and the
-    // values of the others that git fails on.
+    // gix fails on values that git passes over. The settings are read here, as git reads them: the
+    // two the reqwest backend applies, and the values of the others that git fails on.
     let HttpOptions {
         mut options,
         http1_only,
