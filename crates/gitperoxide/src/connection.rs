@@ -16,7 +16,7 @@ use crate::{git_config, redact, remote_config, url_match};
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// A function that adjusts the `reqwest` client before it is built, for example to add a root
-/// certificate, set a proxy or a timeout.
+/// certificate or set a timeout.
 pub type ConfigureClientFn = http::reqwest::ConfigureClientFn;
 
 pub(crate) type SharedConfigureClientFn = Arc<Mutex<Box<ConfigureClientFn>>>;
@@ -101,8 +101,8 @@ pub(crate) struct Target {
     /// `http.version=HTTP/1.1`.
     http1_only: bool,
     tls: Option<tls::Client>,
-    /// `None` to leave proxies to the client.
-    proxies: Option<proxy::Settings>,
+    /// Which proxy to use, if any, for each URL.
+    proxies: proxy::Settings,
     /// Why redirects are not followed, if it is for settings of TLS or proxies that can be
     /// followed for the URL, or do not apply to it, but not for where it may lead.
     not_followed: Option<String>,
@@ -179,8 +179,8 @@ pub(crate) fn target(
         tls,
         proxies,
     } = http_options(config, written.as_bstr(), context)?;
-    // gix 0.91 sends the `Authorization` header to wherever an earlier POST was redirected, also to
-    // another host. A fetch sends several POSTs, so only its first request may be redirected.
+    // gix would use a user name or password in the location to which a POST was redirected for the
+    // next one. A fetch sends several POSTs, so only its first request may be redirected.
     if purpose == Purpose::Fetch && options.follow_redirects == http::options::FollowRedirects::All
     {
         options.follow_redirects = http::options::FollowRedirects::Initial;
@@ -193,16 +193,11 @@ pub(crate) fn target(
         }
     }
     let var = |name: &str| std::env::var_os(name);
-    let (proxies, mut not_followed) = match context.skip_proxy {
-        true => (None, None),
-        false => {
-            let (proxies, reason) = proxies
-                .choose(config, &url, context.remote, &var)
-                .map_err(Error::from)?;
-            (Some(proxies), reason)
-        }
+    let (proxies, mut not_followed) = match context.proxy {
+        Some(proxy) => (proxy::Settings::of(proxy)?, None),
+        None => proxies.choose(config, &url, context.remote, &var)?,
     };
-    let tls = match tls_client(config, tls, context, proxies.as_ref(), &url) {
+    let tls = match tls_client(config, tls, context, &proxies, &url) {
         Ok((tls, reason)) => {
             not_followed = not_followed.or(reason);
             tls
@@ -236,7 +231,7 @@ fn tls_client(
     config: &gix::config::File,
     mut tls: Collected,
     context: &Context<'_>,
-    proxies: Option<&proxy::Settings>,
+    proxies: &proxy::Settings,
     url: &gix::Url,
 ) -> Result<(Option<tls::Client>, Option<String>), Failure> {
     if context.skip_tls {
@@ -248,25 +243,19 @@ fn tls_client(
     if material.is_empty() {
         return Ok((None, None));
     }
-    let mut not_followed = None;
-    match proxies {
-        None => http_settings::check_proxies(&material, &var)?,
-        // The client would use the settings for the proxy too, where git has others.
-        Some(proxies) => {
-            let reason = || {
-                format!(
-                    "{} with a proxy over https, as the HTTP client would use the settings for \
-                     the proxy too",
-                    material.settings.join(", ")
-                )
-            };
-            match proxies.over_tls(url) {
-                Some(proxy::Use::Remote) => return Err(Failure::Unsupported(reason())),
-                Some(proxy::Use::Redirects) => not_followed = Some(reason()),
-                None => {}
-            }
-        }
-    }
+    // The client would use the settings for the proxy too, where git has others.
+    let reason = || {
+        format!(
+            "{} with a proxy over https, as the HTTP client would use the settings for the proxy \
+             too",
+            material.settings.join(", ")
+        )
+    };
+    let not_followed = match proxies.over_tls(url) {
+        Some(proxy::Use::Remote) => return Err(Failure::Unsupported(reason())),
+        Some(proxy::Use::Redirects) => Some(reason()),
+        None => None,
+    };
     Ok((Some(tls::Client::new(material)?), not_followed))
 }
 
@@ -456,7 +445,7 @@ pub(crate) fn connect(
     Target {
         written,
         url,
-        options,
+        mut options,
         http1_only,
         tls,
         mut proxies,
@@ -473,12 +462,13 @@ pub(crate) fn connect(
     let mut helpers: Option<gix::credentials::helper::Cascade> = None;
     let mut config_error: Option<String> = None;
     // git asks for the password of a proxy before it connects.
-    let mut proxy_login = match proxies.as_mut().and_then(proxy::Settings::without_password) {
+    let mut proxy_login = match proxies.without_password() {
         Some(server) => Some(ProxyLogin::get(config, server, credentials)?),
         None => None,
     };
-    let only_basic = (proxies.as_ref()).is_some_and(proxy::Settings::only_basic);
-    let has_proxy = (proxies.as_ref()).is_some_and(proxy::Settings::has_proxy);
+    let only_basic = proxies.only_basic();
+    let has_proxy = proxies.has_proxy();
+    proxies.set(&mut options);
     let mut transport = gix::protocol::transport::client::blocking_io::connect::connect(
         url.clone(),
         gix::protocol::transport::client::blocking_io::connect::Options {
@@ -487,6 +477,7 @@ pub(crate) fn connect(
         },
     )
     .map_err(|err| Error::Connect(redact::error(err)))?;
+    let has_tls = tls.is_some();
     let defaults = move |builder: reqwest::blocking::ClientBuilder| {
         let builder = match purpose {
             // Sending a pack may take arbitrarily long.
@@ -497,16 +488,22 @@ pub(crate) fn connect(
             true => builder.http1_only(),
             false => builder,
         };
-        let builder = match &tls {
+        match &tls {
             Some(tls) => tls.apply(builder),
-            None => builder,
-        };
-        match &proxies {
-            Some(proxies) => proxies.apply(builder),
             None => builder,
         }
     };
-    configure_transport(&mut *transport, options, defaults, configure_client)?;
+    // gix marks the requests after a redirect to another server with empty headers if anything
+    // configures the client, which git does not do.
+    let is_plain =
+        purpose == Purpose::Fetch && !http1_only && !has_tls && configure_client.is_none();
+    if is_plain {
+        transport
+            .configure(&options)
+            .map_err(|err| Error::Configure(redact::error(err)))?;
+    } else {
+        configure_transport(&mut *transport, options, defaults, configure_client)?;
+    }
 
     let mut auth_failed = false;
     let mut redirected_userinfo = false;
@@ -562,8 +559,7 @@ pub(crate) fn connect(
         } else if auth_failed || err.is_unauthenticated() {
             Error::Authentication(redact::error(err))
         } else if has_proxy && let Some(refusal) = refusal_by_proxy(&err) {
-            // Keep the password otherwise, which may be right: the proxy may want another method,
-            // or reqwest did not send it again after a redirect to another host over http.
+            // Keep the password otherwise, which may be right: the proxy may want another method.
             if only_basic
                 && refusal == Refusal::Tunnel
                 && let Some(login) = proxy_login.take()
@@ -1128,7 +1124,7 @@ mod tests {
     const CONTEXT: Context<'_> = Context {
         base: None,
         skip_tls: false,
-        skip_proxy: false,
+        proxy: None,
         remote: None,
     };
 

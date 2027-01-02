@@ -816,21 +816,33 @@ fn only_commits_can_be_at_the_boundary() {
         // No tags, which the packs here do not have.
         let remote = "fetch = +refs/heads/*:refs/remotes/origin/*\ntagOpt = --no-tags\n";
         let own = f.client_with("own", remote);
-        for wrong in [&other, &blob] {
+        // Of an id that is too long, git reads as much as it needs.
+        let wrong = match format {
+            Format::Sha1 => vec![&blob],
+            Format::Sha256 => vec![&other, &blob],
+        };
+        for wrong in wrong {
             let lines = [&main, &topic, wrong].map(|id| format!("shallow {id}"));
             f.server
                 .on_fetch(OnFetch::Body(response(&f.srv, &lines, &ids)));
             let err = assert_fails(&own, Some(commits(1)), wrong);
-            assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+            assert!(
+                matches!(err, Error::Protocol(_) | Error::Transport(_)),
+                "{err:?}"
+            );
             assert_clean(&own, wrong);
         }
         // One that is not there does no harm.
-        let unknown = other.chars().cycle().take(main.len()).collect();
-        let lines = [&main, &topic, &unknown].map(|id| format!("shallow {id}"));
-        f.server
-            .on_fetch(OnFetch::Body(response(&f.srv, &lines, &ids)));
-        run(&own, Some(commits(1))).expect("fetched");
-        git::fsck(&own.path);
+        let unknown: String = other.chars().cycle().take(main.len()).collect();
+        let long = format!("{unknown}1");
+        for id in [&unknown, &long] {
+            let lines = [&main, &topic, id].map(|id| format!("shallow {id}"));
+            f.server
+                .on_fetch(OnFetch::Body(response(&f.srv, &lines, &ids)));
+            run(&own, Some(commits(1))).expect("fetched");
+            assert!(boundary(&own).expect("shallow").contains(&unknown));
+            git::fsck(&own.path);
+        }
     }
 }
 
@@ -920,7 +932,6 @@ fn interrupts_keep_the_boundary() {
     })));
     let repo = open(&own.path);
     let err = gitperoxide::fetch::prepare(&repo, "origin".into())
-        .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
         .depth(commits(3))
         .execute(&mut gix::progress::Discard, &interrupt)
         .expect_err("it was interrupted");
@@ -950,8 +961,7 @@ fn an_open_repository_sees_the_boundary_change() {
         let tip = f.srv.commit("refs/heads/main", &format!("m{step}"));
         let tag = format!("v{step}");
         f.srv.git(&["tag", &tag, "main"]);
-        let prepare = gitperoxide::fetch::prepare(&repo, "origin".into())
-            .with_http_client(Box::new(|builder| Ok(builder.no_proxy())));
+        let prepare = gitperoxide::fetch::prepare(&repo, "origin".into());
         let outcome = with_depth(prepare, depth)
             .execute(&mut gix::progress::Discard, &AtomicBool::new(false))
             .expect("fetched");

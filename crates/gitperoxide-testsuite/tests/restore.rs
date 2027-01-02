@@ -1197,6 +1197,27 @@ fn the_global_attribute_file_is_not_changed() {
     assert_eq!(read(&repo, "attributes"), "* -text\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_file_that_info_attributes_leads_to_is_not_changed() {
+    let setup = |repo: &Repo| {
+        write(repo, "attributes", "* -text\n");
+        base(repo);
+        std::fs::create_dir_all(repo.path.join(".git/info")).expect("create a directory");
+        std::os::unix::fs::symlink("../../attributes", repo.path.join(".git/info/attributes"))
+            .expect("create a symbolic link");
+        write(repo, "attributes", "* text\n");
+        write(repo, "f", "changed\n");
+    };
+    refused(
+        setup,
+        &[WORKTREE, BOTH],
+        &["."],
+        unsupported("info/attributes"),
+    );
+    same(setup, &[WORKTREE, BOTH], &["f"]);
+}
+
 // Filter drivers.
 
 fn filter_program() -> String {
@@ -1614,7 +1635,7 @@ fn names_that_lead_out_of_the_worktree_are_refused() {
         );
         index.sort_entries();
         index
-            .write(Default::default(), Default::default())
+            .write(Default::default(), Default::default(), None)
             .expect("write the index");
         for way in [WORKTREE, BOTH, from("v1"), both_from("v1")] {
             let result = own(&repo, way, &["."], |restore| restore);

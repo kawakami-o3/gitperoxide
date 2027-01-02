@@ -191,6 +191,8 @@ pub use crate::connection::ConfigureClientFn;
 use crate::connection::{self, Connection, Credentials, Purpose, Target, check_object_format};
 use crate::hooks;
 use crate::http_settings::Context;
+pub use crate::http_settings::proxy::Proxy;
+use crate::lookup;
 use crate::ref_update::{Refs, Writer, without_replacements};
 use crate::remote_config::{self, Remote, Remotes};
 use crate::shallow::{Boundary, Locked};
@@ -383,7 +385,7 @@ pub struct Prepare<'repo> {
     prune: Option<bool>,
     skip_hooks: bool,
     skip_tls_settings: bool,
-    skip_proxy_settings: bool,
+    proxy: Option<Proxy>,
     /// What the reflog lines of updated refs start with.
     action: &'static str,
 }
@@ -400,7 +402,7 @@ impl<'repo> Prepare<'repo> {
             prune: None,
             skip_hooks: false,
             skip_tls_settings: false,
-            skip_proxy_settings: false,
+            proxy: None,
             action: "fetch",
         }
     }
@@ -483,14 +485,10 @@ impl Prepare<'_> {
     /// certificates of the system are trusted, as `http.sslCAInfo` is not read where verification
     /// is off.
     ///
-    /// The settings also apply to a proxy over https that is added here: with
-    /// `http.sslVerify=false`, **the proxy is not verified either**, and is sent its credentials.
-    /// Use [`Prepare::skip_tls_settings()`] with such a proxy.
-    ///
     /// # Proxies
     ///
-    /// The client already has the proxy of [git's settings](crate::push#proxies). To set one here,
-    /// use [`Prepare::skip_proxy_settings()`]: without it, that of the settings comes first.
+    /// **A proxy that is set here is not used**, nor is one of the system, since gix sets the proxy
+    /// after `configure` runs. Use [`Prepare::proxy()`].
     ///
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
     /// runs. `http.followRedirects=false` (or `http.<url>.followRedirects=false` for a URL that
@@ -515,18 +513,14 @@ impl Prepare<'_> {
         self
     }
 
-    /// Neither follow nor refuse git's settings of proxies, except for values on which git fails
-    /// as it reads them. Off by default.
+    /// Use `proxy` instead of the one of [git's settings](crate::push#proxies), which are neither
+    /// followed nor refused then, except for values on which git fails as it reads them. Neither is
+    /// `no_proxy`: all connections are made through `proxy`.
     ///
-    /// The HTTP client then chooses the proxy by itself: what [`Prepare::with_http_client()`]
-    /// sets, or what reqwest finds in variables like `https_proxy` and, with its feature
-    /// `system-proxy`, in the settings of the system.
-    ///
-    /// Settings of TLS that are followed are then refused if any of these variables names a proxy
-    /// over https, also if `no_proxy` has the host of the remote, as the client would use them for
-    /// the proxy too.
-    pub fn skip_proxy_settings(mut self, skip: bool) -> Self {
-        self.skip_proxy_settings = skip;
+    /// The URL is read as `http.proxy` is, and what is refused there is refused here. For a user
+    /// name without a password, credential helpers are asked in the same way.
+    pub fn proxy(mut self, proxy: Proxy) -> Self {
+        self.proxy = Some(proxy);
         self
     }
 
@@ -563,9 +557,10 @@ impl Prepare<'_> {
             prune,
             skip_hooks,
             skip_tls_settings,
-            skip_proxy_settings,
+            proxy,
             action,
         } = self;
+        let repo = &lookup::current(repo);
         let Plan {
             remote,
             url,
@@ -575,7 +570,7 @@ impl Prepare<'_> {
         let context = Context {
             base: repo.workdir(),
             skip_tls: skip_tls_settings,
-            skip_proxy: skip_proxy_settings,
+            proxy: proxy.as_ref(),
             remote: Some(&remote),
         };
         let target = target(repo, url, &context)?;
@@ -602,7 +597,7 @@ impl Prepare<'_> {
         // Replacements (`refs/replace/`) count for the fast-forward check, but what is received and
         // checked is what is stored.
         let stored = without_replacements(repo);
-        let has_object = |id: &gix::oid| stored.has_object(id);
+        let has_object = |id: &gix::oid| lookup::has(&stored, id);
         let map = map::build(
             &remote_refs,
             &settings,
@@ -888,7 +883,7 @@ impl Receiver<'_> {
     ) -> Result<Keep, Error> {
         let ids = ids(map);
         let (present, mut missing): (Vec<_>, Vec<_>) =
-            ids.iter().partition(|id| self.repo.has_object(**id));
+            ids.iter().partition(|id| lookup::has(self.repo, id));
         let mut common = Vec::new();
         let mut tips = Vec::new();
         match connected::check(
@@ -1051,10 +1046,9 @@ fn check_boundary(
     for id in added {
         // One that is not there does no harm.
         let is_commit = id.kind() == repo.object_hash()
-            && repo
-                .try_find_header(id)
+            && lookup::try_find_kind(repo, id)
                 .map_err(|err| Error::Objects(err.into()))?
-                .is_none_or(|header| header.kind().is_commit());
+                .is_none_or(|kind| kind.is_commit());
         if !is_commit {
             return Err(Error::Protocol(format!(
                 "the history cannot end at {id}, which is not a commit"

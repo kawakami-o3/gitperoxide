@@ -14,9 +14,8 @@ This register lists the known gix issues that affect gitperoxide.
 
 ### URL rewrites
 
-gix 0.91 rewrites URLs with `url.<base>.insteadOf` and `pushInsteadOf` in another way than git:
-between matches of the same length it does not take the one git takes (the first one, with the bases
-in the order in which they first appear), a key without a value, on which git fails, is ignored, and
+gix 0.92 rewrites URLs with `url.<base>.insteadOf` and `pushInsteadOf` in another way than git:
+a key without a value, on which git fails, counts as an empty one, which every URL starts with, and
 the result is normalized.
 
 - **Affects:** Finding the URLs to push to, fetch from and clone, and the remote whose
@@ -27,35 +26,10 @@ the result is normalized.
 - **Scenarios:** `url_pushes_update_the_tracking_refs_of_the_only_matching_remote`,
   `named_pushes_go_to_every_push_url`, `settings_that_git_fails_on_are_refused`
 
-### URLs in included files
+### `includeIf "worktree:"`
 
-gix 0.91 uses a URL that a file included with `hasconfig:remote.*.url` has for a remote. git fails
-if such a file has one.
-
-- **Affects:** Clones where the configuration of the user has such a file: the included URL could
-  come before the one the caller gave.
-- **Handling:** A clone fails with `Error::Unsupported` before connecting if the remote has another
-  URL.
-- **Category:** Worked around
-- **Scenarios:** `urls_of_included_files_are_refused`
-
-### Several paths in one include section
-
-gix 0.91 places each file of an `[include]` or `[includeIf]` section right after that section, so
-where one section has several `path` values, the files are read in reverse order. git reads them in
-the order they are written.
-
-- **Affects:** Settings whose order counts and that come from several files included by one section:
-  the order of `http.extraHeader` headers and of credential helpers, and which value of a setting
-  read once applies.
-- **Handling:** Not detected. Include each file from a section of its own to keep git's order.
-- **Category:** Deferred
-- **Scenarios:** `several_paths_of_one_include_section_are_read_in_reverse`
-
-### `includeIf "worktree:"` and `includeIf "hostname:"`
-
-gix-config 0.63 does not know the conditions `includeIf "worktree:<path>"` and
-`includeIf "hostname:<pattern>"`, which git has since 2.56 and 2.98, and leaves such files out.
+gix-config 0.64 does not know the condition `includeIf "worktree:<path>"`, which git has since 2.56,
+and leaves such files out.
 
 - **Affects:** Pushes, fetches, clones and checkouts with settings in such a file.
 - **Handling:** Where hooks are looked for, gitperoxide fails with `Error::Unsupported` if the
@@ -65,8 +39,8 @@ gix-config 0.63 does not know the conditions `includeIf "worktree:<path>"` and
 
 ### `core.hooksPath`
 
-gix 0.91 looks for a relative `core.hooksPath` with `:(optional)` in the current directory of the
-process, and takes `%(prefix)/` for the directory of the running executable.
+gix 0.92 takes `%(prefix)/` in `core.hooksPath` for the directory of the running executable. git
+takes it for the prefix it is installed with.
 
 - **Affects:** Pushes, fetches, clones, pulls, checkouts and index updates, which are refused if
   git would run a hook.
@@ -79,7 +53,7 @@ process, and takes `%(prefix)/` for the directory of the running executable.
 
 ### Errors from storing or erasing credentials
 
-gix 0.91 fails the whole operation when the credentials callback returns an error for storing or
+gix 0.92 fails the whole operation when the credentials callback returns an error for storing or
 erasing credentials. git ignores credential helpers that fail there.
 
 - **Affects:** Pushes to, and fetches and clones from, servers that require credentials, with a
@@ -91,9 +65,8 @@ erasing credentials. git ignores credential helpers that fail there.
 
 ### Credentials in the URL
 
-reqwest sends a user name or password found in the URL as Basic credentials by itself, on some
-requests only and also over plain http, regardless of the credentials callback. gix-transport only
-takes credentials from a URL that has both.
+gix-transport 0.64 sends a user name or password found in the URL as Basic credentials by itself,
+also over plain http, regardless of the credentials callback.
 
 - **Affects:** URLs like `https://user@host/repo.git`.
 - **Handling:** gitperoxide refuses such URLs with `Error::Unsupported` before connecting. git uses
@@ -103,7 +76,7 @@ takes credentials from a URL that has both.
 
 ### Credentials asked for by a POST
 
-gix 0.91 asks for credentials only when the initial `info/refs` request is answered with 401. git
+gix 0.92 asks for credentials only when the initial `info/refs` request is answered with 401. git
 also asks when a POST is answered with 401 and sends it again.
 
 - **Affects:** Servers that allow reading the refs anonymously and require credentials for the POST.
@@ -128,7 +101,7 @@ them.
 
 ### Secrets in error messages
 
-The errors of gix-transport 0.63 and reqwest show whole URLs, also those that a redirect led to.
+The errors of gix-transport 0.64 and gix-reqwest show whole URLs, also those that a redirect led to.
 
 - **Affects:** Errors of pushes and fetches whose URL has a token as its query, or that were
   redirected to such a URL.
@@ -141,7 +114,7 @@ The errors of gix-transport 0.63 and reqwest show whole URLs, also those that a 
 
 ### Credentials for the location of a redirect
 
-After a redirect, when the new location answers 401, gix 0.91 asks for credentials for the new
+After a redirect, when the new location answers 401, gix 0.92 asks for credentials for the new
 location and sends them there, also on another host or port. git does the same.
 
 - **Affects:** Remotes that redirect to another host or port that requires credentials. A callback
@@ -158,8 +131,8 @@ location and sends them there, also on another host or port. git does the same.
 
 ### Credentials in the location of a redirect
 
-gix 0.91 keeps a user name or password from a redirect's location in the URL it sends later requests
-to, and reqwest sends them as Basic credentials on the POST. A helper or callback would also be
+gix 0.92 keeps a user name or password from a redirect's location in the URL it sends later requests
+to, and sends them as Basic credentials on the POST. A helper or callback would also be
 asked with them. git does not send them.
 
 - **Affects:** Remotes whose redirect location contains credentials.
@@ -171,7 +144,7 @@ asked with them. git does not send them.
 
 ### Redirects from https to http
 
-gix 0.91 does not follow a redirect from https to plain http. git does.
+gix 0.92 does not follow a redirect from https to plain http. git does.
 
 - **Affects:** Remotes that redirect to `http://`.
 - **Handling:** The push, fetch or clone fails with `Error::Handshake`. This is a deliberate safety
@@ -181,7 +154,7 @@ gix 0.91 does not follow a redirect from https to plain http. git does.
 
 ### Redirects with extra headers
 
-gix 0.91 does not follow redirects when `http.extraHeader` is set, since the extra headers could
+gix 0.92 does not follow redirects when `http.extraHeader` is set, since the extra headers could
 carry credentials to another host. git follows them.
 
 - **Affects:** Remotes that redirect, with `http.extraHeader` configured in `[http]` or in an
@@ -193,7 +166,7 @@ carry credentials to another host. git follows them.
 
 ### Redirects after authentication
 
-With `http.followRedirects` at its default (`initial`), gix 0.91 follows redirects of the first
+With `http.followRedirects` at its default (`initial`), gix 0.92 follows redirects of the first
 request only, so the request repeated with credentials after a 401 is not redirected. git follows
 that redirect but then sends the POST to the old URL, so it fails too.
 
@@ -205,7 +178,7 @@ that redirect but then sends the POST to the old URL, so it fails too.
 
 ### Redirected POSTs of a push
 
-With `http.followRedirects=true`, gix 0.91 cannot resend the body of a redirected receive-pack POST.
+With `http.followRedirects=true`, gix 0.92 cannot resend the body of a redirected receive-pack POST.
 git resends it.
 
 - **Affects:** Pushes to remotes that redirect the POST.
@@ -215,8 +188,10 @@ git resends it.
 
 ### Redirected POSTs of a fetch
 
-With `http.followRedirects=true`, after one POST was redirected to another host, gix 0.91 sends the
-next one there with the `Authorization` header. A fetch has several POSTs.
+With `http.followRedirects=true`, gix 0.92 sends the POSTs that follow a redirected one to the new
+location. A user name or password in that location is sent along as Basic credentials, which git
+does not do. A POST that is redirected with 301 or 302 becomes a GET, where git sends the POST
+again.
 
 - **Affects:** Fetches from remotes that redirect POSTs, or that redirect only after authentication.
 - **Handling:** gitperoxide takes `http.followRedirects=true` as `initial` for fetches, so that only
@@ -226,9 +201,24 @@ next one there with the `Authorization` header. A fetch has several POSTs.
 - **Scenarios:** `redirected_posts_reach_no_other_host`,
   `redirects_after_authentication_are_not_followed`
 
+### Empty headers after a redirect
+
+Where the HTTP client is configured by a function, gix 0.92 sends the headers `Authorization`,
+`Cookie`, `Cookie2`, `Proxy-Authorization` and `WWW-Authenticate` without a value once a request was
+redirected to another host, port or scheme, unless they have one. That keeps the values that the
+function may have set as defaults from the new location. git sends no such headers.
+
+- **Affects:** Pushes after such a redirect, and fetches and clones with
+  `Prepare::with_http_client()`, with settings of TLS, or with `http.version=HTTP/1.1`. A server
+  that refuses an empty `Authorization` header cannot be used through the redirect; use the URL to
+  which it leads.
+- **Handling:** Other fetches and clones configure no function.
+- **Category:** Deferred
+- **Scenarios:** `redirects_to_another_server_get_no_other_headers`
+
 ### Number of redirects
 
-gix 0.91 follows up to 49 redirects; git follows up to 20.
+gix 0.92 follows up to 49 redirects; git follows up to 20.
 
 - **Affects:** Chains of 21 to 49 redirects.
 - **Handling:** gitperoxide follows them, with the same rules for credentials.
@@ -239,7 +229,7 @@ gix 0.91 follows up to 49 redirects; git follows up to 20.
 
 ### TLS settings
 
-The reqwest backend of gix 0.91 does not read git's `http.sslCAInfo`, `http.sslVerify`,
+The reqwest backend of gix 0.92 does not read git's `http.sslCAInfo`, `http.sslVerify`,
 `http.sslCert` and related settings.
 
 - **Affects:** Pushes, fetches and clones over https that rely on those settings.
@@ -268,11 +258,12 @@ The reqwest backend of gix 0.91 does not read git's `http.sslCAInfo`, `http.sslV
 
 ### Proxies
 
-The reqwest backend of gix 0.91 ignores `http.proxy` (#3015).
+gix 0.92 follows `http.proxy` and the variables for proxies with a client that differs from curl in
+some points.
 
 - **Affects:** Pushes, fetches and clones that need a proxy configured in git.
 - **Handling:** gitperoxide chooses the proxy as git does, from `remote.<name>.proxy`, `http.proxy`
-  and the variables, and configures reqwest with it. The documentation of the `push` module has
+  and the variables, and hands it to gix. The documentation of the `push` module has
   the rules and what is refused. These differences from git remain:
   - A user name and password are sent with the method basic from the first request on. git sends
     them once the proxy asks, with the strongest method it offers. So a proxy that does not ask, or
@@ -282,9 +273,6 @@ The reqwest backend of gix 0.91 ignores `http.proxy` (#3015).
     with a user name.
   - Unless `http.proxyAuthMethod` is `basic`, a password from a credential helper that a proxy
     refuses is not erased, as the proxy may want another method.
-  - After a redirect from http to another host over http, reqwest does not send the user name and
-    password to the proxy again, which then refuses the request. Use the URL to which the remote
-    redirects.
   - git has the credential helpers store or erase a password that is in the URL of a proxy, too.
     gitperoxide does so only with what they gave.
   - A SOCKS 5 proxy that takes only connections without a login refuses one with a user name. git
@@ -315,7 +303,7 @@ timeout (#135, #2835).
 
 ### Directory conflicts with packed refs
 
-A gix 0.91 ref transaction does not check a new ref name against packed refs for a directory
+A gix 0.92 ref transaction does not check a new ref name against packed refs for a directory
 conflict (`a` and `a/b`). Conflicts with loose refs and reflogs are detected.
 
 - **Affects:** Creating remote-tracking refs after a push. When the conflicting ref is packed
@@ -328,7 +316,7 @@ conflict (`a` and `a/b`). Conflicts with loose refs and reflogs are detected.
 
 ### Refs that differ only in case
 
-gix 0.91 locks every ref with a file of its own, also in a transaction that only writes packed refs.
+gix 0.92 locks every ref with a file of its own, also in a transaction that only writes packed refs.
 
 - **Affects:** Clones of repositories with refs whose names differ only in case, where the file
   system ignores case: the files are the same, and the transaction fails. It also takes time for
@@ -340,7 +328,7 @@ gix 0.91 locks every ref with a file of its own, also in a transaction that only
 
 ### Reftables
 
-gix 0.91 opens repositories whose refs are stored as reftables, but reads no refs from them and
+gix 0.92 opens repositories whose refs are stored as reftables, but reads no refs from them and
 writes loose files, which git does not read.
 
 - **Affects:** Repositories made with `git init --ref-format=reftable`.
@@ -349,59 +337,19 @@ writes loose files, which git does not read.
 - **Category:** Deferred
 - **Scenarios:** `reftable_repositories_are_refused`
 
-### Previous value of reflog-only edits
+### Long chains of symbolic refs
 
-A gix 0.91 ref transaction offers no way to set the previous value of a reflog-only edit
-(`RefLog::Only` without `deref`); it is recorded as zero. A `deref` edit records it correctly but
-follows at most four symbolic refs.
+A gix 0.92 ref transaction follows at most four symbolic refs to the ref whose reflog gets a line.
 
-- **Affects:** Reflog lines of symbolic remote-tracking refs (such as `origin/HEAD`) when the pushed
-  ref is up to date, when the chain of symbolic refs is longer than four, or when the pushed ref is
-  deleted.
-- **Handling:** A push writes the reflog lines of remote-tracking refs itself, as fetch does, with
-  the previous values git records.
+- **Affects:** Reflog lines of symbolic remote-tracking refs (such as `origin/HEAD`) when the chain
+  of symbolic refs is longer than four.
+- **Handling:** A push writes the reflog lines of remote-tracking refs itself, as fetch does.
 - **Category:** Worked around
-- **Scenarios:** `up_to_date_through_a_symbolic_tracking_ref_writes_reflog_lines`,
-  `chains_of_symbolic_tracking_refs`, `deletions_through_symbolic_tracking_refs`
-
-### Reflog of `HEAD` when switching to a branch
-
-A gix 0.91 ref transaction that sets a ref with a symbolic value (`HEAD` to a branch) writes no
-reflog line.
-
-- **Affects:** The reflog of `HEAD` in `checkout::switch`.
-- **Handling:** gitperoxide writes the reflog line itself, as git does, and updates `HEAD` with the
-  transaction's reflog disabled.
-- **Category:** Worked around
-- **Scenarios:** `branch_to_another_branch`
-
-### Reflog of `HEAD` when detaching
-
-A gix 0.91 ref transaction without `deref` that sets a ref whose value is symbolic to an id (a
-branch to a detached `HEAD`) records the old value of the reflog line as zero; git records the id it
-led to.
-
-- **Affects:** The reflog of `HEAD` in `checkout::detach`.
-- **Handling:** gitperoxide writes the reflog line itself, as git does, and updates `HEAD` with the
-  transaction's reflog disabled.
-- **Category:** Worked around
-- **Scenarios:** `branch_to_a_detached_head`
-
-### Reflog lines without a change
-
-A gix 0.91 ref transaction leaves out the reflog line where the old and the new value are the same;
-git writes it for an update of a symbolic ref.
-
-- **Affects:** A `checkout::switch` to the branch `HEAD` refers to, or to another branch at the same
-  commit.
-- **Handling:** gitperoxide writes the reflog line itself, as git does, and updates `HEAD` with the
-  transaction's reflog disabled.
-- **Category:** Worked around
-- **Scenarios:** `branch_to_the_same_branch_keeps_or_discards_changes`
+- **Scenarios:** `chains_of_symbolic_tracking_refs`
 
 ### Locks of refs that get reflog lines
 
-A gix 0.91 ref transaction locks only the ref it changes, and releases the lock of a ref whose value
+A gix 0.92 ref transaction locks only the ref it changes, and releases the lock of a ref whose value
 does not change before it returns. git also locks each symbolic ref and `HEAD` that gets a reflog
 line for the update, and keeps the lock of an unchanged ref while it writes the lines.
 
@@ -410,13 +358,14 @@ line for the update, and keeps the lock of an unchanged ref while it writes the 
 - **Handling:** Where the value of a remote-tracking ref does not change, or it is deleted, `push`
   holds the locks itself, in git's order (the symbolic refs, the ref, `HEAD`), and reads the refs
   again under them. One lock stays out of that order: for a deletion, the gix transaction takes the
-  lock of `packed-refs` with the ref's, before `HEAD`'s, where git takes it after all others. Only
-  where both git and gitperoxide wait for locks without limit (a negative
-  `core.filesRefLockTimeout`) can that make them wait for each other. Where a ref is changed, the symbolic refs and `HEAD` that get its line are not
-  locked: a line can be appended while another program holds their lock, which git would wait for
-  or fail on. Taking those locks before the transaction is not the answer for `fetch`: when the
-  lock of `HEAD` is held, git's `fetch` still moves the ref, leaves out only that line, and exits
-  with an error, whereas taking the lock first would fail before moving the ref.
+  lock of `packed-refs`, also if there is no such file, before the ref's and `HEAD`'s, where git
+  takes it after all others. Only where both git and gitperoxide wait for locks without limit (a
+  negative `core.filesRefLockTimeout`) can that make them wait for each other. Where a ref is
+  changed, the symbolic refs and `HEAD` that get its line are not locked: a line can be appended
+  while another program holds their lock, which git would wait for or fail on. Taking those locks
+  before the transaction is not the answer for `fetch`: when the lock of `HEAD` is held, git's
+  `fetch` still moves the ref, leaves out only that line, and exits with an error, whereas taking
+  the lock first would fail before moving the ref.
 - **Category:** Worked around (`push`, unchanged values and deletions), Deferred (changed values)
 - **Scenarios:** `unchanged_tracking_refs_are_locked_for_their_reflog_lines`,
   `deleted_tracking_refs_are_locked_for_their_reflog_lines`,
@@ -424,7 +373,7 @@ line for the update, and keeps the lock of an unchanged ref while it writes the 
 
 ### Existing reflogs with `core.logAllRefUpdates=false`
 
-A gix 0.91 ref transaction does not append to a reflog that exists when `core.logAllRefUpdates` is
+A gix 0.92 ref transaction does not append to a reflog that exists when `core.logAllRefUpdates` is
 false; git does.
 
 - **Affects:** `checkout::switch` and `checkout::detach` in such repositories, and the reflogs of
@@ -435,35 +384,22 @@ false; git does.
 - **Scenarios:** `reflog_settings`,
   `existing_tracking_reflogs_are_appended_to_without_log_all_ref_updates`
 
-### Merge bases in shallow repositories
-
-gix 0.91 finds merge bases through the history past the shallow boundary of a shallow repository,
-where git stops at the boundary. That history may be incomplete, and git does not count it.
-
-- **Affects:** Whether an update is a fast-forward, in push, fetch and pull from a shallow
-  repository whose commits past the boundary are present.
-- **Handling:** In a shallow repository, gitperoxide tells whether a commit is an ancestor of
-  another with a walk of its own, which stops at the boundary.
-- **Category:** Worked around
-- **Scenarios:** `shallow_repositories_send_their_boundary`
-
 ### Changes of the shallow boundary
 
-A `gix::Repository` of gix 0.91 reads the boundary of a shallow repository again only if the time of
-its file is later than before. A change is missed if the file system keeps times only coarsely, or
-if the clock was set back.
+A `gix::Repository` of gix 0.92 reads the boundary of a shallow repository again only if the
+metadata of its file changed. A change is missed if it keeps the size, and the file system keeps
+times only coarsely and uses the number of the file again.
 
-- **Affects:** Fetch, pull and push with a repository that was opened before the boundary changed.
-  What is missed can make an update look like one that is not a fast-forward, or the other way
-  around.
+- **Affects:** Push with a repository that was opened before the boundary changed. What is missed
+  can make an update look like one that is not a fast-forward, or the other way around.
 - **Handling:** Fetch and pull read the file themselves. Push uses the boundary that gix knows, as
-  what it sends goes by that too. Open the repository again before a push to be sure.
-- **Category:** Worked around for fetch and pull, deferred for push
+  what it sends goes by that too.
+- **Category:** Worked around for fetch and pull, accepted for push
 - **Scenarios:** `the_boundary_is_read_again_whatever_its_time`
 
 ### `core.logAllRefUpdates` in new repositories
 
-When gix 0.91 creates a repository, it always writes `core.logAllRefUpdates=true` to its
+When gix 0.92 creates a repository, it always writes `core.logAllRefUpdates=true` to its
 configuration. git does so only if it is not set elsewhere.
 
 - **Affects:** Clones where the user sets `core.logAllRefUpdates`.
@@ -471,11 +407,23 @@ configuration. git does so only if it is not set elsewhere.
 - **Category:** Worked around
 - **Scenarios:** `settings_are_followed`
 
+### `core.fsync` for refs and the index
+
+gix 0.92 follows `core.fsync` for the files that it writes: packs, loose objects and refs.
+gitperoxide writes the index, and the packed refs of a clone, itself, and does not synchronize them
+with the disk where `core.fsync` asks for it. By default, git does not do so either.
+
+- **Affects:** Checkouts, index updates and clones with a `core.fsync` that has `index`,
+  `reference`, or a group with one of them, such as `all`.
+- **Handling:** None. After a power failure, these files may be empty or old.
+- **Category:** Deferred
+- **Scenarios:** none
+
 ## Push
 
 ### Broken `.gitmodules`
 
-gix 0.91 reads a configuration file whole or not at all, and does not tell where an error is. git
+gix 0.92 reads a configuration file whole or not at all, and does not tell where an error is. git
 reads a `.gitmodules` up to the error, and for one of a commit, or from the index or `HEAD`, goes
 on with what it read.
 
@@ -486,7 +434,7 @@ on with what it read.
 
 ### Grafts and promisor remotes
 
-gix 0.91 does not apply grafts (`info/grafts`, `GIT_GRAFT_FILE`) to history, and does not fetch
+gix 0.92 does not apply grafts (`info/grafts`, `GIT_GRAFT_FILE`) to history, and does not fetch
 objects that a partial clone lacks.
 
 - **Affects:** The check of `push.recurseSubmodules`, which walks the history of the superproject
@@ -501,7 +449,7 @@ objects that a partial clone lacks.
 
 ### New tags on known commits
 
-The fetch of gix 0.91 (`Prepare::receive()`) does not fetch new tags that point to commits that are
+The fetch of gix 0.92 (`Prepare::receive()`) does not fetch new tags that point to commits that are
 already there.
 
 - **Affects:** Tags that are added to a commit after it was fetched, as for a release.
@@ -511,7 +459,7 @@ already there.
 
 ### Missing objects
 
-The fetch of gix 0.91 only looks at whether the objects that refs point to exist, and fails if a
+The fetch of gix 0.92 only looks at whether the objects that refs point to exist, and fails if a
 local ref points to a missing object.
 
 - **Affects:** Repositories that lack objects, which a fetch could bring back, and packs that lack
@@ -524,7 +472,7 @@ local ref points to a missing object.
 
 ### Reflogs of fetched refs
 
-The fetch of gix 0.91 writes its reflog messages by the name of the local ref (`storing ref`), and
+The fetch of gix 0.92 writes its reflog messages by the name of the local ref (`storing ref`), and
 needs a committer, without which it fails after the pack was written.
 
 - **Affects:** The reflogs of fetched refs.
@@ -534,7 +482,7 @@ needs a committer, without which it fails after the pack was written.
 
 ### Remotes without `include-tag`
 
-gix-protocol 0.69 fails if it is to ask for annotated tags along with commits and the remote does
+gix-protocol 0.70 fails if it is to ask for annotated tags along with commits and the remote does
 not offer `include-tag`.
 
 - **Affects:** Fetching tags from such remotes.
@@ -545,43 +493,34 @@ not offer `include-tag`.
 
 ### Commits past the shallow boundary
 
-When gix 0.91 tells the remote which commits are there, it goes on past the boundary of a shallow
-repository. The remote then leaves out what these commits lead to, which may be missing.
+The negotiation of gix-protocol 0.70 goes by the history that it is given. With that of the object
+database, it would tell a remote of commits past the boundary of a shallow repository. The remote
+then leaves out what these commits lead to, which may be missing.
 
 - **Affects:** Fetches into shallow repositories that have commits past the boundary, such as after
   their history was shortened.
 - **Handling:** gitperoxide gives gix the commits at the boundary without their parents, and does
-  not use the commit-graph there.
+  not use the commit-graph there, as the fetch of gix 0.92 does too.
 - **Category:** Worked around
 - **Scenarios:** `commits_past_the_boundary_are_not_taken_as_there`
 
 ### Shallow remotes before protocol v2
 
-Over protocol v0 and v1, gix-protocol 0.69 can refuse a fetch from a shallow remote, but not only
-where the fetch would change the local boundary.
+gitperoxide has gix-protocol 0.70 refuse a fetch that would bring a boundary which was not asked for.
+gix then refuses any boundary that the remote tells. Over protocol v0 and v1, a shallow remote tells
+all of its boundary every time, also what is part of the local one.
 
-- **Affects:** Shallow repositories that were fetched from a shallow remote: no later fetch works.
+- **Affects:** Shallow repositories that were fetched from a shallow remote: no later fetch would
+  work.
 - **Handling:** In a shallow repository, gitperoxide leaves out the boundary that the remote tells,
   and checks afterwards that the received history is complete down to the local one.
 - **Category:** Worked around
 - **Scenarios:** `shallow_repositories_can_fetch_from_shallow_remotes`,
   `a_shallow_remote_does_not_make_the_repository_shallow`
 
-### Depth before protocol v2
-
-Over protocol v0 and v1, gix-protocol 0.69 always asks for `deepen-relative` if the remote offers
-it. The remote then counts a depth from the present boundary instead of from the tips. To extend the
-history, gix sends a line of protocol v2, on which the remote fails.
-
-- **Affects:** Limiting and extending the history over these protocols.
-- **Handling:** gitperoxide hides the capability from gix unless the history is to be extended, and
-  then asks for that by the capability alone.
-- **Category:** Worked around
-- **Scenarios:** `history_is_limited_and_extended`
-
 ### Shallow boundary of incomplete packs
 
-gix-protocol 0.69 writes the new boundary of a shallow repository before it is known whether the
+gix-protocol 0.70 writes the new boundary of a shallow repository before it is known whether the
 pack has all objects that are needed for it.
 
 - **Affects:** Fetches with a depth: with an incomplete pack, the history of refs would be broken.
@@ -593,7 +532,7 @@ pack has all objects that are needed for it.
 
 ### Remotes that do not send a pack
 
-gix-protocol 0.69 asks a remote of protocol v0 or v1 again without end if it does not send a pack
+gix-protocol 0.70 asks a remote of protocol v0 or v1 again without end if it does not send a pack
 after it was told that nothing more comes.
 
 - **Affects:** Fetches and clones from such remotes, which never end, or panic in debug builds.
@@ -632,21 +571,9 @@ a symbolic link at the path being written (#2811).
   `filemode_off_new_executable`, `untracked_link_at_new_file`,
   `executable_files_with_a_filter_are_not_supported`
 
-### Symbolic links named `.gitmodules`
-
-gix-index 0.59 validates the names of a tree without their mode when it makes an index from it
-(`State::from_tree`), so a symbolic link named `.gitmodules`, or a name a filesystem treats as such,
-passes. git refuses it as an invalid path.
-
-- **Affects:** Checkout of a tree with such a symbolic link.
-- **Handling:** gitperoxide checks the target tree's symbolic links with gix-validate and refuses
-  them with `Error::InvalidPath` before anything is changed.
-- **Category:** Worked around
-- **Scenarios:** `symbolic_links_named_gitmodules_are_refused`
-
 ### Entries marked assume-unchanged
 
-gix-status 0.38 skips index entries marked assume-unchanged (`ASSUME_VALID`) without examining their
+gix-status 0.39 skips index entries marked assume-unchanged (`ASSUME_VALID`) without examining their
 files. git examines them before a checkout overwrites or removes them.
 
 - **Affects:** Checkout into a worktree with assume-unchanged entries, whose local changes would go
@@ -658,7 +585,7 @@ files. git examines them before a checkout overwrites or removes them.
 
 ### Index versions and extensions
 
-gix-index 0.59 writes index versions 2 and 3 only, and cannot create the cache-tree (`TREE`)
+gix-index 0.60 writes index versions 2 and 3 only, and cannot create the cache-tree (`TREE`)
 extension for a new index.
 
 - **Affects:** Checkouts and index updates in a repository whose index is in version 4, or has
@@ -669,26 +596,14 @@ extension for a new index.
 - **Category:** Accepted
 - **Scenarios:** none
 
-### Emptied files with a recorded size of zero
-
-git records a size of zero for a file whose content has to be compared, and takes an empty file
-with that size as changed unless its blob is empty, too. gix-status 0.38 reports such a file as
-unchanged if its modification time is the recorded one.
-
-- **Affects:** Finding local changes, where a file was emptied and has the recorded time.
-- **Handling:** `checkout::restore()` writes a file with a recorded size of zero whose blob is not
-  empty. A checkout of a whole tree takes the emptied file as unchanged.
-- **Category:** Deferred
-- **Scenarios:** `a_file_that_was_emptied_is_found`
-
 ### Index files with the time of their lock
 
-gix 0.91 keeps the index that `Repository::index()` read until the index file has a newer
-modification time. An index update gives the file the time at which it was locked, so that a file
-changed during the update is compared by content.
+gix 0.92 keeps the index that `Repository::index()` read until the metadata of the index file
+changes. An index update gives the file the time at which it was locked, so that a file changed
+during the update is compared by content.
 
-- **Affects:** Reading the index through gix after an index update, on a filesystem with coarse
-  timestamps or after an index with a time in the future.
+- **Affects:** Reading the index through gix after an index update that keeps the size, on a
+  filesystem with coarse timestamps that uses the number of the file again.
 - **Handling:** Where the time of the lock is not newer than that of the previous index, the file
   gets a time just after it, if that is within the same second. `index::read()` always reads the
   file.
@@ -697,9 +612,8 @@ changed during the update is compared by content.
 
 ### Patterns
 
-gix-pathspec 0.23 reads some patterns in another way than git: `/` selects everything, and the
-`(top)` of `:!(top)x` is magic, not a part of the path. Of several patterns that match a path, only
-one is reported, so that it cannot be told which matched nothing.
+gix-pathspec 0.24 reads `/` as a pattern that selects everything; git fails on it. Of several
+patterns that match a path, only one is reported, so that it cannot be told which matched nothing.
 
 - **Affects:** Index updates by pattern.
 - **Handling:** gitperoxide reads and matches the patterns itself, and uses gix for the part that
@@ -707,20 +621,9 @@ one is reported, so that it cannot be told which matched nothing.
 - **Category:** Worked around
 - **Scenarios:** `patterns_have_to_match_something`
 
-### Case in bracket expressions
-
-gix-glob 0.30 ignores case in bracket expressions where a pattern ignores case. git does not:
-`:(icase)[M]x` does not match `mx`.
-
-- **Affects:** Index updates with `icase` patterns, and with `core.ignoreCase`, patterns that
-  exclude paths and rules in `.gitignore` files.
-- **Handling:** None; gitperoxide does as gix does.
-- **Category:** Accepted
-- **Scenarios:** none
-
 ### Ignore files that cannot be opened
 
-On Windows, gix-glob 0.30 takes a `.gitignore`, `info/exclude` or `core.excludesFile` that it may
+On Windows, gix-glob 0.31 takes a `.gitignore`, `info/exclude` or `core.excludesFile` that it may
 not open for one that does not exist, so that the files it ignores would be added.
 
 - **Affects:** `index::Prepare::add_all()`.
@@ -729,33 +632,11 @@ not open for one that does not exist, so that the files it ignores would be adde
 - **Scenarios:** none; `what_cannot_be_read_is_not_taken_for_deleted` and
   `rules_that_cannot_be_read_are_an_error` check this on Unix
 
-### Relative paths of ignore files
-
-gix 0.91 looks for a relative `core.excludesFile` from the current directory of the process. git,
-which works from the root of the worktree, finds it there.
-
-- **Affects:** `index::Prepare::add_all()`.
-- **Handling:** gitperoxide fails with `Error::Unsupported`.
-- **Category:** Deferred
-- **Scenarios:** `rules_that_cannot_be_read_are_an_error`
-
 ## Checkout: attributes and conversion
-
-### Precedence of `info/attributes`
-
-gix 0.91 gives `$GIT_COMMON_DIR/info/attributes` lower precedence than `.gitattributes` files in
-subdirectories; git gives it the highest (#3262).
-
-- **Affects:** Deciding whether a file is converted when checked out, which gix can get wrong where
-  git converts.
-- **Handling:** Checkout fails with `Error::Unsupported` if `info/attributes` exists, also when
-  checking out in a linked worktree of the repository.
-- **Category:** Deferred
-- **Scenarios:** none
 
 ### Expanded `$Id$`
 
-gix-filter 0.37 replaces only `$Id$` with the `ident` attribute when writing files. git also
+gix-filter 0.38 replaces only `$Id$` with the `ident` attribute when writing files. git also
 replaces an expanded `$Id: <id> $` with the current id, and leaves `$Id: ` forms with a space
 inside. Both collapse the same forms when storing files (`ids_are_collapsed`).
 
@@ -764,107 +645,74 @@ inside. Both collapse the same forms when storing files (`ids_are_collapsed`).
 - **Category:** Deferred
 - **Scenarios:** `co6_ident_expanded`, `co6_ident_expanded_space`
 
-### `ident` with a value
+### Values of `core.autocrlf` and `core.safecrlf`
 
-gix-filter 0.37 applies `ident` with a value (`ident=x`); git applies it only when set.
+gix 0.92 goes on with values of `core.autocrlf` and `core.safecrlf` on which git fails. It takes
+`bogus` for one that is not set for `core.autocrlf`, and for `true` for `core.safecrlf`.
 
-- **Affects:** Checkout of files with such an attribute.
-- **Handling:** Checkout fails with `Error::Unsupported` before anything is changed.
-- **Category:** Deferred
-- **Scenarios:** `conversions_are_not_supported`
-
-### `core.safecrlf` when comparing files
-
-gix-status 0.38 fails on a file that does not convert back to its blob when `core.safecrlf=true`,
-which it reads into its filter pipeline. git checks `core.safecrlf` only when it writes objects.
-
-- **Affects:** Checkout with `core.safecrlf=true` and such a file in the worktree.
-- **Handling:** gitperoxide runs gix-status on a copy of the repository whose configuration sets
-  `core.safecrlf=false` in memory.
+- **Affects:** Checkouts and index updates with such settings.
+- **Handling:** They fail with `Error::Unsupported`, whatever file of the configuration has the
+  value, also if a later one takes its place.
 - **Category:** Worked around
-- **Scenarios:** `co6_safecrlf_not_round_trip`
-
-### Values of `core.autocrlf`
-
-gix 0.91 reads `core.autocrlf` leniently: a key without a value as false (git: true), `INPUT` as
-false (git: input), and values git fails on, such as `bogus`, as false.
-
-- **Affects:** Checkout with such settings, where gix would write other line endings than git.
-- **Handling:** Checkout fails with `Error::Unsupported` for `core.autocrlf`, `core.safecrlf` and
-  `core.eol` without a value or with a value that gix does not read strictly, in any file of the
-  configuration.
-- **Category:** Worked around
-- **Scenarios:** `co6_autocrlf_without_value`, `co6_autocrlf_upper_input`,
-  `conversion_settings_that_git_fails_on_are_not_supported`
+- **Scenarios:** `conversion_settings_that_git_fails_on_are_not_supported`
 
 ### Unusual `.gitattributes` files
 
-gix-attributes 0.38 applies lines of 2048 bytes or more, files of 100 MiB or more, lines after a NUL
+gix-attributes 0.39 applies lines of 2048 bytes or more, files of 100 MiB or more, lines after a NUL
 in a blob, and a line starting with a byte order mark in a blob; git ignores them or reads them
-otherwise. It also removes byte order marks other than that of UTF-8, and ignores a macro definition
-in quotes (`"[attr]name" text`), which git accepts, also where octal escapes stand for its
-characters. A pattern in quotes with an escaped NUL (`"a\000z"`) ends there for git only.
+otherwise. It also removes byte order marks other than that of UTF-8, and reads some macro
+definitions in quotes (`"[attr]name z" text`) in another way. A pattern in quotes with an escaped
+NUL (`"a\000z"`) ends there for git only.
 
 - **Affects:** Checkout where such a `.gitattributes` decides how a file is converted or compared.
 - **Handling:** Checkout fails with `Error::Unsupported` for such `.gitattributes` blobs of the
   index and the target tree, `.gitattributes` files in the worktree, and system and global attribute
-  files. The byte order mark of UTF-8 is accepted in the latter, where git removes it too. Any
-  octal escape of an ASCII character in a pattern in quotes is refused.
+  files and `info/attributes`. The byte order mark of UTF-8 is accepted in the latter, where git
+  removes it too. Any octal escape of an ASCII character in a pattern in quotes is refused.
 - **Category:** Worked around
 - **Scenarios:** `co6_long_line_2048`, `co6_attributes_nul`, `co6_attributes_bom`,
   `co6_worktree_attributes_long_line`, `co6_attributes_file_quoted_macro`
 
-### Macros that are defined again
+### Which files are the global attribute and ignore files
 
-gix-attributes 0.38 takes over macro definitions into an `Outcome` only when the number of known
-attribute names changed. A macro that the root `.gitattributes` defines again, with names that are
-known already, keeps the definition of the global attribute file, where the `Outcome` was made
-before the root was read.
+gix 0.92 uses the default file for an empty `core.attributesFile` or `core.excludesFile`, where git
+uses none, and takes an empty `XDG_CONFIG_HOME` as a relative path, where git ignores it. Without
+`HOME`, it looks the home directory up, which git does not.
 
-- **Affects:** Finding the filter driver and other attributes of a path.
-- **Handling:** gitperoxide makes the `Outcome` from an empty collection of names, as gix-filter
-  does, so that all definitions are taken over at the first path.
-- **Category:** Worked around
-- **Scenarios:** `co6_attributes_file_macro_again`
-
-### Which file is the global attribute file
-
-gix 0.91 resolves a relative `core.attributesFile` from the current directory of the process, where
-git takes the root of the worktree. It uses the default file for an empty value, where git uses
-none, and takes an empty `XDG_CONFIG_HOME` as a relative path, where git ignores it. Without `HOME`,
-it looks the home directory up, which git does not.
-
-- **Affects:** `checkout`, `clone`, `pull` and `index`, wherever they convert files.
+- **Affects:** `checkout`, `clone`, `pull` and `index`, wherever they convert files, and
+  `index::Prepare::add_all()`, which leaves ignored files out.
 - **Handling:** gitperoxide finds the file by git's rules, and hands it to gix as an absolute
-  `core.attributesFile` in a copy of the repository in memory. One that cannot be read is an
+  path in a copy of the repository in memory. One that cannot be read is an
   error, where git warns and goes on without it.
 - **Category:** Worked around
 - **Scenarios:** `co6_attributes_file_relative`, `the_global_attribute_file_applies`,
-  `the_default_global_attribute_file_applies`
+  `the_default_global_attribute_file_applies`,
+  `rules_that_cannot_be_read_are_an_error`
 
 ### A global attribute file in the worktree under another path
 
-A checkout that changes the global attribute file is refused where it writes files, as what git does
-then depends on the order of the paths. gitperoxide compares paths to find out, following symbolic
-links and ignoring case. Another path of the same directory that is no symbolic link, such as one
-through `/System/Volumes/Data` on macOS, a mount, or a short name (`RUNNER~1`) on Windows, is not
-recognized.
+A checkout that changes the global attribute file, or one that `info/attributes` is a symbolic link
+to, is refused where it writes files, as what git does then depends on the order of the paths.
+gitperoxide compares paths to find out, following symbolic links and ignoring case. Another path of
+the same directory that is no symbolic link, such as one through `/System/Volumes/Data` on macOS, a
+mount, or a short name (`RUNNER~1`) on Windows, is not recognized.
 
-- **Affects:** Checkout, where `core.attributesFile` names a tracked file by such a path and the
-  checkout changes that file. The files written may be converted differently than with git.
+- **Affects:** Checkout, where `core.attributesFile` or a symbolic link at `info/attributes` names a
+  tracked file by such a path, and the checkout changes that file. The files written may be
+  converted differently than with git.
 - **Handling:** None. Such a path has to be configured on purpose.
 - **Category:** Deferred
 - **Scenarios:** none
 
 ### Attribute and ignore files of the index
 
-gix-worktree 0.60 reads attribute and ignore files from an index only if their entries have the mode
-of a regular file that is not executable. git reads them whatever their mode is. Where a directory is
-at the path in the worktree, gix reads the file of the index, and git takes the directory for an
+gix-worktree 0.61 reads attribute and ignore files from an index only if their entries have the mode
+of a regular file that is not executable. git reads them whatever their mode is. Where a directory
+is at the path in the worktree, gix reads the file of the index, and git takes the directory for an
 empty file.
 
-- **Affects:** Checkout, clone and index updates where the index or the target tree has an executable
-  `.gitattributes`; index updates where the index has a symbolic link of that name, or a
+- **Affects:** Checkout, clone and index updates where the index or the target tree has an
+  executable `.gitattributes`; index updates where the index has a symbolic link of that name, or a
   `.gitignore` with another mode that is marked skip-worktree; and those with such a directory.
 - **Handling:** gitperoxide gives gix a copy of those entries with a mode that it reads, or with one
   that it leaves out. The modes in the index and in the worktree stay as they are.
@@ -872,7 +720,7 @@ empty file.
 
 ### The system attribute file
 
-gix-path 0.14 takes `/etc/gitattributes` as the system attribute file off Windows. git reads
+gix-path 0.15 takes `/etc/gitattributes` as the system attribute file off Windows. git reads
 `$(prefix)/etc/gitattributes`, which may be elsewhere, such as `/opt/homebrew/etc/gitattributes`.
 gix takes any value of `GIT_ATTR_NOSYSTEM` as true, git reads it as a boolean.
 
@@ -888,20 +736,22 @@ gix takes any value of `GIT_ATTR_NOSYSTEM` as true, git reads it as a boolean.
 
 ### Clean filters when comparing files
 
-gix-status 0.38 runs the clean filter driver of a file whose metadata changed, to compare it with
-its blob. git compares the content only of racily clean files before a checkout.
+gix-status 0.39 runs the clean filter driver of a file whose metadata changed, to compare it with
+its blob, and fails if the configuration has no driver of the name that the attribute `filter` has.
+git compares the content only of racily clean files before a checkout, and converts nothing where
+there is no such driver.
 
 - **Affects:** Checkout into a worktree with such files, which would run an external program.
-- **Handling:** gitperoxide runs gix-status on a copy of the repository without `filter` sections.
-  Without `run_filters(true)`, it refuses files to which a filter driver applies where it would
-  have to compare or write them. With it, gitperoxide runs `clean` itself, only for files whose
-  result changes what the checkout does.
+- **Handling:** gitperoxide runs gix-status on a copy of the repository whose `filter` sections have
+  no commands, with one for each name that an attribute has. Without `run_filters(true)`, it refuses
+  files to which a filter driver applies where it would have to compare or write them. With it,
+  gitperoxide runs `clean` itself, only for files whose result changes what the checkout does.
 - **Category:** Worked around
 - **Scenarios:** `filter_drivers_are_never_run`, `converted_files_are_unchanged_once_cleaned`
 
 ### Filter drivers that do not answer
 
-gix-filter 0.37 starts a driver and waits for it in blocking reads and writes, with no way to stop
+gix-filter 0.38 starts a driver and waits for it in blocking reads and writes, with no way to stop
 it from outside: a Git LFS server that does not answer keeps the checkout waiting until `git-lfs`
 gives up, which takes minutes, and an interrupt is not seen meanwhile.
 
@@ -918,7 +768,7 @@ gives up, which takes minutes, and an interrupt is not seen meanwhile.
 
 ### Attributes from a tree
 
-gix 0.91 does not read `attr.tree` or `GIT_ATTR_SOURCE`, with which git reads the attributes from a
+gix 0.92 does not read `attr.tree` or `GIT_ATTR_SOURCE`, with which git reads the attributes from a
 tree instead of the index and the worktree.
 
 - **Affects:** Checkout with either set, where gix would convert and compare files with other

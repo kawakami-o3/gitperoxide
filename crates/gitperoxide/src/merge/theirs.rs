@@ -6,6 +6,7 @@ use gix::object::Kind as ObjectKind;
 use gix::refs::{FullName, Target};
 
 use super::Error;
+use crate::lookup;
 use crate::ref_update::MAX_REFS_READ;
 use crate::worktrees;
 
@@ -42,7 +43,7 @@ impl Theirs {
         let hash = repo.object_hash();
         if name.len() == hash.len_in_hex() && name.iter().all(u8::is_ascii_hexdigit) {
             let id = ObjectId::from_hex(name).map_err(|_| not_found())?;
-            let object = repo.try_find_object(id).map_err(Error::objects)?;
+            let object = lookup::try_find(repo, id).map_err(Error::objects)?;
             return match object.ok_or_else(not_found)?.kind {
                 ObjectKind::Commit => Ok(Theirs {
                     name: name.to_owned(),

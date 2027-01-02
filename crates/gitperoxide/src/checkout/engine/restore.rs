@@ -676,7 +676,8 @@ fn with_other_metadata(
     Ok(paths)
 }
 
-/// Refuse to change the global attribute file, or something that leads to it.
+/// Refuse to change the global attribute file, or the one `info/attributes` leads to, or something
+/// that leads to them.
 fn check_global_attributes(
     repo: &gix::Repository,
     workdir: &Path,
@@ -698,7 +699,7 @@ fn check_global_attributes(
         });
     match changed {
         Some(path) => Err(Error::Unsupported(format!(
-            "restoring '{path}', which leads to the global attribute file"
+            "restoring '{path}', which leads to the global attribute file or to info/attributes"
         ))),
         None => Ok(()),
     }

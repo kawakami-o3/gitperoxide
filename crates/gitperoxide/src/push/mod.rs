@@ -13,8 +13,7 @@
 //! repository was opened; changes made with `config_snapshot_mut()` apply. Three things that gix
 //! reads differently remain: `GIT_CONFIG_PARAMETERS`, with which `git -c` passes settings to the
 //! programs it runs, is not read, and `includeIf "hasconfig:remote.*.url:"` follows gix's rules.
-//! `includeIf "worktree:"` and `includeIf "hostname:"`, which are new in git 2.56 and 2.98, are not
-//! followed.
+//! `includeIf "worktree:"`, which is new in git 2.56, is not followed.
 //!
 //! A push fails with [`Error::Unsupported`] before anything is sent if
 //!
@@ -45,8 +44,7 @@
 //! Hooks are looked for with the configuration that the repository was opened with: one opened with
 //! [`gix::open::Options::isolated()`] does not tell of hooks of the global configuration or of
 //! included files. Settings of hooks that cannot be read are those on which git fails,
-//! `core.hooksPath` below `%(prefix)/`, and any `includeIf "worktree:"` or
-//! `includeIf "hostname:"`, which may lead to hooks.
+//! `core.hooksPath` below `%(prefix)/`, and any `includeIf "worktree:"`, which may lead to hooks.
 //!
 //! git runs a `reference-transaction` hook after the remote changed, and stops with the
 //! remote-tracking refs not written if it fails. Unlike `git push --no-verify`,
@@ -198,7 +196,7 @@
 //! (`gix::open::Options::config_overrides()`): `remote.<name>.proxy=<value>` for a remote with a
 //! name, and `http.<url>.proxy=<value>` with the URL after rewriting where a URL is given, for
 //! which the former would make a remote of that name. An empty `gitoxide.http.noProxy` takes the
-//! place of `no_proxy`. Or leave it to the client with [`Prepare::skip_proxy_settings()`].
+//! place of `no_proxy`. Or give the proxy to [`Prepare::proxy()`].
 //!
 //! # Submodules
 //!
@@ -325,6 +323,8 @@ use crate::connection::{
 };
 use crate::hooks;
 use crate::http_settings::Context;
+pub use crate::http_settings::proxy::Proxy;
+use crate::lookup;
 use crate::ref_update::{Writer, is_ancestor, without_replacements};
 use crate::remote_config::{self, Remotes};
 use crate::shallow::Boundary;
@@ -508,7 +508,7 @@ pub struct Prepare<'repo> {
     push_options: Vec<BString>,
     skip_hooks: bool,
     skip_tls_settings: bool,
-    skip_proxy_settings: bool,
+    proxy: Option<Proxy>,
 }
 
 impl<'repo> Prepare<'repo> {
@@ -524,7 +524,7 @@ impl<'repo> Prepare<'repo> {
             push_options: Vec::new(),
             skip_hooks: false,
             skip_tls_settings: false,
-            skip_proxy_settings: false,
+            proxy: None,
         }
     }
 
@@ -598,14 +598,10 @@ impl<'repo> Prepare<'repo> {
     /// certificates of the system are trusted, as `http.sslCAInfo` is not read where verification
     /// is off.
     ///
-    /// The settings also apply to a proxy over https that is added here: with
-    /// `http.sslVerify=false`, **the proxy is not verified either**, and is sent its credentials.
-    /// Use [`Prepare::skip_tls_settings()`] with such a proxy.
-    ///
     /// # Proxies
     ///
-    /// The client already has the proxy of [git's settings](crate::push#proxies). To set one here,
-    /// use [`Prepare::skip_proxy_settings()`]: without it, that of the settings comes first.
+    /// **A proxy that is set here is not used**, nor is one of the system, since gix sets the proxy
+    /// after `configure` runs. Use [`Prepare::proxy()`].
     ///
     /// Redirects cannot be configured here, since gix sets the redirect policy after `configure`
     /// runs. Use git's `http.followRedirects` setting instead (also per URL, as
@@ -636,18 +632,14 @@ impl<'repo> Prepare<'repo> {
         self
     }
 
-    /// Neither follow nor refuse git's settings of proxies, except for values on which git fails
-    /// as it reads them. Off by default.
+    /// Use `proxy` instead of the one of [git's settings](crate::push#proxies), which are neither
+    /// followed nor refused then, except for values on which git fails as it reads them. Neither is
+    /// `no_proxy`: all connections are made through `proxy`.
     ///
-    /// The HTTP client then chooses the proxy by itself: what [`Prepare::with_http_client()`]
-    /// sets, or what reqwest finds in variables like `https_proxy` and, with its feature
-    /// `system-proxy`, in the settings of the system.
-    ///
-    /// Settings of TLS that are followed are then refused if any of these variables names a proxy
-    /// over https, also if `no_proxy` has the host of the remote, as the client would use them for
-    /// the proxy too.
-    pub fn skip_proxy_settings(mut self, skip: bool) -> Self {
-        self.skip_proxy_settings = skip;
+    /// The URL is read as `http.proxy` is, and what is refused there is refused here. For a user
+    /// name without a password, credential helpers are asked in the same way.
+    pub fn proxy(mut self, proxy: Proxy) -> Self {
+        self.proxy = Some(proxy);
         self
     }
 
@@ -710,7 +702,8 @@ impl<'repo> Prepare<'repo> {
     /// As in git, a failure before the remote's refs were received stops the push: the URLs after
     /// it are not tried ([`Failure::not_tried`]), and what was pushed before remains. After later
     /// failures and refused updates, the push continues with the next URL. (git also continues
-    /// after a server that answers with the "dumb" HTTP protocol.)
+    /// after a server that answers with the "dumb" HTTP protocol, or has an object format that is
+    /// not known.)
     ///
     /// Remote-tracking refs are updated after each URL, for the updates that are [`Status::Ok`] or
     /// [`Status::UpToDate`], also if sending others failed.
@@ -730,8 +723,9 @@ impl<'repo> Prepare<'repo> {
             push_options,
             skip_hooks,
             skip_tls_settings,
-            skip_proxy_settings,
+            proxy,
         } = self;
+        let repo = &lookup::current(repo);
         let interrupted = || should_interrupt.load(Ordering::Relaxed);
         let updates = validate(repo, updates, &push_options).map_err(Failure::before_connecting)?;
         let Plan {
@@ -747,7 +741,7 @@ impl<'repo> Prepare<'repo> {
             &updates,
             skip_hooks,
             skip_tls_settings,
-            skip_proxy_settings,
+            proxy.as_ref(),
         )
         .map_err(Failure::before_connecting)?;
         let push_options = if push_options.is_empty() {
@@ -835,7 +829,7 @@ fn plan<'repo>(
     updates: &[Update],
     skip_hooks: bool,
     skip_tls_settings: bool,
-    skip_proxy_settings: bool,
+    proxy: Option<&Proxy>,
 ) -> Result<Plan<'repo>, Error> {
     let snapshot = repo.config_snapshot();
     let config = snapshot.plumbing();
@@ -901,7 +895,7 @@ fn plan<'repo>(
     let context = Context {
         base: repo.workdir(),
         skip_tls: skip_tls_settings,
-        skip_proxy: skip_proxy_settings,
+        proxy,
         remote,
     };
     let targets = urls
@@ -910,7 +904,7 @@ fn plan<'repo>(
         .collect::<Result<Vec<_>, _>>()?;
 
     for new in updates.iter().filter_map(|update| update.local) {
-        if !repo.has_object(new) {
+        if !lookup::has(repo, new) {
             return Err(Error::LocalObjectMissing(new));
         }
     }
@@ -1369,7 +1363,7 @@ fn decide(
     if update.remote_ref.as_bstr().starts_with(b"refs/tags/") {
         return rejected(Rejection::AlreadyExists);
     }
-    if !repo.has_object(old) {
+    if !lookup::has(repo, old) {
         return rejected(Rejection::FetchFirst);
     }
     let (Some(old_commit), Some(new_commit)) = (
@@ -1520,7 +1514,7 @@ fn send(
             .iter()
             .flat_map(|r| std::iter::once(r.target).chain(r.peeled))
             .chain(advertised_alternates(&advertised))
-            .filter(|id| repo.has_object(*id))
+            .filter(|id| lookup::has(repo, id))
             .collect();
         let stored = without_replacements(repo);
         let mut to_send = Vec::new();

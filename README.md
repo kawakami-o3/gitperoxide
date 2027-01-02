@@ -227,9 +227,9 @@ verification off. The documentation of the `push` module lists what is followed 
 ## Proxies
 
 The proxy is the one that git would use: that of `remote.<name>.proxy`, `http.proxy` or the
-variables `https_proxy`, `http_proxy` and `all_proxy`, less the hosts of `no_proxy`. To choose
-another one in the application, see the documentation of the `push` module. With
-`skip_proxy_settings(true)`, the HTTP client chooses by itself.
+variables `https_proxy`, `http_proxy` and `all_proxy`, less the hosts of `no_proxy`. To use
+another one, or none, call `proxy(..)`. The documentation of the `push` module lists what is
+followed and what is refused.
 
 ## Conversions on checkout
 

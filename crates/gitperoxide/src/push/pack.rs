@@ -1,7 +1,7 @@
 //! Writing the pack sent to the remote.
 
 use std::io::Write;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix::parallel::Finalize;
 use gix_pack::data::output;
@@ -40,7 +40,7 @@ pub(crate) fn write(
         handle.clone(),
         Box::new(ids.into_iter().map(Ok)),
         &counting,
-        should_interrupt,
+        &|| should_interrupt.load(Ordering::Relaxed),
         output::count::objects::Options {
             thread_limit: None,
             chunk_size: 10,

@@ -146,8 +146,11 @@ impl Fixture {
                     request.method,
                     if by_name { Host::ByName } else { host },
                     request.path,
+                    // gix sends an empty header after a redirect to another server if the
+                    // application configures the client.
                     request
                         .authorization
+                        .filter(|value| !value.is_empty())
                         .map(|value| value.split(' ').next().unwrap_or_default().to_owned()),
                 ));
             }

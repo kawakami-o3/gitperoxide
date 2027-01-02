@@ -630,20 +630,20 @@ fn named_pushes_stop_or_continue_after_failures_as_git_does() {
         [false, true],
         true,
     );
-    check(
-        "first has an object format no one knows",
-        "origin",
-        &both,
-        |f| {
-            // git reads the ids of a format it does not know as SHA-1.
-            let zero = "0".repeat(40);
-            let line = format!("{zero} capabilities^{{}}\0report-status object-format=sha9\n");
-            f.server.advertise("srv.git", &[&line]);
-        },
-        &[failed(), ok],
-        [false, true],
-        true,
+    // Here gix fails as it reads the refs, and the push stops. git reads the ids of a format it does
+    // not know as SHA-1, and pushes to the next URL.
+    let f = Fixture::new(Format::Sha1);
+    f.configure(&both.replace("{base}/", &f.server.url("")));
+    let zero = "0".repeat(40);
+    let line = format!("{zero} capabilities^{{}}\0report-status object-format=sha9\n");
+    f.server.advertise("srv.git", &[&line]);
+    let failure = f.push("origin").expect_err("no format that is known");
+    assert!(
+        matches!(&*failure.error, push::Error::Handshake(_)),
+        "{failure:?}"
     );
+    assert_eq!(failure.not_tried.len(), 1);
+    assert!(!f.is_pushed("srv2.git"));
 }
 
 /// Make `srv.git` fail to unpack any pack.
@@ -727,7 +727,7 @@ fn interrupted_pushes_leave_later_urls_out() {
     let failure = push::prepare(&repo, "origin".into())
         .with_http_client(Box::new(|builder| {
             interrupt.store(true, Ordering::Relaxed);
-            Ok(builder.no_proxy())
+            Ok(builder)
         }))
         .update(f.update(&f.c2, MAIN))
         .execute(&mut gix::progress::Discard, interrupt)
@@ -1128,17 +1128,48 @@ fn hooks_are_found_where_git_finds_them() {
         assert_eq!(refused, *expected, "{name}");
     }
 
-    // git finds these too, and gitperoxide cannot tell.
-    for condition in ["worktree:{top}", "hostname:*"] {
-        let (ran, _, refused) = hook_case(&|f| {
+    // git finds this too, and gitperoxide cannot tell.
+    let (ran, _, refused) = hook_case(&|f| {
+        std::fs::write(f.client.join(".git/more"), hook).expect("write configuration");
+        let top = git::run(&f.client, &["rev-parse", "--show-toplevel"]);
+        f.configure(&format!(
+            "{ORIGIN}[includeIf \"worktree:{top}\"]\npath = more\n"
+        ));
+    });
+    assert!(ran && refused);
+    // The drivers open repositories without includes.
+    let options = || {
+        let mut permissions = gix::open::Permissions::isolated();
+        permissions.config.includes = true;
+        gix::open::Options::isolated().permissions(permissions)
+    };
+    for (condition, expected) in [("hostname:*", true), ("hostname:no such host", false)] {
+        let configure = |f: &Fixture| {
             std::fs::write(f.client.join(".git/more"), hook).expect("write configuration");
-            let top = git::run(&f.client, &["rev-parse", "--show-toplevel"]);
-            let condition = condition.replace("{top}", &top);
             f.configure(&format!(
                 "{ORIGIN}[includeIf \"{condition}\"]\npath = more\n"
             ));
-        });
-        assert!(ran && refused, "{condition}");
+        };
+        let f = Fixture::new(Format::Sha1);
+        configure(&f);
+        f.run(&GitCli, "", &f.request("origin"));
+        assert_eq!(f.dir.path().join("ran").exists(), expected, "{condition}");
+        let f = Fixture::new(Format::Sha1);
+        configure(&f);
+        let repo = gix::open_opts(&f.client, options()).expect("open client");
+        let result = push::prepare(&repo, "origin".into())
+            .update(f.update(&f.c2, MAIN))
+            .execute(
+                &mut gix::progress::Discard,
+                &std::sync::atomic::AtomicBool::new(false),
+            );
+        let refused = matches!(&result, Err(failure)
+            if matches!(&*failure.error, push::Error::Unsupported(what) if what.contains("hook")));
+        assert_eq!(
+            (refused, result.is_ok()),
+            (expected, !expected),
+            "{condition}: {result:?}"
+        );
     }
     let f = Fixture::new(Format::Sha1);
     f.configure(&format!(

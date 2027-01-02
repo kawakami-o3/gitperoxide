@@ -15,9 +15,9 @@
 /// and leave their types incompatible.
 pub use gix;
 
-/// The `reqwest` that gix's HTTP transport uses, for configuring the client
+/// The fork of `reqwest` that gix's HTTP transport uses (gix-reqwest), for configuring the client
 /// ([`push::Prepare::with_http_client()`], [`fetch::Prepare::with_http_client()`],
-/// [`clone::Prepare::with_http_client()`]) with types of the same version.
+/// [`clone::Prepare::with_http_client()`]) with its types. Those of another `reqwest` do not fit.
 ///
 /// # TLS
 ///
@@ -26,10 +26,11 @@ pub use gix;
 /// ring's) with `install_default()` before connecting; without an installed provider, building the
 /// HTTP client panics, even for `http://` URLs.
 ///
-/// Enabling TLS in your own dependency on reqwest instead works only where git has no [settings of
-/// TLS](push#settings-of-the-http-client), which are refused without one of these features.
+/// A dependency on `reqwest` with TLS does not enable it here. One on gix-reqwest does, but only
+/// where git has no [settings of TLS](push#settings-of-the-http-client), which are refused without
+/// one of these features.
 ///
-/// If any crate in the build enables reqwest's `native-tls`, that becomes reqwest's default TLS
+/// If any crate in the build enables gix-reqwest's `native-tls`, that becomes its default TLS
 /// implementation. With such settings, it is the one of gitperoxide's features, and with both,
 /// `native-tls`.
 pub use reqwest;
@@ -45,6 +46,7 @@ mod head_update;
 mod hooks;
 mod http_settings;
 pub mod index;
+mod lookup;
 pub mod merge;
 pub mod pull;
 pub mod push;

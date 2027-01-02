@@ -168,6 +168,7 @@ pub use error::Error;
 use crate::checkout::{self, MergedError, Mode};
 use crate::head_update::{self, HeadUpdate};
 use crate::hooks;
+use crate::lookup;
 use crate::reflog::{self, Ident, IdentityConfig, Role};
 use crate::shallow::Boundary;
 use forward::Forward;
@@ -308,7 +309,7 @@ impl Prepare<'_> {
         should_interrupt: &AtomicBool,
     ) -> Result<Outcome, Error> {
         // What is only in memory must not end up in a ref.
-        let mut repo = self.repo.clone();
+        let mut repo = lookup::current(self.repo);
         repo.objects.take_object_memory();
         let repo = &repo;
 
@@ -733,7 +734,7 @@ mod tests {
                 "new".into(),
             );
             gix::index::File::from_state(state, repo.index_path())
-                .write(Default::default(), Default::default())
+                .write(Default::default(), Default::default(), None)
                 .expect("write the index");
         });
         match err {

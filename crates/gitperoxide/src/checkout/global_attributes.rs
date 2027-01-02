@@ -3,7 +3,7 @@
 //!
 //! The global file is always located here, by git's rules, and handed to gix as an absolute
 //! `core.attributesFile` in a copy of the repository in memory ([`apply()`]), since gix resolves
-//! some settings to other files.
+//! some settings to other files. [`apply_excludes()`] does the same for the global ignore file.
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -30,6 +30,31 @@ const SYSTEM_FILES: &[&str] = &[
 
 /// The most symbolic links followed in one path.
 const MAX_LINKS: usize = 40;
+
+/// A file that git reads for every repository of a user.
+struct Global {
+    /// The setting of its path, as written and as a key of the section `core`.
+    setting: &'static str,
+    key: &'static str,
+    /// Its name in git's directory if there is no setting.
+    name: &'static str,
+    /// What errors call it.
+    what: &'static str,
+}
+
+const ATTRIBUTES: Global = Global {
+    setting: "core.attributesFile",
+    key: "attributesfile",
+    name: "attributes",
+    what: "the attribute file",
+};
+
+const EXCLUDES: Global = Global {
+    setting: "core.excludesFile",
+    key: "excludesfile",
+    name: "ignore",
+    what: "the file with rules for ignored files",
+};
 
 /// The environment variables, as far as the options that a repository was opened with let them
 /// be read.
@@ -67,8 +92,8 @@ impl Environment<'_> {
         })
     }
 
-    /// The global attribute file that git reads without a `core.attributesFile`.
-    fn default_file(&self) -> Option<PathBuf> {
+    /// The file `name` that git reads without a setting of its path.
+    fn default_file(&self, name: &str) -> Option<PathBuf> {
         let base = match (self.var)("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
             Some(base) => {
                 if self.permissions.xdg_config_home != gix::sec::Permission::Allow {
@@ -78,7 +103,7 @@ impl Environment<'_> {
             }
             None => self.home()?.join(".config"),
         };
-        Some(base.join("git").join("attributes"))
+        Some(base.join("git").join(name))
     }
 
     /// What `GIT_ATTR_NOSYSTEM` says, if it is set. git fails on a value that is no boolean.
@@ -113,14 +138,27 @@ fn with_environment<T>(repo: &gix::Repository, f: impl FnOnce(&Environment<'_>) 
 /// reads, as an absolute path, so that gix reads the same. Where git reads none, it is a path
 /// where nothing can be.
 pub(crate) fn apply(repo: &gix::Repository) -> Result<gix::Repository, Error> {
-    let file = locate(repo)?;
+    with_path(repo, &ATTRIBUTES, locate(repo)?)
+}
+
+/// As [`apply()`], for `core.excludesFile` and the global ignore file, whose path is returned too.
+pub(crate) fn apply_excludes(repo: &gix::Repository) -> Result<(gix::Repository, PathBuf), Error> {
+    let file = locate_file(repo, &EXCLUDES, true)?;
+    Ok((with_path(repo, &EXCLUDES, file.clone())?, file))
+}
+
+fn with_path(
+    repo: &gix::Repository,
+    global: &Global,
+    file: PathBuf,
+) -> Result<gix::Repository, Error> {
     let value = gix::path::into_bstr(file)
         .map_err(Error::boxed(Error::Attributes))?
         .into_owned();
     let mut repo = repo.clone();
     let mut config = repo.config_snapshot_mut();
     config
-        .set_raw_value("core.attributesFile", value.as_bstr())
+        .set_raw_value(global.setting, value.as_bstr())
         .map_err(Error::boxed(Error::Attributes))?;
     config.commit().map_err(Error::boxed(Error::Attributes))?;
     Ok(repo)
@@ -128,6 +166,16 @@ pub(crate) fn apply(repo: &gix::Repository) -> Result<gix::Repository, Error> {
 
 /// The absolute path of the global attribute file that git reads, or a path where nothing can be.
 fn locate(repo: &gix::Repository) -> Result<PathBuf, Error> {
+    let use_default = repo.open_options().permissions.attributes.git;
+    locate_file(repo, &ATTRIBUTES, use_default)
+}
+
+/// As [`locate()`], for `global`. The default file is considered only with `use_default`.
+fn locate_file(
+    repo: &gix::Repository,
+    global: &Global,
+    use_default: bool,
+) -> Result<PathBuf, Error> {
     let base = repo.workdir().unwrap_or(repo.git_dir());
     let base = std::path::absolute(base).map_err(Error::Worktree)?;
     let mut configured = Vec::new();
@@ -143,13 +191,12 @@ fn locate(repo: &gix::Repository) -> Result<PathBuf, Error> {
             entries(&section)
                 .map_err(Error::Unsupported)?
                 .into_iter()
-                .filter(|entry| entry.key == "attributesfile")
+                .filter(|entry| entry.key == global.key)
                 .map(|entry| entry.value),
         );
     }
-    let use_default = repo.open_options().permissions.attributes.git;
     let file = with_environment(repo, |environment| {
-        choose(&configured, &base, use_default, environment)
+        choose(global, &configured, &base, use_default, environment)
     })?;
     // `HEAD` is a file, so nothing is ever below it.
     file.map_or_else(
@@ -158,10 +205,10 @@ fn locate(repo: &gix::Repository) -> Result<PathBuf, Error> {
     )
 }
 
-/// The global attribute file that git reads with the values `configured` of
-/// `core.attributesFile`, in order, in a worktree at `base`, if it reads one. The default file is
-/// considered only with `use_default`.
+/// The file `global` that git reads with the values `configured` of its setting, in order, in a
+/// worktree at `base`, if it reads one. The default file is considered only with `use_default`.
 fn choose(
+    global: &Global,
     configured: &[Option<BString>],
     base: &Path,
     use_default: bool,
@@ -171,9 +218,10 @@ fn choose(
     // git fails on a value that it cannot expand wherever it is, so every value is read.
     for value in configured {
         let Some(value) = value else {
-            return Err(Error::Unsupported(
-                "core.attributesFile without a value, on which git fails".into(),
-            ));
+            return Err(Error::Unsupported(format!(
+                "{} without a value, on which git fails",
+                global.setting
+            )));
         };
         let (path, optional) = match value.strip_prefix(OPTIONAL) {
             Some(path) => (path.as_bstr(), true),
@@ -183,9 +231,9 @@ fn choose(
         let file = if path.is_empty() {
             None
         } else {
-            Some(base.join(expand(path, value.as_bstr(), environment)?))
+            Some(base.join(expand(global, path, value.as_bstr(), environment)?))
         };
-        chosen = if optional && !exists(file.as_deref())? {
+        chosen = if optional && !exists(global, file.as_deref())? {
             None
         } else {
             Some(file)
@@ -193,34 +241,41 @@ fn choose(
     }
     Ok(match chosen {
         Some(file) => file,
-        None if use_default => environment.default_file().map(|file| base.join(file)),
+        None if use_default => environment
+            .default_file(global.name)
+            .map(|file| base.join(file)),
         None => None,
     })
 }
 
 /// Whether something is at `file`, which git tells from any error but `ENOENT`, where it fails.
-fn exists(file: Option<&Path>) -> Result<bool, Error> {
+fn exists(global: &Global, file: Option<&Path>) -> Result<bool, Error> {
     let Some(file) = file else {
         return Ok(false);
     };
     match std::fs::metadata(file) {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(unreadable(file, &err)),
+        Err(err) => Err(unreadable(global, file, &err)),
     }
 }
 
-/// The error for the attribute file at `path` that cannot be read.
-fn unreadable(path: &Path, err: &std::io::Error) -> Error {
+/// The error for the file `global` at `path` that cannot be read.
+fn unreadable(global: &Global, path: &Path, err: &std::io::Error) -> Error {
     Error::Worktree(std::io::Error::new(
         err.kind(),
-        format!("the attribute file {}: {err}", path.display()),
+        format!("{} {}: {err}", global.what, path.display()),
     ))
 }
 
-/// Expand `~/` and `~user/` in `path`, the path of the value `shown` of `core.attributesFile`.
+/// Expand `~/` and `~user/` in `path`, the path of the value `shown` of the setting of `global`.
 /// `%(prefix)/` stands for the prefix git is installed with, which is not known.
-fn expand(path: &BStr, shown: &BStr, environment: &Environment<'_>) -> Result<PathBuf, Error> {
+fn expand(
+    global: &Global,
+    path: &BStr,
+    shown: &BStr,
+    environment: &Environment<'_>,
+) -> Result<PathBuf, Error> {
     let mut path = path.to_owned();
     if path.starts_with(b"~") {
         // Joining what follows a second slash would replace the home directory.
@@ -240,7 +295,8 @@ fn expand(path: &BStr, shown: &BStr, environment: &Environment<'_>) -> Result<Pa
         })
         .map_err(|_| {
             Error::Unsupported(format!(
-                "core.attributesFile={shown}, which gitperoxide cannot locate"
+                "{}={shown}, which gitperoxide cannot locate",
+                global.setting
             ))
         })
 }
@@ -290,14 +346,17 @@ fn merge_problem(data: &[u8], has_binary: &dyn Fn(&BStr) -> bool) -> Option<Stri
     system_attribute_problem(data, &is_harmless)
 }
 
-/// Refuse the files that git and gix read differently, and those that only one of them may read if
-/// `problem` finds one in their content.
+/// Refuse the files that git and gix read differently, also the one of the repository, and those
+/// that only one of them may read if `problem` finds one in their content.
 fn check_with(
     repo: &gix::Repository,
     problem: &dyn Fn(&[u8]) -> Option<String>,
 ) -> Result<(), Error> {
     let global = locate(repo)?;
     check_file(&global, Use::Applied, problem)?;
+    // Linked worktrees use the file of the repository they belong to.
+    let info = repo.common_dir().join("info").join("attributes");
+    check_file(&info, Use::Applied, problem)?;
     let read: Vec<PathBuf> = apply(repo)?
         .attribute_global_paths()
         .map_err(Error::boxed(Error::Attributes))?
@@ -377,7 +436,7 @@ fn check_file(
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if is_absent(&err) => return Ok(()),
-        Err(err) => return Err(unreadable(path, &err)),
+        Err(err) => return Err(unreadable(&ATTRIBUTES, path, &err)),
     };
     if !metadata.is_file() {
         return Ok(());
@@ -385,7 +444,7 @@ fn check_file(
     let problem = match size_problem(metadata.len()) {
         Some(problem) => Some(problem.to_owned()),
         None => {
-            let data = std::fs::read(path).map_err(|err| unreadable(path, &err))?;
+            let data = std::fs::read(path).map_err(|err| unreadable(&ATTRIBUTES, path, &err))?;
             // git and gix both remove a byte order mark from files.
             let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
             content_problem(data)
@@ -406,15 +465,20 @@ fn check_file(
 }
 
 /// The paths in the worktree at `workdir` that lead to the global attribute file of `repo`, which
-/// [`apply()`] made: the file itself, and each directory and symbolic link on the way to it,
-/// relative to the worktree and passed through `key`, which makes names equal that the
-/// filesystem takes for the same. Empty if the way does not lead through the worktree.
+/// [`apply()`] made, or to its `info/attributes`, which may be a symbolic link: the file itself,
+/// and each directory and symbolic link on the way to it, relative to the worktree and passed
+/// through `key`, which makes names equal that the filesystem takes for the same. Empty if the way
+/// does not lead through the worktree.
 pub(crate) fn paths_in_worktree(
     repo: &gix::Repository,
     workdir: &Path,
     key: impl Fn(&BStr) -> BString,
 ) -> Result<Vec<BString>, Error> {
-    let file = locate(repo)?;
+    let info = repo.common_dir().join("info").join("attributes");
+    let files = [
+        locate(repo)?,
+        std::path::absolute(info).map_err(Error::Worktree)?,
+    ];
     let workdir = std::path::absolute(workdir).map_err(Error::Worktree)?;
     let key = |path: &Path| -> Result<BString, Error> {
         let path = gix::path::into_bstr(path).map_err(Error::boxed(Error::Attributes))?;
@@ -425,7 +489,7 @@ pub(crate) fn paths_in_worktree(
         root.push(b'/');
     }
     let mut paths = Vec::new();
-    for step in steps(&file).0 {
+    for step in files.iter().flat_map(|file| steps(file).0) {
         if let Some(path) = key(&step)?.strip_prefix(root.as_slice()) {
             paths.push(path.into());
         }
@@ -508,7 +572,9 @@ mod tests {
     fn unchanged(_: &mut gix::open::permissions::Environment) {}
 
     fn default_file(vars: &[(&str, &str)], windows: bool) -> Option<PathBuf> {
-        with(vars, windows, unchanged, |env| env.default_file())
+        with(vars, windows, unchanged, |env| {
+            env.default_file("attributes")
+        })
     }
 
     #[test]
@@ -575,14 +641,14 @@ mod tests {
             &vars,
             false,
             |env| env.xdg_config_home = Permission::Deny,
-            |env| env.default_file(),
+            |env| env.default_file("attributes"),
         );
         assert_eq!(file, None);
         let file = with(
             &vars[..1],
             false,
             |env| env.home = Permission::Deny,
-            |env| env.default_file(),
+            |env| env.default_file("attributes"),
         );
         assert_eq!(file, None);
         let no_system = with(
@@ -616,7 +682,7 @@ mod tests {
         let pick = |values: &[Option<&str>], use_default| {
             let values: Vec<_> = values.iter().map(|v| v.map(BString::from)).collect();
             with(&[("HOME", "/home/x")], false, unchanged, |env| {
-                choose(&values, &base, use_default, env)
+                choose(&ATTRIBUTES, &values, &base, use_default, env)
             })
         };
         let picked = |values: &[Option<&str>]| pick(values, true).expect("a value git reads");

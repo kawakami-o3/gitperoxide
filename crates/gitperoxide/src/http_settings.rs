@@ -17,6 +17,7 @@ use gix::config::Source;
 
 use crate::git_config;
 use crate::remote_config::Remote;
+use proxy::Proxy;
 use tls::{Key, Material};
 
 /// What the operation says about how the settings apply.
@@ -26,8 +27,8 @@ pub(crate) struct Context<'a> {
     pub(crate) base: Option<&'a Path>,
     /// Neither follow nor refuse the settings of TLS.
     pub(crate) skip_tls: bool,
-    /// Neither follow nor refuse the settings of proxies, and leave those of the client alone.
-    pub(crate) skip_proxy: bool,
+    /// What the application chose instead of the settings of proxies.
+    pub(crate) proxy: Option<&'a Proxy>,
     /// The remote that has the given name, which may be a URL as it was given.
     pub(crate) remote: Option<&'a Remote>,
 }
@@ -553,41 +554,6 @@ pub(crate) fn check_path(
     base: Option<&Path>,
 ) -> Result<(), String> {
     value.map_or(Ok(()), |value| locate(key, value, base).map(drop))
-}
-
-/// Refuse settings together with a proxy over https from the environment, where the choice of the
-/// proxy is left to reqwest.
-///
-/// reqwest uses what it is given for the remote for the proxy too, and would send the credentials
-/// of the proxy without verifying it where `http.sslVerify` is false. git has other settings for
-/// it. Which variable applies to the remote is not looked at.
-pub(crate) fn check_proxies(
-    material: &Material,
-    var: &dyn Fn(&str) -> Option<OsString>,
-) -> Result<(), Failure> {
-    const PROXIES: &[&str] = &[
-        "https_proxy",
-        "HTTPS_PROXY",
-        "http_proxy",
-        "HTTP_PROXY",
-        "all_proxy",
-        "ALL_PROXY",
-    ];
-    let secure = PROXIES.iter().find(|name| {
-        var(name).is_some_and(|value| {
-            let value = value.to_string_lossy();
-            let scheme = value.trim_start().get(..8);
-            scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
-        })
-    });
-    match secure {
-        Some(name) => Err(Failure::Unsupported(format!(
-            "{} with a proxy over https, which {name} names: the HTTP client would use the \
-             settings for the proxy too",
-            material.settings.join(", ")
-        ))),
-        None => Ok(()),
-    }
 }
 
 #[cfg(test)]

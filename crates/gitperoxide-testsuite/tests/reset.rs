@@ -965,7 +965,7 @@ fn a_missing_commit_can_be_left() {
     );
 }
 
-/// git does not open this repository either, whose format version does not allow the extension.
+/// gix opens such a repository if it has no format version at all. git does not.
 #[test]
 fn a_second_object_format_is_refused() {
     for kind in ALL {
@@ -973,6 +973,7 @@ fn a_second_object_format_is_refused() {
         let repo = Repo::init(&dir.path().join("repo"), Format::Sha1, false);
         base(&repo);
         let (main, later) = (repo.id("main"), repo.id("later"));
+        repo.git(&["config", "--unset", "core.repositoryFormatVersion"]);
         repo.git(&["config", "extensions.compatObjectFormat", "sha256"]);
         let result = own_reset(&repo.path, *kind, &later, |prepare| prepare);
         assert!(

@@ -64,7 +64,7 @@ pub(crate) fn resolve(repo: &gix::Repository, name: &BStr) -> Result<Resolved, B
 /// Fail if creating `name` would conflict with an existing ref that is a directory of it or has it
 /// as a directory (`a` and `a/b`), as git refuses.
 ///
-/// Both loose refs and packed refs are checked. A gix 0.91 ref transaction detects such a conflict
+/// Both loose refs and packed refs are checked. A gix 0.92 ref transaction detects such a conflict
 /// with loose refs only, and would otherwise create `a/b` next to a packed `a`.
 pub(crate) fn check_name_conflicts(
     repo: &gix::Repository,
@@ -139,8 +139,8 @@ pub(crate) fn is_ancestor(
     descendant: gix::ObjectId,
 ) -> Result<bool, BoxError> {
     if !boundary.is_empty() {
-        // gix's merge base walks past the boundary. A shallow repository has little history, so
-        // walking all of it is acceptable.
+        // gix's merge base goes by the boundary that `repo` knows, which may be older than this
+        // one. A shallow repository has little history, so walking all of it is acceptable.
         let walk = gix::traverse::commit::Simple::new([descendant], Cut { repo, boundary });
         for info in walk {
             if info?.id == ancestor {
@@ -370,7 +370,7 @@ impl Lines {
 
 /// Writes refs and their reflogs as git does.
 ///
-/// The ref transactions of gix 0.91 leave out reflog lines that git writes, so a line is appended
+/// The ref transactions of gix 0.92 leave out reflog lines that git writes, so a line is appended
 /// here while the ref is locked, before the new value is.
 pub(crate) struct Writer<'repo> {
     repo: &'repo gix::Repository,
@@ -546,7 +546,7 @@ impl<'repo> Writer<'repo> {
     /// Lock the refs `names`, in that order, without changing them, until the returned locks are
     /// dropped, as git holds the locks of the refs it writes reflog lines for.
     ///
-    /// A gix 0.91 ref transaction locks only the ref it changes, and releases the lock of one whose
+    /// A gix 0.92 ref transaction locks only the ref it changes, and releases the lock of one whose
     /// value does not change before it returns.
     pub(crate) fn hold(&self, names: &[&BStr]) -> Result<Vec<gix::lock::Marker>, BoxError> {
         let mut locks = Vec::new();
@@ -666,7 +666,7 @@ impl<'repo> Writer<'repo> {
 
 /// Write `refs`, by name, as the packed refs of a new repository, which has no other refs.
 ///
-/// gix 0.91 locks each ref with a file of its own even if it only writes packed refs. Besides the
+/// gix 0.92 locks each ref with a file of its own even if it only writes packed refs. Besides the
 /// time that takes for many refs, it fails where the file system ignores case and two names differ
 /// only in case, which packed refs can hold.
 pub(crate) fn write_new_packed_refs(

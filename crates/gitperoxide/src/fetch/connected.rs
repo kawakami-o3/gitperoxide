@@ -7,6 +7,7 @@ use gix::ObjectId;
 use gix::object::Kind;
 
 use super::Error;
+use crate::lookup;
 use crate::shallow::{Boundary, Cut};
 
 /// git's default for `core.deltaBaseCacheLimit`.
@@ -167,7 +168,7 @@ impl Objects<'_> {
             for (id, is_tree) in self.entries(id).ok_or(Stop::Incomplete)? {
                 if is_tree {
                     pending.push(id);
-                } else if self.seen.insert(id) && !self.repo.has_object(id) {
+                } else if self.seen.insert(id) && !lookup::has(self.repo, id) {
                     return Err(Stop::Incomplete);
                 }
             }

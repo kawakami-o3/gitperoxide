@@ -13,6 +13,7 @@ use super::Error;
 use crate::git_config::{entries, git_bool};
 use crate::gitmodules::{Gitmodules, Source};
 use crate::grafts;
+use crate::lookup;
 use crate::submodule::{self, entry_at};
 
 /// What git does with the submodules of a push.
@@ -160,7 +161,7 @@ pub(super) fn unpushed(
                 // git reads no submodules from a blob it does not have, or an object that is not
                 // a blob.
                 let modules = match blob {
-                    Some(id) => match repo.try_find_object(id).map_err(failed)? {
+                    Some(id) => match lookup::try_find(repo, id).map_err(failed)? {
                         Some(object) if object.kind == gix::object::Kind::Blob => {
                             Gitmodules::read(&object.data, Source::Commit).map_err(fail)?
                         }
@@ -276,7 +277,7 @@ fn peel_reference<'repo>(
 fn peel_id(repo: &gix::Repository, mut id: gix::ObjectId) -> Result<Peeled, Error> {
     let mut seen = Vec::new();
     loop {
-        let Some(object) = repo.try_find_object(id).map_err(failed)? else {
+        let Some(object) = lookup::try_find(repo, id).map_err(failed)? else {
             return Ok(if seen.is_empty() {
                 Peeled::Missing
             } else {
@@ -499,13 +500,13 @@ fn needs_pushing(
 
     let mut missing = false;
     for id in ids {
-        match repo.try_find_header(*id).map_err(failed)? {
+        match lookup::try_find_kind(&repo, *id).map_err(failed)? {
             None => missing = true,
-            Some(header) if header.kind() == gix::object::Kind::Commit => {}
-            Some(header) => {
+            Some(gix::object::Kind::Commit) => {}
+            Some(kind) => {
                 return Err(fail(format!(
                     "the gitlink of the submodule {path} is a {}, not a commit",
-                    header.kind()
+                    kind
                 )));
             }
         }

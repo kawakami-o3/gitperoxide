@@ -1352,8 +1352,8 @@ pub(crate) fn check_before(
 }
 
 /// Refuse repository configuration that the checkout does not handle: a repository that gix
-/// does not fully trust, conversion settings and system or global attribute files that git reads
-/// in another way than gix, and states of the repository that are not supported.
+/// does not fully trust, conversion settings and attribute files outside the worktree that git
+/// reads in another way than gix, and states of the repository that are not supported.
 pub(crate) fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
     check_permissions_and_format(repo)?;
     let config = repo.config_snapshot();
@@ -1365,19 +1365,6 @@ pub(crate) fn check_repository(repo: &gix::Repository) -> Result<(), Error> {
         return Err(Error::Unsupported(
             "sparse checkout (core.sparseCheckout)".into(),
         ));
-    }
-    // Linked worktrees use the file of the repository they belong to, as git does.
-    let info_attributes = repo.common_dir().join("info").join("attributes");
-    match std::fs::symlink_metadata(&info_attributes) {
-        Ok(_) => {
-            let shown = std::fs::canonicalize(&info_attributes).unwrap_or(info_attributes);
-            return Err(Error::Unsupported(format!(
-                "attributes in {}, which gix applies with lower precedence than git",
-                shown.display()
-            )));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(Error::Worktree(err)),
     }
     Ok(())
 }
@@ -2214,7 +2201,7 @@ struct Fresh {
 }
 
 /// Compare the index with the worktree. Entries without changes are left out. `repo` must have
-/// no filter drivers ([`convert::without_drivers`]), `symlinks` is `core.symlinks` and
+/// no commands for filter drivers ([`convert::without_drivers`]), `symlinks` is `core.symlinks` and
 /// `drivers` are the names of the drivers of the configuration.
 ///
 /// gix-status skips entries marked assume-unchanged, so it looks at a copy of the index without
@@ -2227,6 +2214,7 @@ fn worktree_status(
     drivers: &HashSet<BString>,
     should_interrupt: &AtomicBool,
 ) -> Result<HashMap<BString, Seen>, Error> {
+    use gix::filter::plumbing::driver::apply::CleanFilterError;
     use gix::status::plumbing::index_as_worktree::{Change, EntryStatus, traits::FastEq};
     use gix::status::plumbing::index_as_worktree_with_renames::{Entry, Recorder};
 
@@ -2245,27 +2233,82 @@ fn worktree_status(
             }
         }
     }
-    let mut recorder = Recorder::default();
-    repo.index_worktree_status(
-        &examined,
-        std::iter::empty::<&BStr>(),
-        &mut recorder,
-        FastEq,
-        NoSubmodules,
-        &mut gix::progress::Discard,
-        should_interrupt,
-        Default::default(),
-    )
-    .map_err(Error::boxed(Error::Status))?;
-    if should_interrupt.load(Ordering::Relaxed) {
-        return Err(Error::Interrupted);
-    }
+    // gix-status fails on files with a `filter` that no configuration has, which git converts as
+    // if it was not there. They are compared again once the names are known.
+    let mut named: Option<gix::Repository> = None;
+    let recorder = loop {
+        let mut recorder = Recorder::default();
+        named
+            .as_ref()
+            .unwrap_or(repo)
+            .index_worktree_status(
+                &examined,
+                std::iter::empty::<&BStr>(),
+                &mut recorder,
+                FastEq,
+                NoSubmodules,
+                &mut gix::progress::Discard,
+                || should_interrupt.load(Ordering::Relaxed),
+                Default::default(),
+            )
+            .map_err(Error::boxed(Error::Status))?;
+        if should_interrupt.load(Ordering::Relaxed) {
+            return Err(Error::Interrupted);
+        }
+        let known = convert::defined_drivers(&named.as_ref().unwrap_or(repo).config_snapshot());
+        let unknown: HashSet<_> = recorder
+            .records
+            .iter()
+            .filter_map(|record| {
+                record
+                    .as_ref()
+                    .err()?
+                    .downcast_any_ref::<CleanFilterError>()
+            })
+            .map(|err| err.name.clone())
+            .filter(|name| !known.contains(name))
+            .collect();
+        if unknown.is_empty() {
+            break recorder;
+        }
+        convert::name_drivers(named.get_or_insert_with(|| repo.clone()), &unknown)?;
+    };
 
     let stat_options = repo.stat_options().map_err(Error::boxed(Error::Status))?;
+    let executable_bit = repo
+        .filesystem_options()
+        .map_err(Error::boxed(Error::Status))?
+        .executable_bit;
     // With the attributes gix-status used: the worktree's `.gitattributes` first.
     let mut converter: Option<Converter<'_>> = None;
     let mut seen = HashMap::new();
     for record in recorder.records {
+        let record = match record {
+            Ok(record) => record,
+            Err(err) => match err.relative_path.clone() {
+                // git takes a file that it cannot open for changed.
+                Some(path) if cannot_be_opened(&worktree_path(workdir, path.as_bstr())?) => {
+                    let file = worktree_path(workdir, path.as_bstr())?;
+                    let metadata = gix::index::fs::Metadata::from_path_no_follow(&file).ok();
+                    let entry = index.entry_by_path(path.as_bstr());
+                    let (mut smudge, mut mode_changed) = (false, false);
+                    if let (Some(metadata), Some(entry)) = (metadata, entry) {
+                        let is_executable = entry.mode == EntryMode::FILE_EXECUTABLE;
+                        mode_changed = executable_bit && metadata.is_executable() != is_executable;
+                        smudge = !mode_changed
+                            && Stat::from_fs(&metadata)
+                                .is_ok_and(|stat| stat.matches(&entry.stat, stat_options));
+                    }
+                    let changed = Seen::Modified {
+                        smudge,
+                        mode_changed,
+                    };
+                    seen.insert(path, changed);
+                    continue;
+                }
+                _ => return Err(Error::Status(err.into_error().into())),
+            },
+        };
         let Entry::Modification {
             entry,
             rela_path,
@@ -2343,7 +2386,53 @@ fn worktree_status(
         };
         seen.insert(rela_path.to_owned(), state);
     }
+    if cfg!(windows) {
+        for path in paths_below_links(workdir, index)? {
+            seen.insert(path.to_owned(), Seen::Removed);
+        }
+    }
     Ok(seen)
+}
+
+/// The paths of `index` with something at a parent that is no directory, but leads to one.
+///
+/// gix-status looks at the files that a junction leads to, and finds them unchanged if they are the
+/// same there. The checkout neither writes nor removes files through one.
+fn paths_below_links<'a>(
+    workdir: &Path,
+    index: &'a gix::index::State,
+) -> Result<Vec<&'a BStr>, Error> {
+    let mut known: HashMap<&BStr, bool> = HashMap::new();
+    let mut below = Vec::new();
+    for entry in index.entries() {
+        let path = entry.path(index);
+        for (parent, _) in path_and_parents(path).filter(|(_, is_dir)| *is_dir) {
+            let is_link = match known.get(parent) {
+                Some(is_link) => *is_link,
+                None => {
+                    let metadata = std::fs::symlink_metadata(worktree_path(workdir, parent)?);
+                    let is_link = metadata.is_ok_and(|metadata| {
+                        metadata.is_symlink() || is_reparse_point(&metadata) && !metadata.is_dir()
+                    });
+                    known.insert(parent, is_link);
+                    is_link
+                }
+            };
+            if is_link {
+                if entry.stage_raw() == 0 {
+                    below.push(path);
+                }
+                break;
+            }
+        }
+    }
+    Ok(below)
+}
+
+/// Whether there is a regular file at `path` that cannot be opened.
+fn cannot_be_opened(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        && std::fs::File::open(path).is_err_and(|err| !is_absent(&err))
 }
 
 /// Submodules are never looked into, as git does not look into them without
@@ -2883,11 +2972,12 @@ fn check_conversions<'repo>(
     })
 }
 
-/// Refuse to change the global attribute file, or a symbolic link that leads to it, where files
-/// are converted: `is_global` tells whether a path is one of these. git reads the file when it
-/// writes the first regular file, after removing files, so that whether the old file, the new one
-/// or none applies depends on the order of the paths. Only a regular file where nothing is may be
-/// added: git has found none by then, and applies none.
+/// Refuse to change the global attribute file, the file that `info/attributes` leads to, or a
+/// symbolic link that leads to one of them, where files are converted: `is_global` tells whether a
+/// path is one of these. git reads the file when it writes the first regular file, after removing
+/// files, so that whether the old file, the new one or none applies depends on the order of the
+/// paths. Only a regular file where nothing is may be added: git has found none by then, and
+/// applies none.
 fn check_global_attributes_kept(
     plan: &Plan,
     workdir: &Path,
@@ -2936,7 +3026,8 @@ fn check_global_attributes_kept(
     }
     match changed {
         Some(path) => Err(Error::Unsupported(format!(
-            "changing '{path}', which leads to the global attribute file, while converting files"
+            "changing '{path}', which leads to the global attribute file or to info/attributes, \
+             while converting files"
         ))),
         None => Ok(()),
     }

@@ -11,6 +11,7 @@ use gix::refs::{FullName, Target};
 use super::map::{self, Mapping, RemoteRef};
 use super::settings::Settings;
 use super::{Error, PrunedRef, Rejection, Status, connected};
+use crate::lookup;
 use crate::ref_update::{Conflict, Refs, Resolved, Writer, is_ancestor};
 use crate::remote_config::FollowHead;
 use crate::shallow::Boundary;
@@ -329,7 +330,7 @@ impl Updater<'_> {
 
     /// Whether the object that the ref points to is there.
     fn is_readable(&self, resolved: &Resolved) -> bool {
-        resolved.value.is_some_and(|id| self.repo.has_object(id))
+        resolved.value.is_some_and(|id| lookup::has(self.repo, id))
     }
 
     fn needs_remote_head(&self, head: &RemoteHead) -> bool {

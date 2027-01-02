@@ -121,6 +121,11 @@ impl Fixture {
 
     /// Fetch in a process with the variables `env`, with git or gitperoxide.
     fn in_process(&self, own: bool, env: &[(&str, &str)]) -> bool {
+        self.output_of_process(own, env).status.success()
+    }
+
+    /// As [`Fixture::in_process()`], with what the process wrote.
+    fn output_of_process(&self, own: bool, env: &[(&str, &str)]) -> std::process::Output {
         let mut cmd = if own {
             let mut cmd = Command::new(std::env::current_exe().expect("this program"));
             cmd.args(["--exact", "fetch_in_a_process", "--nocapture"]);
@@ -146,7 +151,7 @@ impl Fixture {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        out.status.success()
+        out
     }
 }
 
@@ -190,7 +195,6 @@ fn fetch_in_a_process() {
     let interrupt = AtomicBool::new(false);
     if let Ok(url) = std::env::var(CLONE_URL) {
         clone::prepare(url.as_str().into(), "cloned")
-            .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
             .execute(&mut gix::progress::Discard, &interrupt)
             .expect("clone");
         return;
@@ -204,7 +208,6 @@ fn fetch_in_a_process() {
             .expect("write to the snapshot");
     }
     fetch::prepare(&repo, "origin".into())
-        .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
         .execute(&mut gix::progress::Discard, &interrupt)
         .expect("fetch");
 }
@@ -329,7 +332,7 @@ fn verification_can_be_turned_off() {
     f.configure("[http]\nsslVerify = false");
     f.own(|prepare| {
         prepare.with_http_client(Box::new(|builder| {
-            Ok(builder.no_proxy().tls_danger_accept_invalid_certs(false))
+            Ok(builder.tls_danger_accept_invalid_certs(false))
         }))
     })
     .expect_err("the name is verified");
@@ -456,7 +459,6 @@ fn an_override_counts_more_than_the_variable() {
             .config_overrides([format!("gitoxide.http.sslNoVerify={value}")]);
         let repo = gix::open_opts(&f.client.path, options).expect("open repository");
         fetch::prepare(&repo, "origin".into())
-            .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
             .execute(&mut gix::progress::Discard, &AtomicBool::new(false))
     };
     fetch_with("false").expect_err("verification stays on");
@@ -806,16 +808,25 @@ fn settings_written_to_the_snapshot_count_with_any_variable() {
     }
 }
 
-/// The client would take the settings for the proxy too. The test turns proxies off itself, so that
-/// only the refusal makes it fail.
+/// The client would take the settings for the proxy too. No proxy answers here, but only one over
+/// https is refused.
 #[test]
 fn settings_are_refused_with_a_proxy_over_https() {
     let config = "[http]\nsslCAInfo = tls/ca.crt";
     let f = Fixture::new(Kind::Usual);
-    for (proxy, expected) in [("https://127.0.0.1:1", false), ("http://127.0.0.1:1", true)] {
+    for (proxy, expected) in [("https://127.0.0.1:1", true), ("http://127.0.0.1:1", false)] {
         let env = [("https_proxy", proxy)];
-        let success = f.with(config, |f| f.in_process(true, &env));
-        assert_eq!(success, expected, "{proxy}");
+        let out = f.with(config, |f| f.output_of_process(true, &env));
+        assert!(!out.status.success(), "{proxy}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let refused = err.contains("with a proxy over https");
+        assert_eq!(refused, expected, "{proxy}: {err}");
+        // The other one is followed, and cannot be reached.
+        assert_eq!(
+            err.contains("tcp connect error"),
+            !expected,
+            "{proxy}: {err}"
+        );
     }
 }
 

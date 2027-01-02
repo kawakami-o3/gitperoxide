@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use gitperoxide::checkout;
 use gitperoxide_testsuite::driver::{
-    CheckoutResult, Driver, GitCli, Gitperoxide, Mode, Refusal, checkout_with_gitperoxide,
+    CheckoutResult, Driver, GitCli, Gitperoxide, Mode, Refusal, checkout_with_gitperoxide, open,
 };
 use gitperoxide_testsuite::git::{self, EntryKind, Format};
 use gitperoxide_testsuite::local_changes;
@@ -92,6 +92,10 @@ impl Repo {
 
     fn git(&self, args: &[&str]) -> String {
         git::run(&self.path, args)
+    }
+
+    fn head_commit(&self) -> String {
+        self.git(&["rev-parse", "HEAD"])
     }
 
     /// The paths whose entry is the same in both trees.
@@ -1221,34 +1225,21 @@ fn sparse_checkouts_are_not_supported() {
     });
 }
 
-/// git built without Rust refuses to work in such a repository ("compatibility hash algorithm
-/// support requires Rust"), so the state is compared without it.
+/// gix does not open such a repository. git built without Rust refuses to work in it
+/// ("compatibility hash algorithm support requires Rust").
 #[test]
-fn compat_object_formats_are_not_supported() {
+fn repositories_with_a_compat_object_format_are_not_opened() {
     for format in Format::ALL {
-        for mode in Mode::ALL {
-            let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
-            let other = match format {
-                Format::Sha1 => "sha256",
-                Format::Sha256 => "sha1",
-            };
-            repo.git(&["config", "core.repositoryFormatVersion", "1"]);
-            repo.git(&["config", "extensions.compatObjectFormat", other]);
-            let git_dir = repo.path.join(".git");
-            let read = |name: &str| std::fs::read(git_dir.join(name)).ok();
-            let (index, head, worktree) =
-                (read("index"), read("HEAD"), snapshot::worktree(&repo.path));
-
-            let result = checkout_with_gitperoxide(&repo.path, &repo.target_commit, mode, false);
-            assert!(
-                matches!(&result, Err(checkout::Error::Unsupported(message)) if message.contains("compatObjectFormat")),
-                "{mode:?}: unexpected result {result:?}"
-            );
-            assert_eq!(read("index"), index);
-            assert_eq!(read("HEAD"), head);
-            assert!(!git_dir.join("index.lock").exists());
-            assert_eq!(snapshot::worktree(&repo.path), worktree);
-        }
+        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
+        let other = match format {
+            Format::Sha1 => "sha256",
+            Format::Sha256 => "sha1",
+        };
+        repo.git(&["config", "core.repositoryFormatVersion", "1"]);
+        repo.git(&["config", "extensions.compatObjectFormat", other]);
+        let options = gitperoxide::gix::open::Options::isolated();
+        let err = gitperoxide::gix::open_opts(&repo.path, options).expect_err("refused");
+        assert!(format!("{err:?}").contains("compatObjectFormat"), "{err:?}");
     }
 }
 
@@ -1261,11 +1252,6 @@ fn conversions_are_not_supported() {
             "new ident\n",
             &[][..],
             "the 'ident' attribute of 'new', whose blob has '$Id:' in it",
-        ),
-        (
-            "new ident=x\n",
-            &[],
-            "the 'ident' attribute of 'new' with a value",
         ),
         (
             "new working-tree-encoding=UTF-16\n",
@@ -1551,54 +1537,198 @@ fn removing_gitattributes_while_writing_below_is_not_supported() {
     );
 }
 
-/// gix gives `info/attributes` lower precedence than `.gitattributes` files, unlike git.
+/// `info/attributes` takes precedence over the `.gitattributes` files.
 #[test]
-fn info_attributes_are_not_supported() {
-    unsupported(
-        "which gix applies with lower precedence than git",
-        |format| {
-            let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
-            repo.write(".git/info/attributes", "*.txt -text\n");
-            repo
-        },
-    );
+fn info_attributes_take_precedence() {
+    compare_success(|format| {
+        let target = [
+            (File, ".gitattributes", "*.txt -text\n*.raw text eol=crlf\n"),
+            (File, "a.txt", "a\n"),
+            (File, "b.raw", "b\n"),
+            (File, "c", "c\n"),
+        ];
+        let repo = Repo::new(format, BASE, &target);
+        repo.write(".git/info/attributes", "*.txt text eol=crlf\n*.raw -text\n");
+        repo
+    });
 }
 
 /// A linked worktree uses the `info/attributes` of the repository it belongs to.
 #[test]
-fn info_attributes_of_the_main_repository_are_not_supported_in_linked_worktrees() {
-    for format in Format::ALL {
-        for mode in Mode::ALL {
-            let main = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
-            main.write(".git/info/attributes", "*.txt -text\n");
-            let linked = main.path.with_file_name("linked");
-            main.git(&[
-                "worktree",
-                "add",
-                "--quiet",
-                "--detach",
-                linked.to_str().expect("temporary paths are UTF-8"),
-                "HEAD",
-            ]);
-            assert!(!linked.join(".git").is_dir());
-            let repo = Repo {
-                _dir: tempfile::tempdir().expect("create temporary directory"),
-                path: linked,
-                head: main.head.clone(),
-                target: main.target.clone(),
-                target_commit: main.target_commit.clone(),
-                target_tree: main.target_tree.clone(),
+fn linked_worktrees_use_the_info_attributes_of_the_main_repository() {
+    compare_success(|format| {
+        let main = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
+        main.write(".git/info/attributes", "a text eol=crlf\n");
+        let linked = main.path.with_file_name("linked");
+        main.git(&[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            linked.to_str().expect("temporary paths are UTF-8"),
+            "HEAD",
+        ]);
+        assert!(!linked.join(".git").is_dir());
+        Repo {
+            path: linked,
+            ..main
+        }
+    });
+}
+
+/// `info/attributes` can be a symbolic link to a tracked file. Which rules git applies if the
+/// checkout changes that file depends on the order of the paths.
+#[cfg(unix)]
+#[test]
+fn files_that_info_attributes_leads_to_are_not_changed() {
+    let crlf = "*.txt text eol=crlf\n";
+    for name in ["attrs", "zattrs"] {
+        for rules in [Some("*.txt text eol=lf\n"), None, Some(crlf)] {
+            let setup = |format| {
+                let head = [(File, "f.txt", "one\n"), (File, name, crlf)];
+                let mut target = vec![(File, "f.txt", "two\n")];
+                target.extend(rules.map(|rules| (File, name, rules)));
+                let repo = Repo::new(format, &head, &target);
+                let info = repo.path.join(".git/info");
+                std::fs::create_dir_all(&info).expect("create a directory");
+                std::os::unix::fs::symlink(Path::new("../..").join(name), info.join("attributes"))
+                    .expect("create a symbolic link");
+                repo
             };
-            let main_attributes = std::fs::canonicalize(main.path.join(".git/info/attributes"))
-                .expect("the file exists");
-            let reason = format!("attributes in {}", main_attributes.display());
-            refused(
-                &repo,
-                &repo.target_commit,
-                mode,
-                false,
-                |err| matches!(err, checkout::Error::Unsupported(message) if message.contains(&reason)),
-            );
+            if rules == Some(crlf) {
+                compare_success(setup);
+            } else {
+                unsupported("info/attributes", setup);
+            }
+        }
+    }
+}
+
+/// git and gix read a file with lines that are too long differently.
+#[test]
+fn info_attributes_with_long_lines_are_not_supported() {
+    let long = format!("a{} text\n", "x".repeat(2100));
+    unsupported("info", |format| {
+        let repo = Repo::new(format, BASE, &[(File, "a", "changed\n")]);
+        repo.write(".git/info/attributes", &long);
+        repo
+    });
+}
+
+/// An attribute `ident` with a value expands nothing.
+#[test]
+fn ident_with_a_value_does_not_apply() {
+    compare_success(|format| {
+        let target = [
+            (File, ".gitattributes", "new ident=x\n"),
+            (File, "new", "new $Id: abc $ $Id$\n"),
+        ];
+        Repo::new(format, BASE, &target)
+    });
+}
+
+/// Objects that git packs while the application has the repository open are found at once, also
+/// right after another object was looked for in vain.
+#[test]
+fn objects_packed_by_another_process_are_found() {
+    for format in Format::ALL {
+        let repo = Repo::new(format, BASE, BASE);
+        let mut opened = open(&repo.path);
+        // However long the test takes, `opened` itself does not look for new packs.
+        opened.objects.refresh = gitperoxide::gix::odb::store::RefreshMode::AfterDuration(
+            std::time::Duration::from_secs(3600),
+        );
+        let none = gitperoxide::gix::ObjectId::null(opened.object_hash());
+        assert!(!opened.has_object(none).expect("looked for"));
+        let tree = git::tree(&repo.path, &[(File, "a", "packed\n")]);
+        let commit = git::commit_tree(&repo.path, &tree, &[&repo.head_commit()], "packed");
+        repo.git(&["update-ref", "refs/heads/packed", &commit]);
+        repo.git(&["repack", "-a", "-d", "-q"]);
+        let target = gitperoxide::gix::ObjectId::from_hex(commit.as_bytes()).expect("an id");
+        assert!(!opened.has_object(target).expect("looked for"));
+        checkout::tree(&opened, target, checkout::Mode::Safe)
+            .execute(
+                &mut gitperoxide::gix::progress::Discard,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("checked out");
+        let content = std::fs::read_to_string(repo.path.join("a")).expect("read a file");
+        assert_eq!(content, "packed\n");
+    }
+}
+
+/// A file that cannot be read counts as changed. If its metadata does not tell that it is
+/// unchanged, as it is as new as the index, the index says so.
+#[cfg(unix)]
+#[test]
+fn files_that_cannot_be_read_are_marked_in_the_index() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for racy in [false, true] {
+        let size = [true, false].map(|by_git| {
+            let config = &[("core.trustCTime", "false")];
+            let target = [
+                (File, "a", "a\n"),
+                (File, "dir/b", "new\n"),
+                (File, "dir/sub/c", "c\n"),
+            ];
+            let repo = Repo::configured(Format::Sha1, config, BASE, &target);
+            let file = repo.path.join("a");
+            let now = std::time::SystemTime::now();
+            let offset = std::time::Duration::from_secs(60);
+            let time = if racy { now + offset } else { now - offset };
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .and_then(|file| file.set_modified(time))
+                .expect("set the time");
+            repo.git(&["update-index", "--refresh"]);
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o0)).expect("set the mode");
+            if std::fs::read(&file).is_ok() {
+                // Permissions do not apply to root.
+                return None;
+            }
+            if by_git {
+                repo.git(&["read-tree", "-m", "-u", "HEAD", &repo.target_commit]);
+            } else {
+                checkout_with_gitperoxide(&repo.path, &repo.target_commit, Mode::Safe, false)
+                    .expect("checked out");
+            }
+            let entry = repo.git(&["ls-files", "--debug", "a"]);
+            let size = entry.lines().find(|line| line.contains("size:"));
+            Some(size.expect("a size").to_owned())
+        });
+        assert_eq!(size[0], size[1], "racy: {racy}");
+        if let Some(size) = &size[0] {
+            assert_eq!(size.contains("size: 0"), racy, "{size}");
+        }
+    }
+}
+
+/// Nothing is written or removed below a junction, and the checkout fails before it changes
+/// anything.
+#[cfg(windows)]
+#[test]
+fn files_below_a_junction_are_not_touched() {
+    let changed: &[Entry<'_>] = &[(File, "a", "new\n"), (File, "dir/b", "new\n")];
+    let removed: &[Entry<'_>] = &[(File, "a", "new\n")];
+    for target in [changed, removed] {
+        let head = [(File, "a", "a\n"), (File, "dir/b", "b\n")];
+        for mode in Mode::ALL {
+            let repo = Repo::new(Format::Sha1, &head, target);
+            let outside = repo.path.with_file_name("outside");
+            std::fs::rename(repo.path.join("dir"), &outside).expect("move the directory");
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J", "dir", "..\\outside"])
+                .current_dir(&repo.path)
+                .output()
+                .expect("run mklink");
+            assert!(made.status.success(), "{made:?}");
+            refused(&repo, &repo.target_commit, mode, false, |err| {
+                matches!(err, checkout::Error::Unsupported(_))
+            });
+            let content = std::fs::read_to_string(outside.join("b")).expect("read a file");
+            assert_eq!(content, "b\n");
         }
     }
 }
@@ -2376,13 +2506,11 @@ scenarios! {
         ours_unsupported(), ours_unsupported();
     co6_remove_staged_attributes_below: "co6_remove_staged_attributes_below" =>
         ok(), ours_unsupported();
-    co6_autocrlf_without_value: "co6_autocrlf_without_value" =>
-        ours_unsupported(), ours_unsupported();
-    co6_autocrlf_upper_input: "co6_autocrlf_upper_input" => ours_unsupported(), ours_unsupported();
-    co6_safecrlf_without_value: "co6_safecrlf_without_value" =>
-        ours_unsupported(), ours_unsupported();
-    co6_eol_bogus: "co6_eol_bogus" => ours_unsupported(), ours_unsupported();
-    co6_eol_without_value: "co6_eol_without_value" => ours_unsupported(), ours_unsupported();
+    co6_autocrlf_without_value: "co6_autocrlf_without_value" => ok(), ok();
+    co6_autocrlf_upper_input: "co6_autocrlf_upper_input" => ok(), ok();
+    co6_safecrlf_without_value: "co6_safecrlf_without_value" => ok(), ok();
+    co6_eol_bogus: "co6_eol_bogus" => ok(), ok();
+    co6_eol_without_value: "co6_eol_without_value" => ok(), ok();
     co6_long_line_2048: "co6_long_line_2048" => ours_unsupported(), ours_unsupported();
     co6_long_line_2048_crlf: "co6_long_line_2048_crlf" => ours_unsupported(), ours_unsupported();
     co6_long_line_2048_worktree: "co6_long_line_2048_worktree" =>

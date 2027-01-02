@@ -179,8 +179,10 @@ impl Fixture {
                     method: request.method,
                     path: request.path,
                     host: self.label(server, &request.host),
+                    // After a redirect to another server, gix sends the header without a value.
                     scheme: request
                         .authorization
+                        .filter(|value| !value.is_empty())
                         .map(|value| value.split(' ').next().unwrap_or_default().to_owned()),
                 });
             }

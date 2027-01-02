@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::net::{IpAddr, Ipv6Addr};
 
 use gix::bstr::{BStr, BString, ByteSlice};
+use gix::protocol::transport::client::blocking_io::http;
 
 use super::{Failure, Given, given};
 use crate::remote_config::{self, Remote};
@@ -185,8 +186,7 @@ impl Collected {
 
 /// The proxy of a connection.
 ///
-/// This does not have the types of the HTTP client, except in [`Settings::apply()`]. There is no
-/// `Debug`, as it has a password.
+/// There is no `Debug`, as it has a password.
 pub(crate) struct Settings {
     way: Way,
     no_proxy: NoProxy,
@@ -211,7 +211,41 @@ pub(crate) enum Use {
     Redirects,
 }
 
+/// The proxy that an application chooses, whatever the settings of git say.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Proxy {
+    /// Connect without a proxy.
+    Direct,
+    /// Connect through the proxy with this URL, in any form that `http.proxy` can have.
+    Url(String),
+}
+
+/// The URL may have a password, so it is not shown.
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Proxy::Direct => "Direct",
+            Proxy::Url(_) => "Url(..)",
+        })
+    }
+}
+
 impl Settings {
+    /// Those of what the application chose.
+    pub(crate) fn of(proxy: &Proxy) -> Result<Settings, Failure> {
+        Ok(Settings {
+            way: match proxy {
+                Proxy::Direct => Way::Direct,
+                Proxy::Url(url) => Way::Proxy(Server::parse(
+                    "the proxy of the application",
+                    url.as_str().into(),
+                )?),
+            },
+            no_proxy: NoProxy::default(),
+            only_basic: false,
+        })
+    }
+
     /// What a proxy to which the connection is over TLS is used for, if `url` is that of the
     /// remote.
     pub(crate) fn over_tls(&self, url: &gix::Url) -> Option<Use> {
@@ -248,23 +282,20 @@ impl Settings {
         }
     }
 
-    /// Have the client use this proxy and no other, neither of the environment nor of the system.
-    pub(crate) fn apply(
-        &self,
-        builder: reqwest::blocking::ClientBuilder,
-    ) -> reqwest::blocking::ClientBuilder {
-        let builder = builder.no_proxy();
-        let (server, only_https) = match &self.way {
-            Way::Direct => return builder,
-            Way::Proxy(server) => (server, false),
-            Way::Redirected(server) => (server, true),
+    /// Have gix use this proxy and no other. It sets the proxy of the client by itself, after the
+    /// client was configured.
+    pub(crate) fn set(&self, options: &mut http::Options) {
+        let (proxy, https) = match &self.way {
+            Way::Direct => (Some(String::new()), None),
+            Way::Proxy(server) => (Some(server.url()), None),
+            Way::Redirected(server) => (None, Some(server.url())),
         };
-        let proxy = server.url();
-        let no_proxy = self.no_proxy.clone();
-        builder.proxy(reqwest::Proxy::custom(move |to| {
-            let direct = (only_https && to.scheme() != "https") || no_proxy.has(to);
-            (!direct).then(|| proxy.clone())
-        }))
+        options.proxy = proxy;
+        options.proxy_fallback = http::options::ProxyFallback {
+            https,
+            ..Default::default()
+        };
+        options.no_proxy = Some(self.no_proxy.for_client());
     }
 }
 
@@ -379,8 +410,11 @@ impl Server {
             host,
             login,
         };
-        // A name made of numbers that is no address, for example.
-        if reqwest::Url::parse(&server.url()).is_err() {
+        // A name made of numbers that is no address, for example. gix reads the URL before the
+        // client does.
+        let is_read = gix::url::parse(server.url().as_str())
+            .is_ok_and(|url| reqwest::Proxy::all(url.to_bstring().to_string()).is_ok());
+        if !is_read {
             return Err(invalid("has an invalid host"));
         }
         match server.is_too_long() {
@@ -470,29 +504,67 @@ impl NoProxy {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         let address = bare.parse::<IpAddr>().ok();
         let name = host.strip_suffix('.').unwrap_or(host);
+        self.items().any(|item| match address {
+            Some(address) => matches_address(address, item),
+            None => matches_name(name.as_bytes(), item),
+        })
+    }
+
+    fn items(&self) -> impl Iterator<Item = &[u8]> {
         let is_blank = |byte: &u8| matches!(byte, b' ' | b'\t');
-        let mut rest = list;
-        loop {
-            rest = &rest[rest.iter().take_while(|byte| is_blank(byte)).count()..];
-            let end = rest
+        let skip = |rest: &mut &[u8], skips: &dyn Fn(&u8) -> bool| {
+            *rest = &rest[rest.iter().take_while(|byte| skips(byte)).count()..];
+        };
+        let mut rest = Some(self.0.as_bytes());
+        std::iter::from_fn(move || {
+            let mut after = rest.take()?;
+            skip(&mut after, &is_blank);
+            let end = (after
                 .iter()
-                .position(|byte| is_blank(byte) || *byte == b',')
-                .unwrap_or(rest.len());
-            let (item, after) = rest.split_at(end);
-            let matched = match address {
-                Some(address) => matches_address(address, item),
-                None => matches_name(name.as_bytes(), item),
-            };
-            if matched {
-                return true;
-            }
+                .position(|byte| is_blank(byte) || *byte == b','))
+            .unwrap_or(after.len());
+            let item;
+            (item, after) = after.split_at(end);
             // What follows a blank is another item only after a comma.
-            rest = &after[after.iter().take_while(|byte| is_blank(byte)).count()..];
-            if rest.first() != Some(&b',') {
-                return false;
+            skip(&mut after, &is_blank);
+            if after.first() == Some(&b',') {
+                skip(&mut after, &|byte| *byte == b',');
+                rest = Some(after);
             }
-            rest = &rest[rest.iter().take_while(|byte| **byte == b',').count()..];
+            Some(item)
+        })
+    }
+
+    /// The list with which the client, which reads it in another way, finds the same hosts.
+    fn for_client(&self) -> String {
+        if self.0 == "*" {
+            return "*".into();
         }
+        let mut items = Vec::new();
+        for item in self.items() {
+            let Ok(item) = std::str::from_utf8(item) else {
+                continue;
+            };
+            match network(item) {
+                Some((address, None)) => items.push(address.to_string()),
+                Some((address, Some(bits))) => {
+                    if bits <= width(address) {
+                        items.push(format!("{address}/{bits}"));
+                    }
+                }
+                None => {
+                    let name = item.strip_suffix('.').unwrap_or(item);
+                    let name = name.strip_prefix('.').unwrap_or(name);
+                    // The client takes `*` for any host, and a dot at the start for one more label.
+                    // An address with a dot after it is none for curl.
+                    let differs = name == "*" || name.starts_with('.') || network(name).is_some();
+                    if !name.is_empty() && !differs {
+                        items.extend([name.to_owned(), format!("{name}.")]);
+                    }
+                }
+            }
+        }
+        items.join(",")
     }
 }
 
@@ -510,18 +582,43 @@ fn matches_name(name: &[u8], item: &[u8]) -> bool {
 
 /// Whether `address` is `item` or in the network that it names.
 fn matches_address(address: IpAddr, item: &[u8]) -> bool {
-    let Ok(item) = std::str::from_utf8(item) else {
+    let Some((network, bits)) = std::str::from_utf8(item).ok().and_then(network) else {
         return false;
     };
+    let number = |address| match address {
+        IpAddr::V4(address) => u32::from(address).into(),
+        IpAddr::V6(address) => u128::from(address),
+    };
+    let width = width(network);
+    address.is_ipv4() == network.is_ipv4()
+        && match bits {
+            None => address == network,
+            Some(bits) if bits <= width => {
+                number(address) >> (width - bits) == number(network) >> (width - bits)
+            }
+            Some(_) => false,
+        }
+}
+
+/// The number of bits of an address.
+fn width(address: IpAddr) -> u32 {
+    match address {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    }
+}
+
+/// The address that `item` has, and how many of its bits count if not all do.
+fn network(item: &str) -> Option<(IpAddr, Option<u32>)> {
     let (network, bits) = match item.split_once('/') {
-        // curl reads the number with `atoi`.
+        // curl reads the number with `atoi`, and takes none for all bits.
         Some((network, bits)) => {
             let bits = bits.strip_prefix('+').unwrap_or(bits);
             let end = bits.bytes().take_while(u8::is_ascii_digit).count();
             match (bits.starts_with('-'), bits[..end].parse::<u32>()) {
-                (false, Ok(bits)) => (network, Some(bits)),
+                (false, Ok(bits)) => (network, (bits != 0).then_some(bits)),
                 (false, Err(_)) if end == 0 => (network, None),
-                _ => return false,
+                _ => return None,
             }
         }
         None => (item, None),
@@ -530,17 +627,7 @@ fn matches_address(address: IpAddr, item: &[u8]) -> bool {
         .strip_prefix('[')
         .and_then(|network| network.strip_suffix(']'))
         .unwrap_or(network);
-    let (address, network, width) = match (address, network.parse()) {
-        (IpAddr::V4(a), Ok(IpAddr::V4(b))) => (u32::from(a).into(), u32::from(b).into(), 32),
-        (IpAddr::V6(a), Ok(IpAddr::V6(b))) => (u128::from(a), u128::from(b), 128),
-        _ => return false,
-    };
-    match bits {
-        // curl takes no bits for all of them.
-        None | Some(0) => address == network,
-        Some(bits) if bits <= width => address >> (width - bits) == network >> (width - bits),
-        Some(_) => false,
-    }
+    Some((network.parse().ok()?, bits))
 }
 
 #[cfg(test)]

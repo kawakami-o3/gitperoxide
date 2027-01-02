@@ -57,7 +57,7 @@ fn proxies_are_read_as_git_and_curl_read_them() {
     ] {
         let url = read(value);
         assert_eq!(url, expected, "{value}");
-        // The client reads what is accepted, twice.
+        // gix and the client read what is accepted.
         if url.contains("://") {
             reqwest::Proxy::all(&url).expect("a proxy");
             let parsed: reqwest::Url = url.parse().expect("a URL");
@@ -154,9 +154,96 @@ fn hosts_without_a_proxy_are_those_of_curl() {
         ("[::1]", "::1/128", true),
         ("[::1]", "0:0:0:0:0:0:0:1", true),
     ] {
-        let found = NoProxy(list.into()).matches(host);
-        assert_eq!(found, direct, "{host} {list:?}");
+        let list = NoProxy(list.into());
+        assert_eq!(list.matches(host), direct, "{host} {list:?}");
+        assert_eq!(client_finds(&list, host), direct, "{host} {list:?}");
     }
+}
+
+/// Whether gix connects to `host` without a proxy (`bypasses_proxy()` in gix-transport).
+fn client_finds(list: &NoProxy, host: &str) -> bool {
+    let list = list.for_client();
+    let uri = format!("http://{host}").parse().expect("a URI");
+    list == "*"
+        || hyper_util::client::proxy::matcher::Matcher::builder()
+            .all("http://proxy.invalid")
+            .no(list)
+            .build()
+            .intercept(&uri)
+            .is_none()
+}
+
+#[test]
+fn the_client_finds_the_same_hosts_without_a_proxy() {
+    const HOSTS: &[&str] = &[
+        "a",
+        "b.a",
+        "c.b.a",
+        "xa",
+        "a.",
+        "b.a.",
+        "1.2.3.4",
+        "1.2.3.5",
+        "1.2.200.1",
+        "[::1]",
+        "[1:2::3]",
+        "[::ffff:1.2.3.4]",
+    ];
+    const PARTS: &[&str] = &[
+        "a",
+        "b.a",
+        "A",
+        "x",
+        "1.2.3.4",
+        "1.2",
+        "::1",
+        "[::1]",
+        "1:2::",
+        "[1:2::3]",
+        "1:2:0::3",
+        "::ffff:1.2.3.4",
+        ".",
+        "*",
+        ",",
+        ",",
+        ",",
+        " ",
+        "\t",
+        "/",
+        "/0",
+        "/8",
+        "/24",
+        "/32",
+        "/33",
+        "/128",
+        "/129",
+        "/+8",
+        "/-1",
+        "/8x",
+        "/08",
+        ":80",
+        "http://",
+        ";",
+        "\u{e9}",
+    ];
+    let mut state = 1_u64;
+    let mut random = |below: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % below
+    };
+    let mut direct = 0;
+    for _ in 0..200_000 {
+        let count = 1 + random(7);
+        let list: String = (0..count).map(|_| PARTS[random(PARTS.len())]).collect();
+        let list = NoProxy(list.into());
+        let host = HOSTS[random(HOSTS.len())];
+        let expected = list.matches(host);
+        assert_eq!(client_finds(&list, host), expected, "{host} {list:?}");
+        direct += usize::from(expected);
+    }
+    assert!(direct > 5_000, "{direct}");
 }
 
 /// The way from `url` with the settings `text`, overrides and variables: `-` for a direct one,

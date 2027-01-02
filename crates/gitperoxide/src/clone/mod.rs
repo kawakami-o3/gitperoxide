@@ -134,6 +134,7 @@ use crate::connection::{self, Credentials, Purpose};
 use crate::fetch::map::{self, InFetchHead, Mapping};
 use crate::fetch::{self, Plan, Receiver, Source, check_interrupt, connected, receive};
 use crate::http_settings::Context;
+pub use crate::http_settings::proxy::Proxy;
 use crate::ref_update::{Resolved, Writer, without_replacements, write_new_packed_refs};
 use crate::remote_config::Tags;
 use crate::shallow::Boundary;
@@ -204,7 +205,7 @@ pub fn prepare(url: &BStr, directory: impl Into<PathBuf>) -> Prepare {
         options: gix::open::Options::default(),
         skip_hooks: false,
         skip_tls_settings: false,
-        skip_proxy_settings: false,
+        proxy: None,
         run_filters: false,
     }
 }
@@ -218,7 +219,7 @@ pub struct Prepare {
     options: gix::open::Options,
     skip_hooks: bool,
     skip_tls_settings: bool,
-    skip_proxy_settings: bool,
+    proxy: Option<Proxy>,
     run_filters: bool,
 }
 
@@ -259,10 +260,10 @@ impl Prepare {
         self
     }
 
-    /// Neither follow nor refuse git's settings of proxies, as
-    /// [`fetch::Prepare::skip_proxy_settings()`](crate::fetch::Prepare::skip_proxy_settings) does.
-    pub fn skip_proxy_settings(mut self, skip: bool) -> Self {
-        self.skip_proxy_settings = skip;
+    /// Use `proxy` instead of the one of git's settings, as
+    /// [`fetch::Prepare::proxy()`](crate::fetch::Prepare::proxy()) does.
+    pub fn proxy(mut self, proxy: Proxy) -> Self {
+        self.proxy = Some(proxy);
         self
     }
 
@@ -330,7 +331,7 @@ impl Prepare {
             options,
             skip_hooks,
             skip_tls_settings,
-            skip_proxy_settings,
+            proxy,
             run_filters,
         } = self;
         let url = url.as_bstr();
@@ -364,7 +365,7 @@ impl Prepare {
         let context = Context {
             base: None,
             skip_tls: skip_tls_settings,
-            skip_proxy: skip_proxy_settings,
+            proxy: proxy.as_ref(),
             remote: Some(&remote),
         };
         let target = fetch::target(&repo, fetch_url, &context)?;

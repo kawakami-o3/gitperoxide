@@ -1,10 +1,10 @@
 //! Whether git may pair the files that were renamed in another way than gix.
 //!
 //! git leaves out sources that the other side did not change, and prefers destinations in the
-//! directory that most files of a directory moved to. gix does neither, so where several files are
-//! similar to each other, the two may take different ones for the same file. A merge then puts a
-//! change into another file, or misses a conflict. Such merges are refused where the pairs are not
-//! the only possible ones.
+//! directory that most files of a directory moved to. gix does so in fewer cases, so where several
+//! files are similar to each other, the two may take different ones for the same file. A merge then
+//! puts a change into another file, or misses a conflict. Such merges are refused where the pairs
+//! are not the only possible ones.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -116,13 +116,9 @@ fn kind(mode: EntryMode) -> EntryKind {
 }
 
 /// Looks for similar files.
-pub(super) struct Search<'a, 'b> {
+pub(super) struct Search<'a> {
     pub(super) repo: &'a gix::Repository,
     pub(super) diff: &'a mut gix::diff::blob::Platform,
-    /// The attributes that [`Self::diff`] uses.
-    pub(super) attributes: &'a mut gix::AttributeStack<'b>,
-    /// The diff drivers of the configuration.
-    pub(super) diff_drivers: &'a HashSet<BString>,
     pub(super) should_interrupt: &'a AtomicBool,
 }
 
@@ -148,7 +144,7 @@ impl tracker::Change for Candidate {
     }
 }
 
-impl Search<'_, '_> {
+impl Search<'_> {
     /// Each of `destinations` that is similar to any of `sources`, with one of those.
     ///
     /// gix compares them, as another measure would differ from that of the merge close to the
@@ -200,6 +196,9 @@ impl Search<'_, '_> {
                 &self.repo.objects,
                 |_| Ok::<(), std::convert::Infallible>(()),
                 Default::default(),
+                // With the hints of a merge, fewer files would be compared.
+                None,
+                |_, _, err| Err(err),
             )
             .map_err(Error::objects)?;
         Ok(found)
@@ -292,14 +291,6 @@ impl Search<'_, '_> {
         if wanted.is_empty() {
             return Ok(None);
         }
-        for file in gone.iter().chain(&new) {
-            if self.is_text_to_gix_only(file)? {
-                return Ok(Some(
-                    "a renamed binary file with CRLF line ends, whose attribute diff names a \
-                     driver that is not configured",
-                ));
-            }
-        }
         // git counts without the sources that are not relevant, so only gix may leave out the
         // comparison.
         let is_over_limit = product > u64::from(limit) * u64::from(limit);
@@ -307,30 +298,6 @@ impl Search<'_, '_> {
             "renamed files of which several are similar to each other, so that it is not certain \
              which became which",
         ))
-    }
-
-    /// Whether gix compares a file as text that git takes for binary, and the two differ on how
-    /// similar it is to others: CR before LF counts in binary files only. gix takes any value of
-    /// the attribute `diff` for text, and git looks at the content if there is no driver of that
-    /// name.
-    fn is_text_to_gix_only(&mut self, (path, (mode, id)): &File<'_>) -> Result<bool, Error> {
-        if kind(*mode) != EntryKind::Blob {
-            return Ok(false);
-        }
-        let mut found = self.attributes.selected_attribute_matches(["diff"]);
-        self.attributes
-            .at_entry(path.as_bstr(), None)
-            .map_err(Error::objects)?
-            .matching_attributes(&mut found);
-        let state = found.iter_selected().next().map(|m| m.assignment.state);
-        let Some(gix::attrs::StateRef::Value(name)) = state else {
-            return Ok(false);
-        };
-        if self.diff_drivers.contains(name.as_bstr()) {
-            return Ok(false);
-        }
-        let data = &self.repo.find_object(*id).map_err(Error::objects)?.data;
-        Ok(data[..data.len().min(8000)].contains(&0) && data.contains_str("\r\n"))
     }
 
     /// Whether any of `wanted`, which are among `gone`, is similar to several of `new`, or to one

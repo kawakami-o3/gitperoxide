@@ -116,7 +116,6 @@ fn outcomes_tell_what_was_made() {
         // It can be used at once.
         f.srv.commit("refs/heads/main", "c3");
         let fetched = fetch::prepare(&repo, "up".into())
-            .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
             .execute(&mut gix::progress::Discard, &AtomicBool::new(false));
         assert!(fetched.expect("fetched").is_complete());
     }
@@ -322,7 +321,6 @@ fn interrupted_clones_leave_nothing() {
     let run = |f: &Fixture, interrupt: &AtomicBool| {
         gitperoxide::clone::prepare(f.url().as_str().into(), f.path())
             .with_open_options(options(&[]))
-            .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
             .execute(&mut gix::progress::Discard, interrupt)
     };
     let err = f.assert_leaves_nothing("at first", |_| {}, |f| run(f, &AtomicBool::new(true)));
@@ -362,7 +360,6 @@ fn clones_interrupted_before_the_checkout_leave_nothing() {
             let _done = SetOnDrop(&done);
             gitperoxide::clone::prepare(f.url().as_str().into(), f.path())
                 .with_open_options(options(&[]))
-                .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
                 .execute(&mut gix::progress::Discard, &interrupt)
         });
         match result {
@@ -485,7 +482,7 @@ fn directories_removed_while_connecting_are_not_made_again() {
     let result = clone(&f.url(), &f.path(), &[], |prepare| {
         prepare.with_http_client(Box::new(move |builder| {
             let _ = std::fs::remove_dir_all(&path);
-            Ok(builder.no_proxy())
+            Ok(builder)
         }))
     });
     assert!(matches!(result, Err(Error::Destination(_))), "{result:?}");
@@ -1024,7 +1021,7 @@ fn child_refused_clone() {
         prepare.with_open_options(gix::open::Options::default())
     });
     assert!(
-        matches!(&result, Err(Error::Unsupported(what)) if what.contains("another URL")),
+        matches!(&result, Err(Error::Create(err)) if format!("{err:?}").contains("hasconfig")),
         "{result:?}"
     );
     assert!(!directory.exists());

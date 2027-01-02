@@ -914,7 +914,6 @@ fn the_shallow_boundary_is_read_again_whatever_its_time() {
         .and_then(|file| file.set_modified(time))
         .expect("set the time");
     pull::fast_forward(&repo, pull::Mode::Safe)
-        .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
         .execute(&mut gix::progress::Discard, &AtomicBool::new(false))
         .expect("pulled");
     assert_eq!(client.id("HEAD"), srv.id("main"));

@@ -2,7 +2,7 @@
 //! `ident`, done by gix's filter pipeline without filter drivers, and the checks that keep them
 //! the same as git's.
 //!
-//! git 2.98 and gix 0.91 convert the same way for `text`, `eol`, `crlf`, `core.autocrlf`,
+//! git 2.98 and gix 0.92 convert the same way for `text`, `eol`, `crlf`, `core.autocrlf`,
 //! `core.eol` and `ident`, except for the cases these checks refuse: filter drivers, which are
 //! never run, `working-tree-encoding`, an `ident` blob that has `$Id:` in it, and settings and
 //! attribute files that git reads in another way than gix.
@@ -65,11 +65,8 @@ pub(crate) fn check_trust(repo: &gix::Repository) -> Result<(), Error> {
     Ok(())
 }
 
-/// Refuse `core.autocrlf`, `core.safecrlf` and `core.eol` settings that git reads in another way
-/// than gix, in every section of the configuration, whatever its trust: a key without a value
-/// (git takes the first two as true, gix as false or as another value), and a value that gix's
-/// strict reading does not accept, such as `bogus` (on which git fails), `INPUT` (input to git)
-/// or `CRLF`.
+/// Refuse values of `core.autocrlf` and `core.safecrlf` on which git fails, such as `bogus`, in
+/// every section of the configuration, whatever its trust. gix goes on with another value.
 pub(crate) fn check_conversion_settings(config: &gix::config::Snapshot<'_>) -> Result<(), Error> {
     use gix::config::tree::Core;
 
@@ -80,26 +77,21 @@ pub(crate) fn check_conversion_settings(config: &gix::config::Snapshot<'_>) -> R
         .flatten()
         .filter(|section| section.header().subsection_name().is_none());
     for section in sections {
-        let body = section.body();
-        for key in ["autocrlf", "safecrlf", "eol"] {
-            // The last key of a section counts; a key without `=` has an empty value in
-            // `values`, as `key =` has.
-            if body.value_implicit(key) == Some(None) {
+        for entry in crate::git_config::entries(&section).map_err(Error::Unsupported)? {
+            // Without a value, both are true.
+            let Some(value) = entry.value else {
+                continue;
+            };
+            let readable = match &*entry.key {
+                "autocrlf" => Core::AUTO_CRLF.try_into_autocrlf(value.as_bstr()).is_ok(),
+                "safecrlf" => Core::SAFE_CRLF.try_into_safecrlf(value.as_bstr()).is_ok(),
+                _ => continue,
+            };
+            if !readable {
                 return Err(Error::Unsupported(format!(
-                    "core.{key} without a value, which git and gix read differently"
+                    "core.{}={value}, on which git fails",
+                    entry.key
                 )));
-            }
-            for value in body.values(key) {
-                let readable = match key {
-                    "autocrlf" => Core::AUTO_CRLF.try_into_autocrlf(value.as_bstr()).is_ok(),
-                    "safecrlf" => Core::SAFE_CRLF.try_into_safecrlf(value.as_bstr()).is_ok(),
-                    _ => Core::EOL.try_into_eol(value.as_bstr()).is_ok(),
-                };
-                if !readable {
-                    return Err(Error::Unsupported(format!(
-                        "core.{key}={value}, which git and gix read differently"
-                    )));
-                }
             }
         }
     }
@@ -267,30 +259,27 @@ pub(crate) fn system_attribute_problem(
     None
 }
 
-/// Remove the filter drivers from the configuration of `repo`, and set `core.safecrlf` to false,
-/// in memory only. `core.useNanosec`, which gix knows by another name, is passed on.
+/// Leave the filter drivers of the configuration of `repo` without commands, and set
+/// `core.safecrlf` to false, in memory only.
 ///
 /// gix-status would run the `clean` driver of every file whose metadata, but not its size,
-/// changed. Without the drivers, it runs nothing and compares such a file without its driver, and
-/// the caller decides for which files `clean` runs. gix-status also fails on a file whose line
-/// endings do not survive a round trip with `core.safecrlf=true`, which git only checks when it
-/// writes objects.
+/// changed. Without commands, it runs nothing and compares such a file without its driver, and
+/// the caller decides for which files `clean` runs. The names stay, as gix-status fails on a file
+/// whose driver it does not find; [`name_drivers()`] adds those that no configuration has.
+/// With `core.safecrlf=true`, a converter made from the copy would fail on a file whose line
+/// endings do not survive a round trip, which git only checks when it writes objects.
 pub(crate) fn without_drivers(repo: &gix::Repository) -> Result<gix::Repository, Error> {
-    let use_nanosec = boolean(
+    boolean(
         repo.config_snapshot().plumbing(),
         "core",
         None,
         "usenanosec",
     )
     .map_err(Error::Unsupported)?;
+    let names = defined_drivers(&repo.config_snapshot());
     let mut repo = repo.clone();
     {
         let mut config = repo.config_snapshot_mut();
-        if let Some(on) = use_nanosec {
-            config
-                .set_raw_value("gitoxide.core.useNsec", if on { "true" } else { "false" })
-                .map_err(Error::boxed(Error::Status))?;
-        }
         config
             .set_raw_value("core.safecrlf", "false")
             .map_err(Error::boxed(Error::Status))?;
@@ -310,7 +299,23 @@ pub(crate) fn without_drivers(repo: &gix::Repository) -> Result<gix::Repository,
         }
         config.commit().map_err(Error::boxed(Error::Status))?;
     }
+    name_drivers(&mut repo, &names)?;
     Ok(repo)
+}
+
+/// Add filter drivers without commands to the configuration of `repo`, in memory only.
+pub(crate) fn name_drivers<'a>(
+    repo: &mut gix::Repository,
+    names: impl IntoIterator<Item = &'a BString>,
+) -> Result<(), Error> {
+    let mut config = repo.config_snapshot_mut();
+    for name in names {
+        config
+            .new_section("filter", Some(name.clone()))
+            .map_err(Error::boxed(Error::Status))?;
+    }
+    config.commit().map_err(Error::boxed(Error::Status))?;
+    Ok(())
 }
 
 /// The conversion attributes of a path that gitperoxide does not convert as git does.
@@ -319,8 +324,6 @@ pub(crate) enum Refusal {
     Driver(BString),
     /// A `working-tree-encoding` attribute, in any state but unspecified.
     Encoding,
-    /// An `ident` attribute with a value, which git does not apply and gix does.
-    IdentValue,
     /// An `ident` attribute for a blob with `$Id:` in it, which git replaces in more forms than
     /// gix does.
     ExpandedId,
@@ -333,10 +336,6 @@ impl Refusal {
                 format!("'{path}', to which the filter driver '{name}' applies")
             }
             Refusal::Encoding => format!("the 'working-tree-encoding' attribute of '{path}'"),
-            Refusal::IdentValue => format!(
-                "the 'ident' attribute of '{path}' with a value, which git does not apply and gix \
-                 does"
-            ),
             Refusal::ExpandedId => format!(
                 "the 'ident' attribute of '{path}', whose blob has '$Id:' in it, which git and gix \
                  replace in different forms"
@@ -352,7 +351,7 @@ pub(crate) fn is_attribute_file(path: &BStr) -> bool {
 
 /// The mode that lets gix read the blob of an entry with `mode` as an attribute or ignore file.
 ///
-/// gix 0.91 looks only at entries of regular files that are not executable, where git reads the
+/// gix 0.92 looks only at entries of regular files that are not executable, where git reads the
 /// blob whatever the mode is.
 pub(crate) fn mode_to_read(mode: EntryMode) -> EntryMode {
     match mode {
@@ -365,7 +364,9 @@ pub(crate) fn mode_to_read(mode: EntryMode) -> EntryMode {
 /// it looks in the worktree first: one it reads ([`mode_to_read`]), or one it leaves out if a
 /// directory is there, which git opens and takes for an empty file.
 ///
-/// Where the file cannot be examined, gix fails if it needs the attributes, as it opens the file.
+/// A file that may not be read counts for one that is not there, for git and for gix. Where the
+/// file cannot be examined for another reason, gix fails if it needs the attributes, as it opens
+/// the file.
 pub(crate) fn mode_to_read_after_worktree(
     workdir: &Path,
     path: &BStr,
@@ -513,7 +514,6 @@ impl<'repo> Converter<'repo> {
                     (!matches!(state, StateRef::Unspecified)).then_some(Refusal::Encoding)
                 }
                 _ => match state {
-                    StateRef::Value(_) => Some(Refusal::IdentValue),
                     StateRef::Set => {
                         ident = true;
                         None

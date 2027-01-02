@@ -241,7 +241,7 @@
 //! with [`gix::open::Options::isolated()`] does not tell of hooks of the global configuration or
 //! of included files. A checkout is also refused where the settings of hooks do not tell whether
 //! there is one: those on which git fails, `core.hooksPath` below `%(prefix)/`, and any
-//! `includeIf "worktree:"` or `includeIf "hostname:"`, which may lead to hooks.
+//! `includeIf "worktree:"`, which may lead to hooks.
 //!
 //! They are looked for once, before the checkout. A hook that appears while it runs is neither run
 //! nor reported, though git would run it: one that comes with the files of the target tree (a
@@ -394,23 +394,23 @@
 //!   that a filesystem may store as one with a `.gitattributes` under another name, whatever
 //!   `core.ignoreCase` says
 //! - a `core.useNanosec` that is not a boolean, on which git fails
-//! - settings that git reads in another way than gix: `core.autocrlf`, `core.safecrlf` or
-//!   `core.eol` without a value, or with a value that gix does not read strictly (such as
-//!   `bogus`, on which git fails, or `INPUT`), in any file of the configuration
+//! - a value of `core.autocrlf` or `core.safecrlf` on which git fails (such as `bogus`), in any
+//!   file of the configuration
 //! - a `.gitattributes` that git reads in another way than gix, among the blobs of the index and
 //!   the target tree and the files of the worktree in the root and the directories of the
 //!   checkout's paths: one with a line of 2048 bytes or more, of 100 MiB or more, with a NUL,
 //!   starting with a byte order mark, defining a macro in quotes (`"[attr]name" ...`), or with an
 //!   octal escape of an ASCII character in a pattern in quotes
-//! - a global attribute file, or that of Git for Windows, that git reads in another way than gix,
-//!   as above, except that git removes the byte order mark of UTF-8 from files; one that cannot be
-//!   read is an error, where git warns and goes on without it
+//! - an `info/attributes`, a global attribute file, or that of Git for Windows, that git reads in
+//!   another way than gix, as above, except that git removes the byte order mark of UTF-8 from
+//!   files; one that cannot be read is an error, where git warns and goes on without it
 //! - a `core.attributesFile` without a value or that cannot be expanded, on which git fails, or
 //!   that starts with `%(prefix)/`, as the prefix of git is not known
-//! - a checkout that removes, writes or replaces the global attribute file, or a symbolic link that
-//!   leads to it, and writes any regular file, since what git does then depends on the order of
-//!   the paths; names that differ only in case count as the same. Adding it as a regular file is
-//!   supported, and it does not apply to that checkout, as with git
+//! - a checkout that removes, writes or replaces the global attribute file, one that
+//!   `info/attributes` is a symbolic link to, or a symbolic link that leads to one of them, and
+//!   writes any regular file, since what git does then depends on the order of the paths; names
+//!   that differ only in case count as the same. Adding it as a regular file is supported, and it
+//!   does not apply to that checkout, as with git
 //! - a system attribute file that git may read, but gix does not, or the other way round, if it
 //!   assigns attributes other than `diff`, `merge`, `whitespace`, `conflict-marker-size`, `delta`,
 //!   `export-ignore`, `export-subst` and `linguist-*` ones, assigns them in another form than
@@ -419,7 +419,6 @@
 //! - a `GIT_ATTR_NOSYSTEM` that is not a boolean, on which git fails
 //! - `attr.tree` in the configuration, or `GIT_ATTR_SOURCE` in the environment of the process,
 //!   with which git reads the attributes from a tree, and gix does not
-//! - an `info/attributes` file, since gix gives it lower precedence than git does
 //! - a `core.sharedRepository` setting other than the default
 //! - on Windows without `core.longPaths`, a file to write or remove, or an entry of a directory
 //!   to replace, whose absolute path has 248 UTF-16 units or more, where Git for Windows fails
@@ -557,7 +556,8 @@
 //!   if the worktree has one file for both, and one to remove if the other entry is not selected;
 //!   git overwrites or removes the file of the other entry
 //! - a `.gitattributes` file that a filter driver converts, and a file to write or remove that is
-//!   the global attribute file or leads to it, also where it is new
+//!   the global attribute file, or one that `info/attributes` leads to, or that leads to one of
+//!   them, also where it is new
 //! - what a checkout with [`Mode::Force`] refuses for the paths concerned (see [What is not
 //!   supported](#what-is-not-supported), [Submodules](#submodules) and [Filter
 //!   drivers](#filter-drivers)), except that these are restored: touched files whose bytes change,
@@ -607,6 +607,7 @@ pub(crate) mod global_attributes;
 mod restore;
 mod switch;
 
+use crate::lookup;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -751,6 +752,7 @@ impl Prepare<'_> {
             run_filters,
             skip_hooks,
         } = self;
+        let repo = &lookup::current(repo);
         crate::git_config::check_storage(repo.config_snapshot().plumbing())
             .map_err(Error::Unsupported)?;
         match target {
@@ -1065,12 +1067,11 @@ fn entries_of_tree(
 }
 
 /// Refuse a symbolic link of the target tree whose name a filesystem may take for `.gitmodules`,
-/// as git does. gix validates the names of the target tree without their mode, which leaves out
-/// this check of git's.
+/// as git does. gix refuses those that the settings of the repository tell it to, as it reads the
+/// tree.
 ///
-/// The protections for HFS+ and NTFS are applied whatever `core.protectHFS` and
-/// `core.protectNTFS` say, since the repository's settings are not available here; this refuses
-/// more names than git does on some platforms.
+/// Here, the protections for HFS+ and NTFS are applied whatever `core.protectHFS` and
+/// `core.protectNTFS` say; this refuses more names than git does on some platforms.
 fn check_symlinked_gitmodules(target: &gix::index::State) -> Result<(), Error> {
     use gix::bstr::ByteSlice;
     use gix::validate::path::component;
@@ -1099,10 +1100,8 @@ pub(crate) fn peel_to_tree(
     repo: &gix::Repository,
     id: gix::ObjectId,
 ) -> Result<gix::ObjectId, Error> {
-    let object = match repo.find_object(id) {
-        Ok(object) => object,
-        Err(err) if err.is_not_found() => return Err(Error::NotATree(id)),
-        Err(err) => return Err(Error::Objects(err.into())),
+    let Some(object) = lookup::try_find(repo, id).map_err(|err| Error::Objects(err.into()))? else {
+        return Err(Error::NotATree(id));
     };
     match object.peel_to_tree() {
         Ok(tree) => Ok(tree.id),
