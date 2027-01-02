@@ -744,9 +744,10 @@ fn merge_bases_without_a_common_history_are_refused() {
     check_history(&commits, &nothing, Refused("no history in common"));
 }
 
-/// gix takes files with any value of the attribute `diff` for text.
+/// A value of the attribute `diff` without a driver of that name leaves it to the content whether a
+/// file is binary, where CR before LF counts.
 #[test]
-fn renamed_binary_files_whose_diff_driver_is_not_configured_are_refused() {
+fn renamed_binary_files_are_found_whether_their_diff_driver_is_configured() {
     let text = |end: &str| format!("\0\n{}", numbers(50, &[]).replace('\n', end));
     let (lf, crlf) = (text("\n"), text("\r\n"));
     let scene = || {
@@ -758,7 +759,7 @@ fn renamed_binary_files_whose_diff_driver_is_not_configured_are_refused() {
     };
     let named = attributes(".gitattributes", "*.bin diff=exif\n");
     check_both(scene(), &nothing, Conflict);
-    check_both(scene(), &named, Refused("driver that is not configured"));
+    check_both(scene(), &named, Conflict);
     let configured = |repo: &Repo| {
         named(repo);
         config(&[("diff.exif.textconv", "exif")])(repo);
@@ -796,6 +797,20 @@ fn files_in_place_of_a_submodule_are_merged() {
         files(&[("a", &numbers(40, &[(30, "theirs")])), ("s/d/f", "f\n")]),
     ];
     check(scene, &nothing, Clean);
+}
+
+/// `info/attributes` takes precedence over the files of the worktree.
+#[test]
+fn info_attributes_apply() {
+    let setup = |info: &'static str| {
+        move |repo: &Repo| {
+            attributes(".gitattributes", "f merge=binary\n")(repo);
+            std::fs::create_dir_all(repo.git_dir.join("info")).expect("create a directory");
+            std::fs::write(repo.git_dir.join("info/attributes"), info).expect("write");
+        }
+    };
+    check(both_append(), &setup("other merge=union\n"), Conflict);
+    check(both_append(), &setup("f merge=union\n"), Clean);
 }
 
 /// Attribute files that are read differently may decide what conflicts, so they are refused before

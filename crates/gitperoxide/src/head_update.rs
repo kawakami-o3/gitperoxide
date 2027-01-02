@@ -6,6 +6,7 @@ use gix::refs::transaction::PreviousValue;
 use gix::refs::{FullName, Target};
 
 use crate::checkout;
+use crate::lookup;
 use crate::ref_update::{BoxError, Lines, Writer, check_name_conflicts};
 
 /// Moves the branch that `HEAD` refers to, or a detached `HEAD`.
@@ -252,7 +253,7 @@ impl<'repo> HeadUpdate<'repo> {
     /// not write either.
     fn lock_orig_head_for_reset(&self) -> Result<Option<OrigHead<'_>>, BoxError> {
         match self.value {
-            Some(head) if !self.repo.has_object(head) => Ok(None),
+            Some(head) if !lookup::has(self.repo, head) => Ok(None),
             Some(head) => self
                 .lock_orig_head(head, "reset: updating ORIG_HEAD")
                 .map(Some),

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use gix::bstr::{BStr, BString, ByteSlice};
 
 use crate::gitmodules::{Gitmodules, Source};
+use crate::lookup;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -57,7 +58,7 @@ pub(crate) fn worktree_gitmodules(
     let Some(id) = blob else {
         return Ok(Gitmodules::default());
     };
-    match repo.try_find_object(id)? {
+    match lookup::try_find(repo, id)? {
         Some(object) if object.kind == gix::object::Kind::Blob => {
             Gitmodules::read(&object.data, Source::WorktreeBlob).map_err(Into::into)
         }
@@ -91,7 +92,7 @@ pub(crate) fn open(
     let snapshot = repo.config_snapshot();
     crate::connection::check_repository(&repo, snapshot.plumbing())
         .map_err(|err| crate::push::Error::from(err).to_string())?;
-    Ok(repo)
+    Ok(lookup::current(&repo))
 }
 
 /// What the `HEAD` of a repository is, as git's `repo_resolve_gitlink_ref()` reads it: without

@@ -143,6 +143,7 @@ use gix::refs::FullName;
 
 pub use crate::checkout::Mode;
 pub use crate::connection::ConfigureClientFn;
+pub use crate::http_settings::proxy::Proxy;
 pub use crate::merge::Merge;
 pub use error::{Error, NoMergeReason};
 
@@ -151,6 +152,7 @@ use crate::connection::Credentials;
 use crate::fetch;
 use crate::head_update::{self, HeadUpdate, LockError, ResetError};
 use crate::hooks;
+use crate::lookup;
 use crate::merge::forward::{self, Forward};
 use crate::ref_update::is_ancestor;
 use crate::remote_config::{Remote, Remotes};
@@ -182,7 +184,7 @@ pub fn fast_forward(repo: &gix::Repository, mode: Mode) -> Prepare<'_> {
         configure_client: None,
         skip_hooks: false,
         skip_tls_settings: false,
-        skip_proxy_settings: false,
+        proxy: None,
         run_filters: false,
     }
 }
@@ -195,7 +197,7 @@ pub struct Prepare<'repo> {
     configure_client: Option<Box<ConfigureClientFn>>,
     skip_hooks: bool,
     skip_tls_settings: bool,
-    skip_proxy_settings: bool,
+    proxy: Option<Proxy>,
     run_filters: bool,
 }
 
@@ -229,10 +231,10 @@ impl Prepare<'_> {
         self
     }
 
-    /// Neither follow nor refuse git's settings of proxies, as
-    /// [`fetch::Prepare::skip_proxy_settings()`](crate::fetch::Prepare::skip_proxy_settings) does.
-    pub fn skip_proxy_settings(mut self, skip: bool) -> Self {
-        self.skip_proxy_settings = skip;
+    /// Use `proxy` instead of the one of git's settings, as
+    /// [`fetch::Prepare::proxy()`](crate::fetch::Prepare::proxy()) does.
+    pub fn proxy(mut self, proxy: Proxy) -> Self {
+        self.proxy = Some(proxy);
         self
     }
 
@@ -264,9 +266,10 @@ impl Prepare<'_> {
             configure_client,
             skip_hooks,
             skip_tls_settings,
-            skip_proxy_settings,
+            proxy,
             run_filters,
         } = self;
+        let repo = &lookup::current(repo);
         let before = check(repo, mode, skip_hooks)?;
 
         let fetch_head = repo.git_dir().join("FETCH_HEAD");
@@ -279,11 +282,13 @@ impl Prepare<'_> {
         let mut fetch = fetch::prepare(repo, remote.name.as_bstr())
             .skip_hooks(skip_hooks)
             .skip_tls_settings(skip_tls_settings)
-            .skip_proxy_settings(skip_proxy_settings)
             .reflog_action(match mode {
                 Mode::Safe => ACTION,
                 Mode::Force => "fetch",
             });
+        if let Some(proxy) = proxy {
+            fetch = fetch.proxy(proxy);
+        }
         fetch = match credentials {
             Credentials::None => fetch,
             Credentials::Callback(authenticate) => fetch.with_credentials(authenticate),

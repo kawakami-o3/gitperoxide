@@ -19,6 +19,7 @@ use super::lines::How;
 use super::renames::{self, Search, paths_of};
 use super::settings::ForCommit;
 use crate::checkout::{engine, global_attributes};
+use crate::lookup;
 use crate::shallow::{Boundary, Cut};
 
 type Graph<'a> = gix::revwalk::Graph<'a, 'a, gix::revwalk::graph::Commit<merge_base::Flags>>;
@@ -85,7 +86,7 @@ impl Merged {
     pub(super) fn check_files(&self, head_tree: ObjectId) -> Result<(), Error> {
         let (_, changed) = renames::changes(&self.repo, head_tree, self.tree)?;
         for (path, (mode, id)) in changed {
-            if !mode.is_commit() && !self.repo.has_object(id) {
+            if !mode.is_commit() && !lookup::has(&self.repo, id) {
                 return Err(Error::objects(format!(
                     "the object {id} of '{path}' is missing"
                 )));
@@ -122,7 +123,7 @@ impl Merged {
                 }
                 continue;
             }
-            if !repo.has_object(id) {
+            if !lookup::has(repo, id) {
                 repo.objects
                     .write_buf(*kind, data)
                     .map_err(Error::objects)?;
@@ -162,8 +163,6 @@ struct Merger<'a> {
     diff: gix::diff::blob::Platform,
     /// The attributes by which git merges: those of the files in the worktree.
     attributes: gix::AttributeStack<'a>,
-    /// Those by which it finds renamed files: also those of the index.
-    diff_attributes: gix::AttributeStack<'a>,
     /// The directories whose attribute files were checked, and the trees they are from.
     checked_dirs: BTreeSet<BString>,
     checked_trees: HashSet<ObjectId>,
@@ -204,14 +203,13 @@ impl<'a> Merger<'a> {
         let head_tree = tree_of(repo, sides.ours)?;
         let index = repo.index_from_tree(&head_tree).map_err(Error::objects)?;
         engine::check_attribute_blobs(repo, &[&index])?;
-        let similarity = || {
-            repo.attributes_only(&index, Source::WorktreeThenIdMapping)
-                .map_err(Error::objects)
-        };
+        let similarity = repo
+            .attributes_only(&index, Source::WorktreeThenIdMapping)
+            .map_err(Error::objects)?;
         let diff = gix::diff::resource_cache(
             repo,
             gix::diff::blob::pipeline::Mode::ToGit,
-            similarity()?.detach(),
+            similarity.detach(),
             Default::default(),
         )
         .map_err(Error::objects)?;
@@ -247,7 +245,6 @@ impl<'a> Merger<'a> {
             blobs,
             diff,
             attributes: attributes()?,
-            diff_attributes: similarity()?,
             checked_dirs: BTreeSet::new(),
             checked_trees: HashSet::new(),
         })
@@ -421,8 +418,6 @@ impl<'a> Merger<'a> {
         let mut search = Search {
             repo: self.repo,
             diff: &mut self.diff,
-            attributes: &mut self.diff_attributes,
-            diff_drivers: &self.settings.diff_drivers,
             should_interrupt: self.should_interrupt,
         };
         if let Some(problem) = search.problem(&changed, trees, limit)? {

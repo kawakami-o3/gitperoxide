@@ -119,7 +119,6 @@ pub fn pull(
         Mode::Safe => pull::Mode::Safe,
         Mode::Force => pull::Mode::Force,
     };
-    let prepare = pull::fast_forward(&repo, mode)
-        .with_http_client(Box::new(|builder| Ok(builder.no_proxy())));
+    let prepare = pull::fast_forward(&repo, mode);
     configure(prepare).execute(&mut gix::progress::Discard, &AtomicBool::new(false))
 }

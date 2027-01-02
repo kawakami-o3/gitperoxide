@@ -201,14 +201,14 @@
 //! The following fail with [`Error::Unsupported`]:
 //!
 //! - what a [checkout](crate::checkout#what-is-not-supported) refuses about the configuration and
-//!   the attribute files, such as `working-tree-encoding`, `$GIT_DIR/info/attributes`,
-//!   `core.sharedRepository`, and `core.sparseCheckout`. Attribute files are only looked at where
-//!   they apply to a file that is converted, except for `$GIT_DIR/info/attributes`, which is always
-//!   refused.
+//!   the attribute files, such as `working-tree-encoding`, `core.sharedRepository`, and
+//!   `core.sparseCheckout`. The content of a `.gitattributes` only matters where it applies to a
+//!   file that is converted, that of `info/attributes` and the global attribute file always.
 //! - a sparse index
 //! - a `post-index-change` hook, unless [`Prepare::skip_hooks()`] is set
 //! - patterns that go by attributes (`:(attr:...)`)
-//! - a relative path in `core.excludesFile`, for [`Prepare::add_all()`]
+//! - a `core.excludesFile` without a value or that cannot be expanded, on which git fails, or that
+//!   starts with `%(prefix)/`, for [`Prepare::add_all()`]
 //! - with `core.symlinks=false`, a file that stands for a symbolic link and that attributes would
 //!   convert
 

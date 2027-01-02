@@ -1,10 +1,10 @@
 //! Reflog lines as git writes them.
 //!
-//! gix 0.91's ref transactions do not write the lines git writes when `HEAD` becomes a symbolic
-//! ref or is detached from a branch, nor any line when the old and new values are the same, and
-//! do not append to an existing reflog with `core.logAllRefUpdates=false`. Callers therefore
-//! update refs through a transaction that writes no reflog, and append the lines here while the
-//! ref is locked, before the transaction is committed, as git's files backend does.
+//! gix 0.92's ref transactions do not append to an existing reflog with
+//! `core.logAllRefUpdates=false`, write no line to the reflogs of `HEAD` and symbolic refs that
+//! lead to an updated ref, and release the lock of a ref whose value stays the same. Callers
+//! therefore update refs through a transaction that writes no reflog, and append the lines here
+//! while the ref is locked, before the transaction is committed, as git's files backend does.
 //!
 //! The committer of a line is resolved here too, as git resolves it. Where none is configured, it
 //! is made up from the login and host names. Configured identities that git would change by

@@ -769,7 +769,6 @@ fn the_boundary_is_read_again_whatever_its_time() {
         .and_then(|file| file.set_modified(time))
         .expect("set the time");
     let outcome = gitperoxide::fetch::prepare(&repo, "origin".into())
-        .with_http_client(Box::new(|builder| Ok(builder.no_proxy())))
         .execute(&mut gix::progress::Discard, &AtomicBool::new(false))
         .expect("fetched");
     assert!(
@@ -1073,7 +1072,6 @@ fn remotes_that_stop_answering_time_out() {
         let start = Instant::now();
         let result = fetch(&f.client.path, "origin", |prepare| {
             prepare.with_http_client(Box::new(move |builder| {
-                let builder = builder.no_proxy();
                 Ok(match timeout {
                     Some(timeout) => builder.timeout(timeout),
                     None => builder,
@@ -1100,7 +1098,7 @@ fn remotes_that_answer_slowly_do_not_time_out() {
         .on_fetch(OnFetch::Slowly(6, Duration::from_secs(1)));
     let outcome = fetch(&f.client.path, "origin", |prepare| {
         prepare.with_http_client(Box::new(|builder| {
-            Ok(builder.no_proxy().timeout(Duration::from_secs(3)))
+            Ok(builder.timeout(Duration::from_secs(3)))
         }))
     });
     assert!(outcome.expect("fetched").is_complete());
@@ -1119,5 +1117,66 @@ fn git_can_go_on_from_what_was_fetched() {
         assert_eq!(f.client.id("HEAD"), tip);
         let (success, stderr) = git_fetch(&f.client.path, &[], "origin");
         assert!(success, "{stderr}");
+    }
+}
+
+/// gix adds empty headers after a redirect to another server if the client is configured.
+#[test]
+fn redirects_to_another_server_get_no_other_headers() {
+    let names = |configure: bool| {
+        let f = Fixture::new(Format::Sha1);
+        let other = Server::start(&f.dir.path().join("root"));
+        f.server.redirect(
+            "srv.git",
+            Redirect {
+                status: 302,
+                to: other.url("srv.git"),
+                exact: false,
+                methods: Vec::new(),
+            },
+        );
+        f.srv.commit("refs/heads/main", "c3");
+        fetch(&f.client.path, "origin", |prepare| {
+            if configure {
+                prepare.with_http_client(Box::new(Ok))
+            } else {
+                prepare
+            }
+        })
+        .expect("fetched");
+        let mut empty: Vec<String> = other
+            .requests()
+            .into_iter()
+            .flat_map(|request| request.headers)
+            .filter(|(_, value)| value.is_empty())
+            .map(|(name, _)| name.to_lowercase())
+            .collect();
+        empty.sort();
+        empty.dedup();
+        empty
+    };
+    assert_eq!(names(false), Vec::<String>::new());
+    assert!(names(true).contains(&"authorization".to_owned()));
+}
+
+/// git reports a pack index that it cannot read, and goes on without that pack.
+#[test]
+fn pack_indices_that_cannot_be_read_do_not_stop_a_fetch() {
+    for by_git in [true, false] {
+        let f = Fixture::new(Format::Sha1);
+        let name = format!("objects/pack/pack-{}", "1".repeat(40));
+        for extension in ["pack", "idx"] {
+            let file = f.client.git_dir.join(format!("{name}.{extension}"));
+            std::fs::write(file, "broken").expect("write a file");
+        }
+        let new = f.srv.commit("refs/heads/main", "c3");
+        f.srv.git(&["tag", "v1", "main"]);
+        if by_git {
+            assert!(git_fetch(&f.client.path, &[], "origin").0);
+        } else {
+            f.fetch().expect("fetched");
+        }
+        assert_eq!(f.client.id(MAIN), new);
+        assert_eq!(f.client.id("v1"), new);
     }
 }

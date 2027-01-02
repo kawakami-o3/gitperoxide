@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Error;
+use crate::lookup;
 
 /// Return the objects to send so that the remote can reach `new` from objects it has.
 ///
@@ -52,7 +53,7 @@ pub(crate) fn to_send(
             .map_err(|err| Error::Objects(err.into()))?;
         for parent in commit.parent_ids() {
             let parent = parent.detach();
-            if !walked.contains(&parent) && repo.has_object(parent) {
+            if !walked.contains(&parent) && lookup::has(repo, parent) {
                 boundary.insert(parent);
             }
         }

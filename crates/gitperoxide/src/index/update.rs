@@ -25,6 +25,7 @@ use crate::checkout::filter::{self, Driver};
 use crate::checkout::global_attributes;
 use crate::checkout::{self, head_tree, index_of_tree, lock_index, peel_to_tree, read_index};
 use crate::gitmodules::Gitmodules;
+use crate::lookup;
 use crate::submodule;
 
 pub(super) fn run(
@@ -79,7 +80,7 @@ pub(super) fn run(
         return Err(Error::Unsupported("a sparse index".into()));
     }
 
-    let attributed = global_attributes::apply(repo)?;
+    let attributed = global_attributes::apply(&lookup::current(repo))?;
     let quiet = convert::without_drivers(&attributed)?;
     let options = Options {
         run_filters,
@@ -228,7 +229,7 @@ impl Lock {
             })
             .map_err(checkout::Error::boxed(checkout::Error::Index))?;
         let failed = |err: checkout::Error| checkout::Error::Index(err.into());
-        let attributed = global_attributes::apply(repo).map_err(failed)?;
+        let attributed = global_attributes::apply(&lookup::current(repo)).map_err(failed)?;
         let quiet = convert::without_drivers(&attributed).map_err(failed)?;
         // Files have changed, so there is no way back.
         let never = AtomicBool::new(false);
@@ -305,8 +306,10 @@ enum Purpose {
 }
 
 struct Update<'a> {
+    /// What new objects are written with, which may only go to its memory.
     repo: &'a gix::Repository,
-    /// `repo` with the global attribute file that git reads. Used to convert files only.
+    /// `repo` with the global attribute file that git reads, and always with the packs that are
+    /// there ([`lookup::current()`]). Used to convert files and to find objects.
     attributed: &'a gix::Repository,
     /// `attributed` without drivers and `core.safecrlf`.
     quiet: &'a gix::Repository,
@@ -440,11 +443,11 @@ impl<'a> Update<'a> {
     ) -> Result<(), Error> {
         let mut selection = Selection::new(given, self.ignore_case, self.worktree.precompose())?;
         let tree = match tree_ish {
-            Some(id) => peel_to_tree(self.repo, id),
-            None => head_tree(self.repo),
+            Some(id) => peel_to_tree(self.attributed, id),
+            None => head_tree(self.attributed),
         };
         let target = tree
-            .and_then(|tree| index_of_tree(self.repo, tree))
+            .and_then(|tree| index_of_tree(self.attributed, tree))
             .map_err(|err| match err {
                 checkout::Error::NotATree(_) | checkout::Error::InvalidPath(_) => {
                     Error::Objects(err.into())
@@ -729,8 +732,12 @@ impl<'a> Update<'a> {
 
         // New files are found first, as in git: a directory that a file replaced is one.
         let mut walked = if untracked {
-            let ignored = (!self.add_ignored)
-                .then(|| walk::ignore_rules(self.repo, &self.entries))
+            let rules = (!self.add_ignored)
+                .then(|| global_attributes::apply_excludes(&lookup::current(self.repo)))
+                .transpose()?;
+            let ignored = rules
+                .as_ref()
+                .map(|(repo, global)| walk::ignore_rules(repo, global, &self.entries))
                 .transpose()?;
             Walk {
                 worktree: self.worktree,
@@ -1068,11 +1075,9 @@ impl<'a> Update<'a> {
         let valid = id.kind() == self.repo.object_hash()
             && !id.is_null()
             && (kind == EntryKind::Commit
-                || self
-                    .repo
-                    .try_find_header(id)
+                || lookup::try_find_kind(self.attributed, id)
                     .map_err(Error::boxed(Error::Objects))?
-                    .is_some_and(|header| header.kind() == gix::objs::Kind::Blob));
+                    == Some(gix::objs::Kind::Blob));
         if !valid {
             return Err(Error::InvalidObject {
                 path: path.to_owned(),
@@ -1161,10 +1166,10 @@ impl<'a> Update<'a> {
         let mut tree = match &self.head {
             Some(tree) => tree.clone(),
             None => {
-                let id = head_tree(self.repo)?;
+                let id = head_tree(self.attributed)?;
                 self.head
                     .insert(
-                        self.repo
+                        self.attributed
                             .find_tree(id)
                             .map_err(Error::boxed(Error::Objects))?,
                     )
@@ -1195,7 +1200,7 @@ impl<'a> Update<'a> {
                 return Ok(false);
             }
             tree = self
-                .repo
+                .attributed
                 .find_tree(id)
                 .map_err(Error::boxed(Error::Objects))?;
         }
@@ -1364,12 +1369,15 @@ impl<'a> Update<'a> {
             .or_else(|| self.entries.get(path, 2))
             .filter(|item| item.mode != Mode::COMMIT)
             .map(|item| item.id);
-        let repo = self.repo;
+        // What this update wrote may only be in the memory of `repo`. The other one finds what was
+        // moved into a pack since.
+        let (repo, current) = (self.repo, self.attributed);
         Ok(converter.convert_to_git(data, path, &mut |buf| {
             let Some(id) = blob else {
                 return Ok(None);
             };
-            buf.extend_from_slice(&repo.find_blob(id)?.data);
+            let blob = repo.find_blob(id).or_else(|_| current.find_blob(id))?;
+            buf.extend_from_slice(&blob.data);
             Ok(Some(()))
         })?)
     }

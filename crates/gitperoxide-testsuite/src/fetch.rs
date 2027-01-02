@@ -214,7 +214,6 @@ fn run<'repo>(
     configure: impl FnOnce(fetch::Prepare<'repo>) -> fetch::Prepare<'repo>,
 ) -> Result<fetch::Outcome, fetch::Error> {
     tls::install_crypto_provider();
-    let prepare = prepare.with_http_client(Box::new(|builder| Ok(builder.no_proxy())));
     configure(prepare).execute(&mut gix::progress::Discard, &AtomicBool::new(false))
 }
 

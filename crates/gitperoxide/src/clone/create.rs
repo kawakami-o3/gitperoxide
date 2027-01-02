@@ -54,7 +54,7 @@ pub(super) fn open(
         .open(destination.directory())
         .map_err(create_error)?;
     if is_in_place(&repo, destination).map_err(|err| Error::Create(err.into()))? {
-        Ok(repo)
+        Ok(crate::lookup::current(&repo))
     } else {
         Err(Error::Unsupported(
             "a setting that puts the worktree, or files of the repository, elsewhere".into(),
@@ -158,8 +158,8 @@ pub(super) fn configure(
 /// Fail unless `url` is the only one of the remote `name`. Another one in the configuration of the
 /// user would be connected to instead, with credentials that are meant for `url`.
 ///
-/// This is to be checked with the remote written: files can be included for repositories with a
-/// remote of some URL.
+/// The configuration of the user can have a `remote.<name>.url`, which git and gix do not take for
+/// an error.
 pub(super) fn check_only_url(repo: &gix::Repository, name: &BStr, url: &BStr) -> Result<(), Error> {
     let snapshot = repo.config_snapshot();
     let remotes = Remotes::from_config(snapshot.plumbing(), repo.object_hash())
@@ -290,7 +290,9 @@ fn template(repo: &gix::Repository) -> Result<Option<Template>, Error> {
         )),
         Some(value) if value.is_empty() => Ok(Some(Template::Nothing)),
         Some(_) => match snapshot.trusted_path("init.templateDir") {
-            Ok(Some(path)) => Ok(directory(path)),
+            Ok(Some(path)) if !path.is_optional() || path.exists() => {
+                Ok(directory(path.to_path_buf()))
+            }
             _ => Err(Error::Unsupported(
                 "an init.templateDir that cannot be read".into(),
             )),

@@ -98,6 +98,7 @@ pub use error::Error;
 use crate::checkout::{self, engine};
 use crate::git_config::{entries, git_bool};
 use crate::head_update::{self, HeadUpdate, LockError, ResetError};
+use crate::lookup;
 use crate::{hooks, index};
 
 /// What to reset to.
@@ -207,6 +208,7 @@ impl<'repo> Prepare<'repo> {
             skip_hooks,
             run_filters,
         } = self;
+        let repo = &lookup::current(repo);
         check(repo, kind, skip_hooks)?;
 
         let head = checkout::read_head(repo).map_err(Error::Checkout)?;

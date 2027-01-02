@@ -36,29 +36,24 @@ pub(crate) fn refuse(repo: &gix::Repository, events: &[&str]) -> Result<(), Stri
     Ok(())
 }
 
-/// Refuse `includeIf.worktree:<path>.path` and `includeIf.hostname:<pattern>.path`, which git
-/// reads since 2.56 and 2.98 and gix does not: the file may have hooks, or tell where they are.
+/// Refuse `includeIf.worktree:<path>.path`, which git reads since 2.56 and gix does not: the file
+/// may have hooks, or tell where they are.
 fn check_includes(config: &gix::config::File) -> Result<(), String> {
-    let mut conditions = config
+    let is_unread = config
         .sections_by_name("includeIf")
         .into_iter()
         .flatten()
-        .filter_map(|section| section.header().subsection_name());
-    let unread = conditions.find_map(|condition| {
-        if condition.starts_with(b"worktree:") || condition.starts_with(b"worktree/i:") {
-            Some("worktree:<path>")
-        } else if condition.starts_with(b"hostname:") {
-            Some("hostname:<pattern>")
-        } else {
-            None
-        }
-    });
-    match unread {
-        Some(condition) => Err(format!(
-            "hooks with includeIf.{condition}.path, which is not read and may lead to hooks"
-        )),
-        None => Ok(()),
+        .filter_map(|section| section.header().subsection_name())
+        .any(|condition| {
+            condition.starts_with(b"worktree:") || condition.starts_with(b"worktree/i:")
+        });
+    if is_unread {
+        return Err(
+            "hooks with includeIf.worktree:<path>.path, which is not read and may lead to hooks"
+                .into(),
+        );
     }
+    Ok(())
 }
 
 /// The value of `core.hooksPath`.

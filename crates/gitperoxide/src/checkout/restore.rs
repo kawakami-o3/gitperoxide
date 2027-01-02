@@ -6,6 +6,7 @@ use gix::bstr::BString;
 
 use super::{Error, Outcome, engine, filter};
 use crate::index::pattern::Selection;
+use crate::lookup;
 
 /// Prepare restoring the files that `patterns` select in the worktree of `repo` from the index,
 /// like `git restore -- <patterns>`. Local changes to them are lost.
@@ -106,6 +107,7 @@ impl Restore<'_> {
             run_filters,
             skip_hooks,
         } = self;
+        let repo = &lookup::current(repo);
         crate::git_config::check_storage(repo.config_snapshot().plumbing())
             .map_err(Error::Unsupported)?;
         let workdir = repo.workdir().ok_or(Error::NoWorktree)?.to_owned();

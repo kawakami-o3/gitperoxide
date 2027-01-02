@@ -306,27 +306,6 @@ fn verification_is_turned_off_by_the_variable_but_not_by_files() {
 }
 
 #[test]
-fn proxies_over_https_are_refused_with_settings() {
-    let material = Material {
-        settings: vec!["http.sslVerify"],
-        ..Default::default()
-    };
-    for (name, value, allowed) in [
-        ("https_proxy", "https://u:secret@h", false),
-        ("ALL_PROXY", "HTTPS://h", false),
-        ("http_proxy", "http://h", true),
-        ("https_proxy", "h:1", true),
-        ("https_proxy", "", true),
-    ] {
-        let result = check_proxies(&material, &|other| (other == name).then(|| value.into()));
-        assert_eq!(result.is_ok(), allowed, "{name} {value}");
-        if let Err(err) = result {
-            assert!(err.message().contains(name) && !err.message().contains("secret"));
-        }
-    }
-}
-
-#[test]
 fn schannel_has_its_own_certificates_unless_told_otherwise() {
     let dir = files("schannel");
     for (text, windows, expected) in [

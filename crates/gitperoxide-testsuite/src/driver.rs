@@ -711,9 +711,7 @@ pub fn push_with_gitperoxide(
 
 /// Push `updates` with gitperoxide, after `configure` adjusted the push.
 ///
-/// Proxies are disabled, since the test server runs on the loopback interface; `configure` may
-/// replace the HTTP client configuration, and should disable them too. The suite's crypto
-/// provider is installed first.
+/// The suite's crypto provider is installed first.
 pub fn run_gitperoxide(
     repo: &Path,
     remote: &Remote,
@@ -727,7 +725,7 @@ pub fn run_gitperoxide(
         Remote::Named(name) => push::prepare(&repo, name.as_str().into()),
         Remote::Url(url) => push::prepare_url(&repo, url.as_str().into()),
     };
-    let mut prepare = prepare.with_http_client(Box::new(|builder| Ok(builder.no_proxy())));
+    let mut prepare = prepare;
     for update in updates {
         prepare = prepare.update(update);
     }

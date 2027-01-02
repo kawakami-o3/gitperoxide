@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix::ObjectId;
 use gix::bstr::BString;
+use gix::config::fsync::Components;
 use gix::negotiate::Algorithm;
 use gix::protocol::fetch::negotiate;
-use gix::protocol::fetch::{Arguments, Context, Negotiate, Options, Response, Shallow, Tags};
+use gix::protocol::fetch::{
+    Arguments, Context, Negotiate, Options, Response, Shallow, Tags, UnrequestedShallowUpdates,
+};
 use gix::protocol::transport::Protocol;
-use gix::protocol::transport::client::Capabilities;
 
 use super::map::RemoteRef;
 use super::{Depth, Error};
@@ -129,44 +131,17 @@ pub(crate) fn check_depth(connection: &Connection, depth: Depth) -> Result<(), E
 /// With this capability of protocol v0 and v1, a depth counts from the present boundary.
 const DEEPEN_RELATIVE: &str = "deepen-relative";
 
-/// Tell the remote to count as `depth` says, and give what to ask for.
-fn prepare_depth(handshake: &mut gix::protocol::Handshake, depth: Depth) -> Result<Shallow, Error> {
-    let at_remote = |commits: NonZeroU32, most: u32| {
-        let most = NonZeroU32::new(most).expect("not zero");
-        Shallow::DepthAtRemote(commits.min(most))
-    };
+/// What to ask for, for `depth`.
+fn wanted_depth(handshake: &mut gix::protocol::Handshake, depth: Depth) -> Shallow {
     // The answer has all of the boundary that is needed.
     handshake.v1_shallow_updates = None;
-    let v2 = handshake.server_protocol_version == Protocol::V2;
-    if let Depth::Deepen(commits) = depth {
-        return Ok(if v2 {
-            Shallow::Deepen(commits.get().min(MOST_MORE))
-        } else {
-            // gix would ask in the way of protocol v2. It is the capability that matters here.
-            at_remote(commits, MOST_MORE)
-        });
-    }
-    if !v2 {
-        // gix sends back every capability that it knows.
-        let mut kept = vec![0];
-        for capability in handshake.capabilities.iter() {
-            if capability.name() != DEEPEN_RELATIVE {
-                kept.extend_from_slice(capability.name());
-                if let Some(value) = capability.value() {
-                    kept.push(b'=');
-                    kept.extend_from_slice(value);
-                }
-                kept.push(b' ');
-            }
+    match depth {
+        Depth::Commits(commits) => {
+            Shallow::DepthAtRemote(commits.min(NonZeroU32::new(ALL).expect("not zero")))
         }
-        kept.pop();
-        (handshake.capabilities, _) =
-            Capabilities::from_bytes(&kept).map_err(|err| Error::Protocol(err.to_string()))?;
+        Depth::Deepen(commits) => Shallow::Deepen(commits.get().min(MOST_MORE)),
+        Depth::Full => Shallow::undo(),
     }
-    Ok(match depth {
-        Depth::Commits(commits) => at_remote(commits, ALL),
-        _ => Shallow::undo(),
-    })
 }
 
 /// Keeps a received pack from being removed until refs point to it. Dropping this ends that.
@@ -205,7 +180,7 @@ pub(crate) fn receive(
     };
     let (shallow, shallow_file) = match request.depth {
         Some((depth, file)) => (
-            prepare_depth(&mut connection.handshake, depth)?,
+            wanted_depth(&mut connection.handshake, depth),
             file.to_owned(),
         ),
         None => (
@@ -224,6 +199,7 @@ pub(crate) fn receive(
     };
     let mut keep = Keep::default();
     let mut pack_error = None;
+    let sync = repo.fsync_settings();
     let received = gix::protocol::fetch(
         &mut negotiation,
         |reader, progress, should_interrupt| {
@@ -239,7 +215,9 @@ pub(crate) fn receive(
                     thread_limit: None,
                     index_version: Default::default(),
                     iteration_mode: gix::odb::pack::data::input::Mode::Verify,
-                    alloc_limit_bytes: None,
+                    pack_sync_method: sync.method_for(Components::PACK),
+                    index_sync_method: sync.method_for(Components::PACK_METADATA),
+                    decode_limits: repo.objects.store_ref().decode_limits(),
                     compression: Default::default(),
                     shared_repository_permissions: Default::default(),
                 },
@@ -247,6 +225,8 @@ pub(crate) fn receive(
             match written {
                 Ok(written) => {
                     keep = Keep(written.keep_path);
+                    // gix would look for new packs only once some time has passed.
+                    repo.objects.store_ref().mark_disk_state_stale();
                     // Read what follows the pack, so that the connection can be used again.
                     Ok(true)
                 }
@@ -257,7 +237,7 @@ pub(crate) fn receive(
             }
         },
         progress.add_child("fetch".into()),
-        should_interrupt,
+        &|| should_interrupt.load(Ordering::Relaxed),
         Context {
             handshake: &mut connection.handshake,
             transport: &mut connection.transport,
@@ -270,7 +250,7 @@ pub(crate) fn receive(
             shallow: &shallow,
             // `include-tag` is asked for below, as gix fails if the remote does not offer it.
             tags: Tags::None,
-            reject_shallow_remote: true,
+            unrequested_shallow_updates: UnrequestedShallowUpdates::Reject,
         },
     );
     match received {

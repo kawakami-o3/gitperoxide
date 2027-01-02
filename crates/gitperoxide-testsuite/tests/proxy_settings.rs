@@ -19,7 +19,8 @@ const TRACKING: &str = "refs/remotes/origin/main";
 
 /// What [`in_a_process`] does, with arguments for some after a space.
 const OPERATION: &str = "GITPEROXIDE_TEST_OPERATION";
-/// How it does it: words of `helpers`, `callback`, `skip-proxy`, `skip-tls` and `trust`.
+/// How it does it: words of `helpers`, `callback`, `skip-tls`, `trust` and `proxy=<url>`, where
+/// `proxy=` is for none.
 const OPTIONS: &str = "GITPEROXIDE_TEST_OPTIONS";
 /// Overrides at the opening of the repository, one on a line.
 const OVERRIDES: &str = "GITPEROXIDE_TEST_OVERRIDES";
@@ -209,9 +210,16 @@ fn in_a_process() {
     let mut progress = gix::progress::Discard;
     macro_rules! configure {
         ($prepare:expr) => {{
-            let mut prepare = $prepare
-                .skip_proxy_settings(has("skip-proxy"))
-                .skip_tls_settings(has("skip-tls"));
+            let mut prepare = $prepare.skip_tls_settings(has("skip-tls"));
+            if let Some(url) = options
+                .split(' ')
+                .find_map(|word| word.strip_prefix("proxy="))
+            {
+                prepare = prepare.proxy(match url {
+                    "" => fetch::Proxy::Direct,
+                    url => fetch::Proxy::Url(url.into()),
+                });
+            }
             if has("helpers") {
                 prepare = prepare.with_credential_helpers();
             }
@@ -654,16 +662,11 @@ fn redirects_go_through_the_proxy_of_where_they_lead() {
     let (own, output) = f.run(By::Own, "fetch", url, TRUST, &env);
     assert!(!own.success && own.asked.is_empty());
     assert!(output.contains("GIT_HTTP_PROXY_AUTHMETHOD"), "{output}");
-    // The client does not send the login for the proxy again for another host over http.
+    // The login for the proxy is sent again for another host.
     let config = "[http]\nproxy = u:p@{login}";
     let url = "http://r.invalid:{http}/other.git";
-    let (git, output) = f.run(By::Git, "fetch --quiet origin", url, config, &[]);
-    assert!(git.success, "{output}");
-    let (own, output) = f.run(By::Own, "fetch", url, config, &[]);
-    assert!(
-        !own.success && output.contains("Authentication("),
-        "{output}"
-    );
+    let ended = f.same(url, config, &[]);
+    assert!(ended.success, "{ended:?}");
 }
 
 /// The client has one set of settings for the remote and the proxy.
@@ -716,11 +719,11 @@ fn settings_of_tls_are_refused_with_a_proxy_over_tls() {
             &[("no_proxy", "127.1")],
             false,
         ),
-        // The client chooses, and would not verify the proxy.
+        // The client would not verify the proxy that the application names.
         (
             HTTPS,
             "[http]\nsslVerify = false".to_owned(),
-            &[(OPTIONS, "skip-proxy"), ("https_proxy", "https://{tls}")],
+            &[(OPTIONS, "proxy=https://{tls}")],
             false,
         ),
         (direct, "[http]\nsslVerify = false".to_owned(), &[], true),
@@ -750,7 +753,7 @@ fn every_operation_uses_the_proxy_of_its_remote() {
         let (ended, output) = f.run(By::Own, own, HTTP, config, &[]);
         assert!(!ended.asked.is_empty(), "{own} {output}");
         assert_eq!(ended.asked[0], git.asked[0], "{own}");
-        let env = [(OPTIONS, "skip-proxy")];
+        let env = [(OPTIONS, "proxy=")];
         let before = f.http.requests().len();
         let (skipped, output) = f.run(By::Own, own, direct, config, &env);
         assert!(skipped.asked.is_empty(), "{own} {output}");
@@ -790,7 +793,7 @@ fn every_operation_uses_the_proxy_of_its_remote() {
         ("GIT_CONFIG_COUNT", "1"),
         ("GIT_CONFIG_KEY_0", "http.proxy"),
         ("GIT_CONFIG_VALUE_0", "{a}"),
-        (OPTIONS, "skip-proxy"),
+        (OPTIONS, "proxy="),
     ];
     let (own, output) = f.run(By::Own, &format!("clone {direct}"), HTTP, "", &given);
     assert!(own.success && own.asked.is_empty(), "{own:?} {output}");
@@ -831,12 +834,9 @@ fn applications_can_choose_the_proxy() {
             &[("no_proxy", "*"), (OVERRIDES, "gitoxide.http.noProxy=")],
             Some("a"),
         ),
-        // The client chooses by itself, from variables only.
-        (&[(OPTIONS, "skip-proxy")], None),
-        (
-            &[(OPTIONS, "skip-proxy"), ("http_proxy", "http://{c}")],
-            Some("c"),
-        ),
+        // What the application says counts more than variables and settings.
+        (&[(OPTIONS, "proxy="), ("http_proxy", "http://{c}")], None),
+        (&[(OPTIONS, "proxy=http://{c}")], Some("c")),
     ] {
         let (own, output) = f.run(By::Own, "fetch", direct, config, env);
         assert!(own.success, "{env:?} {output}");

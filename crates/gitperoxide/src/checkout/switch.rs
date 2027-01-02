@@ -14,6 +14,7 @@ use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 use gix::refs::{FullName, FullNameRef, Target};
 
 use super::{Error, Mode, Operation, Outcome};
+use crate::lookup;
 use crate::ref_update::{MAX_REFS_READ, lock_timeouts};
 use crate::reflog;
 use crate::worktrees::{self, Incomplete};
@@ -260,10 +261,8 @@ pub(crate) fn commit_and_tree(
     repo: &gix::Repository,
     id: gix::ObjectId,
 ) -> Result<(gix::ObjectId, gix::ObjectId), Error> {
-    let object = match repo.find_object(id) {
-        Ok(object) => object,
-        Err(err) if err.is_not_found() => return Err(Error::NotACommit(id)),
-        Err(err) => return Err(Error::Objects(err.into())),
+    let Some(object) = lookup::try_find(repo, id).map_err(|err| Error::Objects(err.into()))? else {
+        return Err(Error::NotACommit(id));
     };
     let object = object
         .peel_tags_to_end()

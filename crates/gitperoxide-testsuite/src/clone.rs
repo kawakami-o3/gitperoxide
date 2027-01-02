@@ -53,9 +53,7 @@ pub fn clone(
     configure: impl FnOnce(clone::Prepare) -> clone::Prepare,
 ) -> Result<clone::Outcome, clone::Error> {
     tls::install_crypto_provider();
-    let prepare = clone::prepare(url.into(), directory)
-        .with_open_options(options(settings))
-        .with_http_client(Box::new(|builder| Ok(builder.no_proxy())));
+    let prepare = clone::prepare(url.into(), directory).with_open_options(options(settings));
     configure(prepare).execute(&mut gix::progress::Discard, &AtomicBool::new(false))
 }
 

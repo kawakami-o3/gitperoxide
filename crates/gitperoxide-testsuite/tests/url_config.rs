@@ -464,11 +464,9 @@ fn fetches_send_the_headers_of_matching_sections() {
     }
 }
 
-/// gix reads the files of one `[include]` section with several paths in reverse order, so headers
-/// from them are sent in another order than git sends them. Known issue "Several paths in one
-/// include section".
+/// The files of one `[include]` section with several paths are read in the order of the paths.
 #[test]
-fn several_paths_of_one_include_section_are_read_in_reverse() {
+fn several_paths_of_one_include_section_are_read_in_order() {
     for format in Format::ALL {
         let setup = |f: &Fixture| {
             for (name, header) in [("a", "X-A: 1"), ("b", "X-B: 2")] {
@@ -518,7 +516,7 @@ fn several_paths_of_one_include_section_are_read_in_reverse() {
             .expect("push");
         assert_eq!(
             first(&f),
-            ["x-b: 2".to_owned(), "x-a: 1".to_owned()],
+            ["x-a: 1".to_owned(), "x-b: 2".to_owned()],
             "{format:?}"
         );
     }

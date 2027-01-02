@@ -265,8 +265,6 @@ pub(super) struct ForCommit {
     pub(super) drivers: HashSet<BString>,
     /// The names of diff drivers with `diff.<name>.binary`.
     pub(super) binary_diff_drivers: HashSet<BString>,
-    /// The names of all diff drivers.
-    pub(super) diff_drivers: HashSet<BString>,
 }
 
 /// The limit of git where none is set.
@@ -359,12 +357,11 @@ impl ForCommit {
                 drivers.insert(name.to_owned());
             }
         }
-        let (mut diff_drivers, mut binary_diff_drivers) = (HashSet::new(), HashSet::new());
+        let mut binary_diff_drivers = HashSet::new();
         for section in config.sections_by_name("diff").into_iter().flatten() {
             let Some(name) = section.header().subsection_name() else {
                 continue;
             };
-            diff_drivers.insert(name.to_owned());
             if section.contains_value_name("binary") {
                 if name == "default" {
                     return Err(
@@ -386,7 +383,6 @@ impl ForCommit {
             default_driver,
             drivers,
             binary_diff_drivers,
-            diff_drivers,
         })
     }
 }

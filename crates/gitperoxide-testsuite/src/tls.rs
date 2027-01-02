@@ -36,7 +36,7 @@ pub fn client_trusting(ca_file: &Path) -> Box<ConfigureClientFn> {
     let pem = std::fs::read(ca_file).expect("read CA certificate");
     Box::new(move |builder| {
         let ca = reqwest::Certificate::from_pem(&pem).expect("valid CA certificate");
-        Ok(builder.no_proxy().tls_certs_only([ca]))
+        Ok(builder.tls_certs_only([ca]))
     })
 }
 

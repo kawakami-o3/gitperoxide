@@ -25,7 +25,7 @@ jobs:
       - uses: ./.github/actions/install-git
         with:
           cache: "false"
-      # A `[patch]` would be ignored, as main carries the next version, which `0.91` does not
+      # A `[patch]` would be ignored, as main carries the next version, which `0.92` does not
       # accept; the dependencies themselves point to main instead.
       - name: Depend on gitoxide's main branch
         run: |
@@ -34,8 +34,9 @@ jobs:
           sed -i \
             -e "s|^gix = { version = \"[^\"]*\"|gix = { $source|" \
             -e "s|^gix-pack = { version = \"[^\"]*\"|gix-pack = { $source|" \
+            -e "s|^reqwest = { package = \"gix-reqwest\", version = \"[^\"]*\"|reqwest = { package = \"gix-reqwest\", $source|" \
             Cargo.toml
-          grep -E '^gix(-pack)? = ' Cargo.toml
+          grep -E '^(gix(-pack)?|reqwest) = ' Cargo.toml
           # Fail rather than test the released gix if the dependencies are written differently.
-          test "$(grep -cF "$source" Cargo.toml)" -eq 2
+          test "$(grep -cF "$source" Cargo.toml)" -eq 3
       - run: cargo test --workspace --no-fail-fast

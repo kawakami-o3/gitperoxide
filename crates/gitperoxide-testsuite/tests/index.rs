@@ -474,7 +474,7 @@ fn a_recorded_size_of_zero_does_not_match_an_empty_file() {
                     .expect("lstat");
                 index.entries_mut()[0].stat = Stat::from_fs(&metadata).expect("a valid time");
                 let mut file = gix::index::File::from_state(index, gix.index_path());
-                file.write(Default::default(), Default::default())
+                file.write(Default::default(), Default::default(), None)
                     .expect("write the index");
             },
             ops,
@@ -887,17 +887,24 @@ fn committed_files_are_removed_without_their_driver() {
 
 #[test]
 fn conversions_that_differ_from_git_are_refused() {
-    for attributes in ["* working-tree-encoding=UTF-16\n", "* ident=x\n"] {
-        refused(
-            NONE,
-            |repo| {
-                write(repo, ".gitattributes", attributes);
-                write(repo, "file", "a\n");
-            },
-            &[Add("file")],
-            unsupported,
-        );
-    }
+    refused(
+        NONE,
+        |repo| {
+            write(repo, ".gitattributes", "* working-tree-encoding=UTF-16\n");
+            write(repo, "file", "a\n");
+        },
+        &[Add("file")],
+        unsupported,
+    );
+    // An attribute `ident` with a value does not apply.
+    same(
+        NONE,
+        |repo| {
+            write(repo, ".gitattributes", "* ident=x\n");
+            write(repo, "file", "$Id: x $\n");
+        },
+        &[Add("file")],
+    );
     // Attribute files that do not apply to what is added do not matter.
     let bad = |repo: &Path| {
         let long = format!("{} text\n", "x".repeat(2100));
@@ -1345,28 +1352,18 @@ fn state(
     state
 }
 
-/// gix opens such a repository, and would write where git does not look.
+/// gix does not open such a repository, in which git looks for objects elsewhere.
 #[test]
-fn nothing_is_written_where_objects_are_stored_elsewhere() {
+fn repositories_with_objects_elsewhere_are_not_opened() {
     let dir = tempfile::tempdir().expect("create temporary directory");
     let repo = repository(dir.path(), "repo", Format::Sha1, NONE);
-    std::fs::write(repo.join("new"), "new\n").expect("write file");
     git::run(&repo, &["config", "core.repositoryFormatVersion", "1"]);
     git::run(
         &repo,
         &["config", "extensions.objectStorage", "files://elsewhere"],
     );
-    let result = run_ours(&repo, &[Add("new")]);
-    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
-    let result = write_tree(&repo);
-    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
-    assert!(!repo.join(".git/index").exists());
-    let objects = std::fs::read_dir(repo.join(".git/objects")).expect("list the objects");
-    let mut names: Vec<_> = objects
-        .map(|entry| entry.expect("an entry").file_name())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["info", "pack"]);
+    let err = gix::open_opts(&repo, gix::open::Options::isolated()).expect_err("refused");
+    assert!(format!("{err:?}").contains("objectStorage"), "{err:?}");
 }
 
 /// An edit within the second that the index records, of the same size, shows only with

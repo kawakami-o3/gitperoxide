@@ -47,31 +47,16 @@ struct Directory {
     indexed: BString,
 }
 
-/// The rules for ignored files, for [`Walk::ignored`].
+/// The rules for ignored files, for [`Walk::ignored`]. `repo` and `global` are what
+/// [`apply_excludes()`](crate::checkout::global_attributes::apply_excludes) returned.
 pub(super) fn ignore_rules<'a>(
     repo: &'a gix::Repository,
+    global: &Path,
     entries: &Entries,
 ) -> Result<gix::AttributeStack<'a>, Error> {
-    let check = |file: &Path| {
+    for file in [&*repo.common_dir().join("info").join("exclude"), global] {
         check_readable(file, true)
-            .map_err(|err| Error::Ignore(format!("{}: {err}", file.display()).into()))
-    };
-    check(&repo.common_dir().join("info").join("exclude"))?;
-    let global = repo
-        .config_snapshot()
-        .trusted_path("core.excludesFile")
-        .map_err(Error::boxed(Error::Ignore))?
-        .or_else(|| gix::path::env::xdg_config("ignore", &mut |name| std::env::var_os(name)));
-    if let Some(global) = global {
-        // git looks for it from the root of the worktree, and gix from the current directory.
-        if global.is_relative() {
-            return Err(Error::Unsupported(format!(
-                "the relative path '{}' of the file with rules for ignored files \
-                 (core.excludesFile)",
-                global.display()
-            )));
-        }
-        check(&global)?;
+            .map_err(|err| Error::Ignore(format!("{}: {err}", file.display()).into()))?;
     }
     // git reads the `.gitignore` of the index only for entries that are not in the worktree.
     let mut index = entries.select(repo.object_hash(), |path, item| {

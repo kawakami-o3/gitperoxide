@@ -8,6 +8,7 @@ use gix::objs::tree::{Entry, EntryKind};
 
 use super::{Error, names};
 use crate::git_config::{entries, git_bool};
+use crate::lookup;
 
 struct Leaf<'a> {
     path: &'a BStr,
@@ -52,6 +53,7 @@ fn write(repo: &gix::Repository, tree: &gix::objs::Tree) -> Result<gix::ObjectId
 fn check<'a>(repo: &gix::Repository, index: &'a gix::index::State) -> Result<Vec<Leaf<'a>>, Error> {
     let rules = names::Rules::new(repo);
     let has_promisor = has_promisor_remote(repo)?;
+    let objects = lookup::current(repo);
     let mut leaves: Vec<Leaf<'a>> = Vec::with_capacity(index.entries().len());
     let mut files: BTreeSet<&BStr> = BTreeSet::new();
     for entry in index.entries() {
@@ -95,7 +97,7 @@ fn check<'a>(repo: &gix::Repository, index: &'a gix::index::State) -> Result<Vec
         // As git, which would fetch other objects that a partial clone leaves out.
         let may_be_missing = kind == EntryKind::Commit
             || (has_promisor && entry.flags.contains(Flags::SKIP_WORKTREE));
-        if !may_be_missing && !repo.has_object(entry.id) {
+        if !may_be_missing && !lookup::has(&objects, entry.id) {
             return Err(invalid(format!(
                 "the object {} is not in the repository",
                 entry.id

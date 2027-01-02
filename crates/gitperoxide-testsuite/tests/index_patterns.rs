@@ -1069,8 +1069,29 @@ fn rules_that_cannot_be_read_are_an_error() {
         assert!(unreadable(&err), "{err:?}");
         assert!(!repo.join(".git/index").exists());
     }
-    let config = &[("core.excludesFile", "rules")];
-    refused(config, changes, all(&[]), unsupported);
+    // Relative to the top of the worktree. A file that is not there, and an empty path, have no
+    // rules. The prefix leaves the setting out if the file is missing.
+    for value in [
+        "rules",
+        "./rules",
+        "missing",
+        "",
+        ":(optional)rules",
+        ":(optional)missing",
+    ] {
+        let relative = |repo: &Path| {
+            files(repo, &["a.skipped", "b"]);
+            write(repo, "rules", "*.skipped\n");
+        };
+        same(&[("core.excludesFile", value)], relative, all(&[]));
+    }
+    let without_value = |repo: &Path| {
+        files(repo, &["a"]);
+        let path = repo.join(".git/config");
+        let config = std::fs::read_to_string(&path).expect("read the configuration");
+        std::fs::write(&path, config + "[core]\n\texcludesFile\n").expect("write it");
+    };
+    refused(NONE, without_value, all(&[]), unsupported);
 
     // Git does not read rules through a link.
     let linked = |repo: &Path| {
