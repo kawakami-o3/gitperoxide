@@ -14,11 +14,11 @@ pub enum Error {
     /// support. Nothing was changed.
     Unsupported(String),
     /// The checkout refused or failed. The index and the refs are unchanged. So is the worktree,
-    /// unless it failed as it wrote files ([`checkout::Error::Write`](crate::checkout::Error::Write))
-    /// or the index after them ([`checkout::Error::Index`](crate::checkout::Error::Index)): the
-    /// files that were written then count as local changes, with which another merge is refused.
-    /// Where it depends on the merged files, `ORIG_HEAD` was written before, and for a merge commit
-    /// its objects.
+    /// unless it failed as it wrote files
+    /// ([`checkout::Error::Write`](crate::checkout::Error::Write)) or the index after them
+    /// ([`checkout::Error::Index`](crate::checkout::Error::Index)): the files that were written
+    /// then count as local changes, with which another merge is refused. Where it depends on the
+    /// merged files, `ORIG_HEAD` was written before, and for a merge commit its objects.
     Checkout(crate::checkout::Error),
     /// Nothing has this name, or not in a way that [a merge takes](super#what-is-merged). Nothing
     /// was changed.

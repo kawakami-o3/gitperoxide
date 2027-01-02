@@ -44,8 +44,8 @@ pub(crate) enum ResetError<T, E> {
 pub(crate) struct Locked<'a> {
     /// Gives the ref the new value, if it gets one.
     transaction: Option<Transaction<'a, 'a>>,
-    /// The locks of refs that keep their value, or stay unborn: `HEAD` if it refers to a branch, and
-    /// the ref to move if it does not move.
+    /// The locks of refs that keep their value, or stay unborn: `HEAD` if it refers to a branch,
+    /// and the ref to move if it does not move.
     _locks: Vec<gix::lock::Marker>,
 }
 

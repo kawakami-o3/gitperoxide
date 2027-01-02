@@ -44,8 +44,8 @@
 //! With an unborn `HEAD`, [`Target::Head`] stands for an empty tree: the index is emptied, and with
 //! [`hard()`], its files are removed. No ref is written then.
 //!
-//! `HEAD`, the ref to move and `ORIG_HEAD` are locked first, and written last. If anything fails before the
-//! index or the worktree is changed, everything is as it was.
+//! `HEAD`, the ref to move and `ORIG_HEAD` are locked first, and written last. If anything fails
+//! before the index or the worktree is changed, everything is as it was.
 //!
 //! # What is refused
 //!

@@ -475,7 +475,8 @@ fn check_ident_part(value: &BStr, role: Role, what: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Read `GIT_COMMITTER_DATE` or `GIT_AUTHOR_DATE` of the form `@<seconds> <±hhmm>` and return `<seconds> <±hhmm>`.
+/// Read `GIT_COMMITTER_DATE` or `GIT_AUTHOR_DATE` of the form `@<seconds> <±hhmm>` and return
+/// `<seconds> <±hhmm>`.
 ///
 /// The seconds are decimal without leading zeros (`0` itself is accepted) and at most
 /// `i64::MAX`. The offset has four digits, minutes below 60, and is not `-0000`. git reads other

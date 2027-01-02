@@ -14,9 +14,9 @@
 //!
 //! The id of a tag is refused, and that of another object is [`Error::NotACommit`]. Anything else
 //! that git reads is [`Error::NotFound`]: expressions such as `side~2`, abbreviated
-//! ids, `HEAD`, `@`, `-`, and refs in the git directory such as `FETCH_HEAD` and `ORIG_HEAD` or of other worktrees
-//! (`worktrees/<id>/HEAD`), also if there is a branch of that name. Pass the id of the commit instead. The message and the reflog
-//! have the name as it was passed.
+//! ids, `HEAD`, `@`, `-`, and refs in the git directory such as `FETCH_HEAD` and `ORIG_HEAD` or of
+//! other worktrees (`worktrees/<id>/HEAD`), also if there is a branch of that name. Pass the id of
+//! the commit instead. The message and the reflog have the name as it was passed.
 //!
 //! Objects that the repository has only in memory are not found.
 //!
@@ -89,10 +89,10 @@
 //!   identity that is not UTF-8;
 //! - where a merge driver of the configuration (`merge.<name>.*`) applies to a file whose content
 //!   is merged, or where the attribute `merge` differs between the paths of a renamed file;
-//! - where changes of both sides overlap in a file, and git may merge its lines in another way: with
-//!   the merge driver `union`, if there are several such places, or one that both sides have some
-//!   lines of in common, or any with `merge.conflictStyle` set to `diff3` or `zdiff3`; and with
-//!   these styles in other files, if the changes have the same result;
+//! - where changes of both sides overlap in a file, and git may merge its lines in another way:
+//!   with the merge driver `union`, if there are several such places, or one that both sides have
+//!   some lines of in common, or any with `merge.conflictStyle` set to `diff3` or `zdiff3`; and
+//!   with these styles in other files, if the changes have the same result;
 //! - where one side removed or renamed a file that the other changed, and both added something at
 //!   one path, if one of these styles is set or another driver than `text` is for any of these
 //!   paths; and with these styles or `union`, where it is not clear which files are merged;
@@ -300,8 +300,8 @@ impl Prepare<'_> {
 
     /// Merge.
     ///
-    /// `should_interrupt` stops the merge until the checkout changes the first file, but not [in the
-    /// middle of a long step](self#how-long-it-takes).
+    /// `should_interrupt` stops the merge until the checkout changes the first file, but not [in
+    /// the middle of a long step](self#how-long-it-takes).
     pub fn execute(
         self,
         progress: &mut dyn gix::DynNestedProgress,

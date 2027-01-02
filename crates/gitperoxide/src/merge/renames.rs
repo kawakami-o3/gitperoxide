@@ -310,8 +310,9 @@ impl Search<'_, '_> {
     }
 
     /// Whether gix compares a file as text that git takes for binary, and the two differ on how
-    /// similar it is to others: CR before LF counts in binary files only. gix takes any value of the
-    /// attribute `diff` for text, and git looks at the content if there is no driver of that name.
+    /// similar it is to others: CR before LF counts in binary files only. gix takes any value of
+    /// the attribute `diff` for text, and git looks at the content if there is no driver of that
+    /// name.
     fn is_text_to_gix_only(&mut self, (path, (mode, id)): &File<'_>) -> Result<bool, Error> {
         if kind(*mode) != EntryKind::Blob {
             return Ok(false);

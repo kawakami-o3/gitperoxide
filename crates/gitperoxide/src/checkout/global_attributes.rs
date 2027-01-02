@@ -266,8 +266,8 @@ pub(crate) fn check(repo: &gix::Repository) -> Result<(), Error> {
     check_with(repo, &global_attribute_problem)
 }
 
-/// Refuse a system attribute file that git may read, but gix does not, or the other way round, if it
-/// may change how files are merged: with the attributes `merge` and `conflict-marker-size`, and
+/// Refuse a system attribute file that git may read, but gix does not, or the other way round, if
+/// it may change how files are merged: with the attributes `merge` and `conflict-marker-size`, and
 /// with `diff` where it decides that a file is binary, which changes the similarity of renamed
 /// files. `has_binary` tells whether a diff driver has the setting `binary`. [`check()`] refuses
 /// the other attributes that matter.

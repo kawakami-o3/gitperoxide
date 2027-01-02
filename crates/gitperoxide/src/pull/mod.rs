@@ -57,8 +57,8 @@
 //! is not written, and the line is added to the reflog of `HEAD` alone, also as with git.
 //!
 //! `HEAD` and the ref to move are locked before the checkout, and the ref is set after it, if both
-//! still have the value they had. A reflog line of `ORIG_HEAD` is written where `core.logAllRefUpdates=always` says so or
-//! its reflog exists, and only if its value changes.
+//! still have the value they had. A reflog line of `ORIG_HEAD` is written where
+//! `core.logAllRefUpdates=always` says so or its reflog exists, and only if its value changes.
 //!
 //! # Refusals before the fetch
 //!

@@ -12,8 +12,8 @@ pub(crate) fn check(repo: &gix::Repository) -> Result<(), String> {
     }
 }
 
-/// Fail if the file of `repo` has a graft, whatever the environment says, which git does not pass on
-/// to another repository.
+/// Fail if the file of `repo` has a graft, whatever the environment says, which git does not pass
+/// on to another repository.
 pub(crate) fn check_own_file(repo: &gix::Repository) -> Result<(), String> {
     check_file(
         &repo.common_dir().join("info").join("grafts"),

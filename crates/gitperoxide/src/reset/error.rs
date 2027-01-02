@@ -21,8 +21,8 @@ pub enum Error {
     Checkout(crate::checkout::Error),
     /// [`mixed()`](super::mixed()) could not update the index. Nothing was changed.
     Index(crate::index::Error),
-    /// `HEAD`, the ref to move or `ORIG_HEAD` is locked or cannot be read, or `HEAD` changed since it
-    /// was read. Nothing was changed.
+    /// `HEAD`, the ref to move or `ORIG_HEAD` is locked or cannot be read, or `HEAD` changed since
+    /// it was read. Nothing was changed.
     Ref(BoxError),
     /// The index and the worktree were reset, as far as the kind of reset does that, but
     /// `ORIG_HEAD`, a reflog or the ref could not be written, although the refs were locked
