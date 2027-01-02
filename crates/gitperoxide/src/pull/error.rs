@@ -51,7 +51,7 @@ pub enum Error {
     Checkout(crate::checkout::Error),
     /// `ORIG_HEAD` could not be written. Nothing was changed after the fetch.
     OrigHead(BoxError),
-    /// The ref to move could not be locked, or it changed since it was read, or with
+    /// `HEAD` or the ref to move could not be locked, or it changed since it was read, or with
     /// [`Mode::Force`](crate::checkout::Mode::Force), `ORIG_HEAD` is locked or cannot be read.
     /// Nothing was changed after the fetch.
     Ref(BoxError),

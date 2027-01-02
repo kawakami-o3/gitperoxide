@@ -56,8 +56,8 @@
 //! `git reset --hard <id>` does. Where the commit is `HEAD`'s already, the branch
 //! is not written, and the line is added to the reflog of `HEAD` alone, also as with git.
 //!
-//! The ref to move is locked before the checkout and set after it, if it still has the value it
-//! had. A reflog line of `ORIG_HEAD` is written where `core.logAllRefUpdates=always` says so or
+//! `HEAD` and the ref to move are locked before the checkout, and the ref is set after it, if both
+//! still have the value they had. A reflog line of `ORIG_HEAD` is written where `core.logAllRefUpdates=always` says so or
 //! its reflog exists, and only if its value changes.
 //!
 //! # Refusals before the fetch

@@ -607,6 +607,28 @@ fn diverged_histories_are_refused_with_force() {
     assert_eq!(before.snapshot.head, after.snapshot.head);
 }
 
+/// Nothing may switch to another branch while the worktree is checked out. git locks `HEAD` only
+/// after that.
+#[test]
+fn a_locked_head_stops_the_pull_before_the_checkout() {
+    for mode in [Mode::Safe, Mode::Force] {
+        let (result, before, after) = pull_alone(
+            |client| {
+                track(client);
+                std::fs::write(client.git_dir.join("HEAD.lock"), "").expect("write the lock");
+            },
+            advance,
+            mode,
+            |prepare| prepare,
+        );
+        assert!(matches!(result, Err(pull::Error::Ref(_))), "{result:?}");
+        assert_eq!(before.snapshot.worktree, after.snapshot.worktree);
+        assert_eq!(before.snapshot.index, after.snapshot.index);
+        assert_eq!(before.snapshot.head, after.snapshot.head);
+        assert_eq!(before.orig_head, after.orig_head);
+    }
+}
+
 #[test]
 fn other_object_format_fails_in_the_fetch() {
     let dir = tempfile::tempdir().expect("create temporary directory");

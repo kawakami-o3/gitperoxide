@@ -219,8 +219,9 @@
 //!   application's.
 //! - Without an interrupt, there is no limit on how long a driver is waited for: `git-lfs`
 //!   retries a server that does not answer every 30 seconds. Set `should_interrupt` to stop.
-//! - The index lock, and `HEAD.lock` for [`switch()`] and [`detach()`], are held while drivers
-//!   run, and the converted files take disk space in the git directory until they are copied.
+//! - The index lock is held while drivers run, and so is `HEAD.lock` by [`switch()`], [`detach()`]
+//!   and what else moves `HEAD` with its worktree, such as a [`pull`](mod@crate::pull). The
+//!   converted files take disk space in the git directory until they are copied.
 //! - An application whose main program is not written in Rust should ignore `SIGPIPE`: writing
 //!   to a driver that died may end the process otherwise.
 //!
