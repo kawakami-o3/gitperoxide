@@ -82,11 +82,21 @@ pub(crate) fn check_conversion_settings(config: &gix::config::Snapshot<'_>) -> R
             let Some(value) = entry.value else {
                 continue;
             };
-            let readable = match &*entry.key {
-                "autocrlf" => Core::AUTO_CRLF.try_into_autocrlf(value.as_bstr()).is_ok(),
-                "safecrlf" => Core::SAFE_CRLF.try_into_safecrlf(value.as_bstr()).is_ok(),
+            let (word, readable) = match &*entry.key {
+                "autocrlf" => (
+                    "input",
+                    Core::AUTO_CRLF.try_into_autocrlf(value.as_bstr()).is_ok(),
+                ),
+                "safecrlf" => (
+                    "warn",
+                    Core::SAFE_CRLF.try_into_safecrlf(value.as_bstr()).is_ok(),
+                ),
                 _ => continue,
             };
+            // git reads a number into fewer bits than gix.
+            let readable = readable
+                && (value.eq_ignore_ascii_case(word.as_bytes())
+                    || crate::git_config::git_bool(Some(value.as_bstr())).is_some());
             if !readable {
                 return Err(Error::Unsupported(format!(
                     "core.{}={value}, on which git fails",

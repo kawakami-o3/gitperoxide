@@ -648,7 +648,8 @@ inside. Both collapse the same forms when storing files (`ids_are_collapsed`).
 ### Values of `core.autocrlf` and `core.safecrlf`
 
 gix 0.92 goes on with values of `core.autocrlf` and `core.safecrlf` on which git fails. It takes
-`bogus` for one that is not set for `core.autocrlf`, and for `true` for `core.safecrlf`.
+`bogus` for one that is not set for `core.autocrlf`, and for `true` for `core.safecrlf`. It reads
+numbers that do not fit into 32 bits, which git does not.
 
 - **Affects:** Checkouts and index updates with such settings.
 - **Handling:** They fail with `Error::Unsupported`, whatever file of the configuration has the

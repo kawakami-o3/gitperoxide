@@ -1380,6 +1380,8 @@ fn conversion_settings_that_git_fails_on_are_not_supported() {
     for (setting, shown) in [
         ("autocrlf = bogus", "core.autocrlf=bogus"),
         ("safecrlf = bogus", "core.safecrlf=bogus"),
+        ("autocrlf = 3000000000", "core.autocrlf=3000000000"),
+        ("safecrlf = 3000000000", "core.safecrlf=3000000000"),
         ("attributesFile", "core.attributesFile without a value"),
         (
             "attributesFile = ~no-such-user-here/x\n\tattributesFile = x",
