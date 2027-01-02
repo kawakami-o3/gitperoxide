@@ -892,9 +892,9 @@ fn union_merges_lines_as_git_does() {
     );
 }
 
-/// A submodule in place of one of the three files is not read.
+/// A submodule in the merge base is not read as a file.
 #[test]
-fn lines_of_a_file_in_place_of_a_submodule_are_not_compared() {
+fn files_in_place_of_a_submodule_are_merged_without_a_base() {
     let other: String = (0..40).map(|line| format!("other {line}\n")).collect();
     let text = numbers(40, &[]);
     let scene = [
@@ -906,5 +906,56 @@ fn lines_of_a_file_in_place_of_a_submodule_are_not_compared() {
         files(&[("d3/b", &text)]),
     ];
     let union = attributes(".gitattributes", "b merge=union\n");
-    check(scene, &union, Refused("git may merge in another way"));
+    check(scene, &union, Clean);
+}
+
+/// Where a changed file is renamed to a path that both sides have, its lines are merged first, and
+/// the result with the other file.
+#[test]
+fn files_that_are_merged_twice_are_refused_unless_they_are_plain_text() {
+    let lines = |words: &str| -> String {
+        let common = (0..20).map(|line| format!("l{line}"));
+        let words = words.split(' ').map(str::to_owned).chain(common);
+        words.map(|word| format!("{word}\n")).collect()
+    };
+    let scene = |[base, ours, theirs]: [&str; 3], other: Option<&str>| {
+        let (ours, theirs) = (lines(ours), lines(theirs));
+        let other = other.map_or_else(|| ours.clone(), str::to_owned);
+        [
+            files(&[("a", &lines(base))]),
+            files(&[("c", &ours)]),
+            files(&[("a", &theirs), ("c", &other)]),
+        ]
+    };
+    let twice = Refused("renamed to where both sides added one");
+    let union_twice = [
+        "top x y end",
+        "top o1 } = } = ) o2 end",
+        "top t1 } = } = ) t2 end",
+    ];
+    let union = attributes(".gitattributes", "* merge=union\n");
+    check(scene(union_twice, Some("zz1\nzz2\n")), &union, twice);
+
+    let edited = ["p x q r s y z", "p X q r s Y z", "p X q r s y z"];
+    let configured = |repo: &Repo| {
+        attributes(".gitattributes", "a merge=mine\n")(repo);
+        config(&[("merge.mine.driver", "cp %B %A")])(repo);
+    };
+    check(scene(edited, None), &configured, twice);
+
+    let same_result = ["} b a b b a", "b a a b b", "} b a a b b"];
+    let diff3 = config(&[("merge.conflictStyle", "diff3")]);
+    check(scene(same_result, None), &diff3, twice);
+
+    check(scene(edited, Some("zz1\nzz2\n")), &nothing, Conflict);
+}
+
+#[test]
+fn binary_files_conflict_with_diff3_too() {
+    let scene = ["a\0\nb\n", "a\0\nc\n", "a\0\nd\n"].map(|text| files(&[("f", text)]));
+    check(
+        scene,
+        &config(&[("merge.conflictStyle", "diff3")]),
+        Conflict,
+    );
 }

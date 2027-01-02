@@ -18,14 +18,15 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Pin gix to its minor version.
 # Use gix sub-crates through gix's re-exports rather than depending on them directly.
-# The exception is a sub-crate whose needed feature gix does not enable; it is pinned to
-# the version the pinned gix resolves to.
+# The exceptions are a sub-crate whose needed feature gix does not enable, pinned to the version
+# the pinned gix resolves to, and one of which a newer version is needed than gix asks for.
 # Both object formats are always enabled; the format is read from each repository.
 gix = { version = "0.91", default-features = false, features = ["sha1", "sha256"] }
+# Not used directly. Versions before this one, which gix also takes, find other changed lines than
+# git, and so merge in another way.
+gix-imara-diff = { version = "0.3.5", default-features = false }
 # Re-exported by gitperoxide for `configure_client`; TLS is chosen through gitperoxide's features,
 # so no defaults. Proxies of git's configuration may be SOCKS ones.
-# Not used directly: older versions find other changed lines than git, and so merge differently.
-gix-imara-diff = { version = "0.3.5", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["socks"] }
 # Pack generation (`data::output`) sits behind gix-pack's `generate` feature, which gix does not
 # enable. The cache, which gix does not set up, makes reading a whole history faster.

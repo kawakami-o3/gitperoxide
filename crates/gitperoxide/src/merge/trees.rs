@@ -8,6 +8,7 @@ use gix::ObjectId;
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::merge::plumbing as merge;
 use gix::objs::Write;
+use gix::objs::tree::EntryMode;
 use gix::revision::plumbing::merge_base;
 use gix::worktree::stack::state::attributes::Source;
 use merge::blob::builtin_driver::text;
@@ -412,6 +413,11 @@ impl<'a> Merger<'a> {
             return Ok(());
         };
         let trees = [tree_of(self.repo, ours)?, tree_of(self.repo, theirs)?];
+        let base = out.merge_base_tree_id;
+        let changed = [
+            renames::changes(self.repo, base, trees[0])?,
+            renames::changes(self.repo, base, trees[1])?,
+        ];
         let mut search = Search {
             repo: self.repo,
             diff: &mut self.diff,
@@ -419,13 +425,23 @@ impl<'a> Merger<'a> {
             diff_drivers: &self.settings.diff_drivers,
             should_interrupt: self.should_interrupt,
         };
-        if let Some(problem) = search.problem(out.merge_base_tree_id, trees, limit)? {
+        if let Some(problem) = search.problem(&changed, trees, limit)? {
             return Err(Error::Unsupported(problem.into()));
         }
         if search.merged_same_files(conflicts, trees)? {
             return Err(Error::Unsupported(
                 "a file renamed to a path where both sides have the same file".into(),
             ));
+        }
+        for path in renames::merged_twice(&changed) {
+            if self.driver(path.as_bstr())? != Driver::Text
+                || self.settings.conflict_style != text::ConflictStyle::Merge
+            {
+                return Err(Error::Unsupported(format!(
+                    "'{path}', as a file may be renamed to where both sides added one, and git may \
+                     merge the lines of the two in another way"
+                )));
+            }
         }
         Ok(())
     }
@@ -503,32 +519,29 @@ impl<'a> Merger<'a> {
             return Ok(());
         }
         let nothing = ObjectId::empty_blob(self.repo.object_hash());
-        // What was merged, unless one of the two is no file.
+        // Without a file to start from, git and gix merge with an empty one.
+        let before = |mode: &EntryMode, id: &ObjectId| if mode.is_blob() { *id } else { nothing };
         let ids = |change: &Change| match change {
-            Change::Addition { id, entry_mode, .. } => {
-                entry_mode.is_blob().then_some((nothing, *id))
-            }
+            Change::Addition { id, entry_mode, .. } => Some((nothing, *entry_mode, *id)),
             Change::Modification {
                 previous_id,
                 previous_entry_mode,
                 id,
                 entry_mode,
                 ..
-            } => {
-                let are_files = previous_entry_mode.is_blob() && entry_mode.is_blob();
-                are_files.then_some((*previous_id, *id))
-            }
+            } => Some((before(previous_entry_mode, previous_id), *entry_mode, *id)),
             Change::Rewrite {
                 source_id,
                 source_entry_mode,
                 id,
                 entry_mode,
                 ..
-            } => {
-                let are_files = source_entry_mode.is_blob() && entry_mode.is_blob();
-                are_files.then_some((*source_id, *id))
-            }
+            } => Some((before(source_entry_mode, source_id), *entry_mode, *id)),
             Change::Deletion { .. } => None,
+        };
+        let ids = |change| {
+            let (before, mode, after) = ids(change)?;
+            mode.is_blob().then_some((before, after))
         };
         let may_differ = match (ids(&conflict.ours), ids(&conflict.theirs)) {
             (Some((base, ours)), Some((same_base, theirs))) if base == same_base => {

@@ -205,18 +205,14 @@ impl Search<'_, '_> {
         Ok(found)
     }
 
-    /// Why git may merge the trees `sides` with the tree `base` in another way than gix, if it may.
-    /// `limit` is the limit of renamed files.
+    /// Why git may merge the trees `sides`, in which `changed` differs from the merge base, in
+    /// another way than gix, if it may. `limit` is the limit of renamed files.
     pub(super) fn problem(
         &mut self,
-        base: ObjectId,
+        changed: &[(Entries, Entries); 2],
         sides: [ObjectId; 2],
         limit: u32,
     ) -> Result<Option<&'static str>, Error> {
-        let changed = [
-            changes(self.repo, base, sides[0])?,
-            changes(self.repo, base, sides[1])?,
-        ];
         for (at, tree) in sides.into_iter().enumerate() {
             let (side, other) = (&changed[at], &changed[1 - at]);
             if kind_changes_and_both_add(side, other) {
@@ -438,6 +434,30 @@ pub(super) fn paths_of(conflict: &Conflict) -> [&BStr; 4] {
 
 fn as_file((path, entry): &(BString, Entry)) -> File<'_> {
     (path, entry)
+}
+
+/// The paths of files that may be merged twice, which [`Conflict`]s do not tell: where one side
+/// renames a file that the other changed to a path where that one added a file too, the changes are
+/// merged first, and the result with the file added.
+pub(super) fn merged_twice<'a>(changed: &'a [(Entries, Entries); 2]) -> BTreeSet<&'a BString> {
+    let [ours, theirs] = changed;
+    let renamed = [(ours, theirs), (theirs, ours)]
+        .into_iter()
+        .flat_map(|(side, other)| {
+            let is_gone = |path: &&BString| !side.1.contains_key(*path);
+            let is_changed = |path: &&BString| other.1.contains_key(*path);
+            side.0.keys().filter(is_gone).filter(is_changed)
+        });
+    let mut paths: BTreeSet<&'a BString> = renamed.collect();
+    let count = paths.len();
+    let is_added = |path: &&BString| {
+        theirs.1.contains_key(*path) && !ours.0.contains_key(*path) && !theirs.0.contains_key(*path)
+    };
+    paths.extend(ours.1.keys().filter(is_added));
+    if count == 0 || paths.len() == count {
+        paths.clear();
+    }
+    paths
 }
 
 /// Whether `other` changed the kind of something that `side` removed or renamed, and both added
