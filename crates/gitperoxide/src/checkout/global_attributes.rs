@@ -275,6 +275,10 @@ pub(crate) fn check_for_merge(
     repo: &gix::Repository,
     has_binary: &dyn Fn(&BStr) -> bool,
 ) -> Result<(), Error> {
+    check_with(repo, &|data| merge_problem(data, has_binary))
+}
+
+fn merge_problem(data: &[u8], has_binary: &dyn Fn(&BStr) -> bool) -> Option<String> {
     use gix::attrs::StateRef;
 
     let is_harmless = |name: &str, state: StateRef<'_>| match (name, state) {
@@ -283,7 +287,7 @@ pub(crate) fn check_for_merge(
         ("diff", _) => false,
         _ => true,
     };
-    check_with(repo, &|data| system_attribute_problem(data, &is_harmless))
+    system_attribute_problem(data, &is_harmless)
 }
 
 /// Refuse the files that git and gix read differently, and those that only one of them may read if
@@ -505,6 +509,25 @@ mod tests {
 
     fn default_file(vars: &[(&str, &str)], windows: bool) -> Option<PathBuf> {
         with(vars, windows, unchanged, |env| env.default_file())
+    }
+
+    #[test]
+    fn attributes_that_change_a_merge_are_a_problem() {
+        let has_problem =
+            |text: &str| merge_problem(text.as_bytes(), &|driver| driver == "image").is_some();
+        for text in [
+            "* merge=union",
+            "* -merge",
+            "* conflict-marker-size=9",
+            "* diff",
+            "* -diff",
+            "* diff=image",
+        ] {
+            assert!(has_problem(text), "{text}");
+        }
+        for text in ["* diff=cpp", "* whitespace=cr-at-eol", "# merge"] {
+            assert!(!has_problem(text), "{text}");
+        }
     }
 
     #[test]

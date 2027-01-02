@@ -14,6 +14,9 @@ use gitperoxide_testsuite::merge::{
 use EntryKind::{Executable, File, Submodule, Symlink};
 use Expected::{Clean, Conflict, Refused};
 
+/// What changes the repository before a merge.
+type Setup<'a> = &'a dyn Fn(&Repo);
+
 #[derive(Debug, Clone, Copy)]
 enum Expected {
     /// Both merge, with the same tree.
@@ -795,28 +798,70 @@ fn files_in_place_of_a_submodule_are_merged() {
     check(scene, &nothing, Clean);
 }
 
-/// The file in the index counts where the worktree has none.
+/// Attribute files that are read differently may decide what conflicts, so they are refused before
+/// conflicts are reported: the global one, those of directories that one side has, and the one in
+/// the index where the worktree has none.
 #[test]
-fn attribute_files_of_the_index_are_checked() {
-    let long = format!("* -diff{}\n", " a".repeat(1100));
-    let scene = |path, edit: &[(usize, &str)]| {
-        files(&[(path, &numbers(40, edit)), (".gitattributes", &long)])
+fn attribute_files_are_checked_before_conflicts() {
+    let long: &str = format!("* x{}\n", " a".repeat(1100)).leak();
+    let global = |repo: &Repo| {
+        let path = repo.git_dir.join("attributes");
+        std::fs::write(&path, long).expect("write the attributes");
+        let path = path.to_str().expect("a path in UTF-8");
+        repo.git(&["config", "core.attributesFile", path]);
     };
-    let dir = tempfile::tempdir().expect("create temporary directory");
-    let commits = [
-        ("base", &[][..], scene("f", &[])),
-        ("main", &[0], scene("g", &[(3, "ours")])),
-        ("side", &[0], scene("f", &[(30, "theirs")])),
+    let of_ours = attributes("o/.gitattributes", long);
+    let of_theirs = attributes("t/.gitattributes", long);
+    let of_index = |repo: &Repo| {
+        std::fs::remove_file(repo.path.join(".gitattributes")).expect("remove the attributes");
+    };
+    let setups: [(&str, Setup<'_>); 5] = [
+        ("none", &nothing),
+        ("global", &global),
+        ("ours", &of_ours),
+        ("theirs", &of_theirs),
+        ("index", &of_index),
     ];
-    let repo = build(&dir.path().join("repo"), Format::Sha1, &commits);
-    std::fs::remove_file(repo.path.join(".gitattributes")).expect("remove the attributes");
-    let result = own_merge(&repo.path, "side", |prepare| prepare);
-    assert!(
-        matches!(
-            result,
-            Err(Error::Checkout(checkout::Error::Unsupported(_)))
-        ),
-        "{result:?}"
+    for (name, setup) in setups {
+        let scene = [("base", "r"), ("ours", "o/x"), ("theirs", "t/x")].map(|(text, path)| {
+            let mut entries = files(&[("f", text), (path, "x\n")]);
+            if name == "index" {
+                entries.push((File, ".gitattributes", long.to_owned()));
+            }
+            entries
+        });
+        let [base, ours, theirs] = scene;
+        let commits = [
+            ("base", &[][..], base),
+            ("main", &[0], ours),
+            ("side", &[0], theirs),
+        ];
+        let dir = tempfile::tempdir().expect("create temporary directory");
+        let repo = build(&dir.path().join("repo"), Format::Sha1, &commits);
+        setup(&repo);
+        let result = own_merge(&repo.path, "side", |prepare| prepare);
+        let is_expected = match &result {
+            Err(Error::Conflicts { .. }) => name == "none",
+            Err(Error::Checkout(checkout::Error::Unsupported(_))) => name != "none",
+            _ => false,
+        };
+        assert!(is_expected, "{name}: {result:?}");
+    }
+}
+
+/// The attribute of a path counts for all that is merged at a path it was renamed to.
+#[test]
+fn attributes_count_for_all_files_that_arrive_at_a_path() {
+    let other: String = (0..40).map(|line| format!("other {line}\n")).collect();
+    let scene = [
+        files(&[("b", &numbers(40, &[])), ("r", "r\n")]),
+        files(&[("d/a", &other), ("r", "r\n")]),
+        files(&[("d/a", &numbers(40, &[(3, "theirs")])), ("r", "r\n")]),
+    ];
+    check(
+        scene,
+        &attributes(".gitattributes", "b -merge\n"),
+        Refused("merge attribute differs"),
     );
 }
 
@@ -951,13 +996,13 @@ fn files_that_are_merged_twice_are_refused_unless_they_are_plain_text() {
 }
 
 #[test]
-fn binary_files_conflict_with_diff3_too() {
+fn binary_files_conflict_with_union_and_diff3_too() {
     let scene = ["a\0\nb\n", "a\0\nc\n", "a\0\nd\n"].map(|text| files(&[("f", text)]));
-    check(
-        scene,
-        &config(&[("merge.conflictStyle", "diff3")]),
-        Conflict,
-    );
+    let setup = |repo: &Repo| {
+        attributes(".gitattributes", "f merge=union\n")(repo);
+        config(&[("merge.conflictStyle", "diff3")])(repo);
+    };
+    check(scene, &setup, Conflict);
 }
 
 #[test]

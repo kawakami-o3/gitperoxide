@@ -450,7 +450,7 @@ impl<'a> Merger<'a> {
     /// attributes of their paths differ: git takes those of the path of the result, and gix those
     /// of our path.
     fn check_drivers(&mut self, conflicts: &[Conflict]) -> Result<(), Error> {
-        let paths: Vec<Vec<&BStr>> = conflicts.iter().map(all_paths).collect();
+        let paths: Vec<[&BStr; 4]> = conflicts.iter().map(paths_of).collect();
         let mut with_path: HashMap<&BStr, Vec<usize>> = HashMap::new();
         for (at, paths) in paths.iter().enumerate() {
             for path in paths {
@@ -663,22 +663,6 @@ impl<'a> Merger<'a> {
         }
         paths.into_iter().collect()
     }
-}
-
-/// The paths that decide how the file of `conflict` is merged.
-fn all_paths(conflict: &Conflict) -> Vec<&BStr> {
-    let mut paths = paths_of(conflict).to_vec();
-    if let Ok(
-        Resolution::SourceLocationAffectedByRename { final_location }
-        | Resolution::OursModifiedTheirsRenamedAndChangedThenRename {
-            final_location: Some(final_location),
-            ..
-        },
-    ) = &conflict.resolution
-    {
-        paths.push(final_location.as_bstr());
-    }
-    paths
 }
 
 fn tree_of(repo: &gix::Repository, commit: ObjectId) -> Result<ObjectId, Error> {
